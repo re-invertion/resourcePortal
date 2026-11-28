@@ -147,9 +147,19 @@ export async function registerInvitedHuman(input: {
       "Invitation identity organization is not verified",
       "Invitation identity proof is invalid", "Verified invitation email mismatch",
       "Invalid invitation OAuth callback state",
+      "Isolated invitation client unavailable", "OIDC bearer token is invalid",
+      "OIDC token client does not match the login", "Ambiguous invitation token audience",
+      "OIDC UserInfo endpoint is unavailable", "OIDC UserInfo request failed",
+      "OIDC UserInfo subject mismatch", "OIDC JWKS endpoint is unavailable",
+      "OIDC identity is not linked to the existing user account",
+      "OIDC email belongs to another user", "Invited identity is not active",
+      "Active user is required", "InvitationEmailMismatch", "MembershipAlreadyExists",
+      "Active tenant membership not found", "Invalid invitation client keys",
     ];
     const reason = error instanceof Error && safeMessages.includes(error.message)
-      ? error.message : "details withheld";
+      ? error.message : error instanceof TypeError ? "TypeError"
+      : error instanceof Error && error.name === "PrismaClientKnownRequestError"
+        ? "database request rejected" : "details withheld";
     throw new Error("Real browser invitation failed: " + stage + " (" + pathCategory() + "; " + reason + ")");
   } finally {
     await browser.close();

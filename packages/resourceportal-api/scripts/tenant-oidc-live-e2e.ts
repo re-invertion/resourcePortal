@@ -57,7 +57,11 @@ const api = async <T>(method: string, route: string, body?: unknown, deadline?: 
   if (!response.ok) throw new Error("Isolated ZITADEL " + route + " returned HTTP " + response.status);
   return response.json() as Promise<T>;
 };
-const config = { get: (name: string) => process.env[name] } as unknown as ConfigService;
+// Use the actual Nest configuration semantics (including get(key, default)).
+// Ordinary login must not auto-provision this fixture; only the validated
+// invitation path may create the new identity.
+process.env.OIDC_AUTO_PROVISION_USERS = "false";
+const config = new ConfigService();
 const prisma = new PrismaClient();
 const projects = new ZitadelTenantProjectService(config);
 const tenants = new TenantOidcService(prisma as unknown as PrismaService, projects, config);
@@ -996,7 +1000,9 @@ async function main() {
       assert.equal(userC.identities.length, 1);
       const userCId = userC.identities[0].externalSubject;
       await projects.verifyMemberOrganization(userCId);
-      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), true);
+      // Acceptance atomically disables the provider until upstream reconciliation.
+      // Even the explicitly invited client must fail closed while pending.
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), false);
       assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, secondWeb.clientId), false);
       assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, foreignWeb.clientId), false);
       assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "web"), false);
@@ -1021,6 +1027,12 @@ async function main() {
         where: { tenantId: tenantA.id, membershipId: memberC.id, oauthApplicationId: apps[0].id },
       });
       assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id), { status: "ready" });
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), true);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, secondWeb.clientId), false);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, foreignWeb.clientId), false);
+      assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "web"), false);
+      assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "cli"), false);
+      assert.equal(await consumerService.mayIssueMcpDcrToken(issuer, userCId), false);
       const issuedC = await runOidcAuthorizationE2E({
         issuer, projectId: projectA, foreignProjectId: projectB,
         clientId: web.clientId, clientSecret: web.clientSecret,
