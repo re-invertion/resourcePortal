@@ -6,6 +6,7 @@
     "test",
     "**/*.spec.ts",
     "scripts/tenant-oidc-browser-e2e.ts",
+    "scripts/tenant-oidc-invitation-browser-e2e.ts",
     "scripts/tenant-oidc-live-e2e.ts"
   ]
 }

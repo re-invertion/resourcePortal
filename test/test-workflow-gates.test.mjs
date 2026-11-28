@@ -13,6 +13,17 @@ test('all RP GitHub workflow definitions parse as YAML with jobs',()=>{
     assert.ok(Object.keys(workflow.jobs).length>0,name);
   }
 });
+test('Playwright-dependent invitation harness is excluded from production build but exercised by real HTTPS CI',()=>{
+  const build=JSON.parse(readFileSync(new URL('../packages/resourceportal-api/tsconfig.build.json',import.meta.url),'utf8'));
+  const scripts=['tenant-oidc-browser-e2e.ts','tenant-oidc-invitation-browser-e2e.ts','tenant-oidc-live-e2e.ts'];
+  for(const name of scripts) assert.ok(build.exclude.includes('scripts/'+name),name);
+  const live=readFileSync(new URL('../packages/resourceportal-api/scripts/tenant-oidc-live-e2e.ts',import.meta.url),'utf8');
+  assert.ok(live.includes('registerInvitedHuman({'));
+  const run=readFileSync(new URL('../scripts/run-tenant-oidc-https-e2e.sh',import.meta.url),'utf8');
+  assert.ok(run.includes('ts-node --files scripts/tenant-oidc-live-e2e.ts'));
+  const gate=load('tenant-oidc-live.yml');
+  assert.ok(gate.on.pull_request.paths.includes('packages/resourceportal-api/scripts/tenant-oidc-invitation-browser-e2e.ts'));
+});
 test('Fast Fix PR uses scoped validation while all main pushes run full CI',()=>{
   const fastfix=load('fastfix.yml'),ci=load('ci.yml');
   assert.ok(fastfix.on.push.branches.includes('main'));
