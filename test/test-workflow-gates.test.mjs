@@ -538,7 +538,7 @@ test('SEC-04 executes actual final aggregation: missing, skipped, failed, cancel
     CANDIDATE:'success',MODE:'fastfix',VPN_SMOKE:'false',SWARM_SMOKE:'false',
     CAPACITY_SMOKE:'false',FEDERATION_REQUIRED:'false',INSTALLER_REQUIRED:'false',
     SWARM:'skipped',CAPACITY:'skipped',FEDERATION:'skipped',INSTALLER:'skipped',TENANT_OIDC:'skipped',
-    LOGIN_V2_REQUIRED:'true',LOGIN_V2:'success',LOGIN_V2_TESTED_SHA:sha,GITHUB_SHA:sha,
+    LOGIN_V2_REQUIRED:'true',LOGIN_V2:'success',LOGIN_V2_TESTED_SHA:sha,TENANT_OIDC_TESTED_SHA:sha,GITHUB_SHA:sha,
   };
   for (const mode of ['fastfix','milestone']) {
     const env={...baseline,MODE:mode};
@@ -561,5 +561,31 @@ test('SEC-04 executes actual final aggregation: missing, skipped, failed, cancel
       assert.equal(bad.status,1);
       assert.match(bad.stderr,/Missing mandatory Login V2 test plan/);
     }
+  }
+});
+
+test('#537 verifies real HTTPS tenant OIDC candidate SHA and fail-closed aggregation',()=>{
+  const workflow=load('tenant-oidc-live.yml');
+  const job=workflow.jobs['real-https-project-grants'];
+  const check=job.steps.find(step=>step.id==='real-https-oidc');
+  assert.equal(job.steps.find(step=>step.uses==='actions/checkout@v4').with.ref,'${{ github.sha }}');
+  assert.equal(check['continue-on-error'],undefined);
+  assert.ok(check.run.indexOf('bash scripts/run-tenant-oidc-https-e2e.sh')<check.run.indexOf('tested_sha='));
+  const sha='a'.repeat(40);
+  const run=load('release-readiness.yml').jobs['release-ready'].steps[0].run;
+  const env={...process.env,CANDIDATE:'success',MODE:'fastfix',VPN_SMOKE:'false',
+    SWARM_SMOKE:'false',CAPACITY_SMOKE:'false',FEDERATION_REQUIRED:'true',INSTALLER_REQUIRED:'false',
+    SWARM:'skipped',CAPACITY:'skipped',FEDERATION:'success',INSTALLER:'skipped',
+    TENANT_OIDC:'success',TENANT_OIDC_TESTED_SHA:sha,
+    LOGIN_V2_REQUIRED:'true',LOGIN_V2:'success',LOGIN_V2_TESTED_SHA:sha,GITHUB_SHA:sha};
+  const execute=changes=>spawnSync('bash',['-c',run],{encoding:'utf8',env:{...env,...changes}});
+  assert.equal(execute({}).status,0);
+  for(const result of ['skipped','failure','cancelled','']) {
+    assert.equal(execute({TENANT_OIDC:result}).status,1);
+  }
+  for(const testedSha of ['', 'b'.repeat(40)]) {
+    const bad=execute({TENANT_OIDC_TESTED_SHA:testedSha});
+    assert.equal(bad.status,1);
+    assert.match(bad.stderr,/Missing or mismatched HTTPS tenant OIDC candidate evidence/);
   }
 });

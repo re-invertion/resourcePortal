@@ -7,7 +7,9 @@
  */
 import assert from "node:assert/strict";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer, type RequestListener } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import { readFileSync } from "node:fs";
 
 export type ActionProofEvent = {
   userId: string | null;
@@ -38,6 +40,7 @@ export async function startActionProof(input: {
   testUserId: string;
   testProjectId: string;
   targetName?: string;
+  https?: boolean;
   // Optional production-service test policy. The HTTP listener stays CI-only,
   // but delegated authorization uses real RP Prisma grants and signed bytes.
   authorize?: (raw: Buffer, signature: string, signingKey: string) => Promise<void>;
@@ -52,12 +55,14 @@ export async function startActionProof(input: {
   let signingKey = "";
   let deniedClientId: string | null = null;
   let temporarilyUnavailable = false;
-  const server = createServer((request, response) => {
+  const actionPath = input.https ? "/api/app-consumer-actions/preaccesstoken" : "/action";
+  const endpoint = (input.https ? "https" : "http") + "://localhost:8090" + actionPath;
+  const handler: RequestListener = (request, response) => {
     if (request.url === "/health" && request.method === "GET") {
       response.writeHead(200).end("ok");
       return;
     }
-    if (request.url !== "/action" || request.method !== "POST") {
+    if (request.url !== actionPath || request.method !== "POST") {
       response.writeHead(404).end();
       return;
     }
@@ -115,7 +120,11 @@ export async function startActionProof(input: {
         "content-type": "application/json",
       }).end("{}");
     })().catch(() => response.writeHead(500).end());
-  });
+  };
+  const server = input.https ? createHttpsServer({
+    cert: readFileSync("../../var/federation/zitadel/tls/issuer.crt"),
+    key: readFileSync("../../var/federation/zitadel/tls/issuer.key"),
+  }, handler) : createServer(handler);
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -125,7 +134,7 @@ export async function startActionProof(input: {
   try {
     const target = await input.api<{ id?: string; signingKey?: string }>(
       "POST", "/v2/actions/targets",
-      { name: input.targetName ?? "rp-398-ephemeral-client-gate-proof", endpoint: "http://localhost:8090/action",
+      { name: input.targetName ?? "rp-398-ephemeral-client-gate-proof", endpoint,
         timeout: "5s", restWebhook: { interruptOnError: true },
         payloadType: "PAYLOAD_TYPE_JSON" },
     );
@@ -146,7 +155,7 @@ export async function startActionProof(input: {
     } }>("GET", "/v2/actions/targets/" + target.id);
     assert.ok(readBack.target, "Isolated Action target metadata is missing");
     assert.equal(readBack.target.id, target.id, "Isolated Action target readback lost its ID");
-    assert.equal(readBack.target.endpoint, "http://localhost:8090/action",
+    assert.equal(readBack.target.endpoint, endpoint,
       "Isolated Action target endpoint was modified during setup");
     assert.equal(readBack.target.signingKey, signingKey,
       "Isolated Action target signing key differs from creation response");
@@ -172,6 +181,7 @@ export async function startActionProof(input: {
 
     let closed = false;
     return {
+      targetId: target.id!, endpoint, signingKey,
       events: () => events.map(e => ({ ...e })),
       denyClient(clientId: string) { assert.ok(clientId); deniedClientId = clientId; },
       simulateOutage(enabled: boolean) { temporarilyUnavailable = enabled; },

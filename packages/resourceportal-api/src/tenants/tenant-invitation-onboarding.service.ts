@@ -47,7 +47,11 @@ export class TenantInvitationOnboardingService {
         url.search || url.hash || url.username || url.password) {
       throw new ServiceUnavailableException("Invalid secure invitation callback configuration");
     }
-    return { id, secret, redirectUri };
+    const organizationId = this.config.get<string>("ZITADEL_ORGANIZATION_ID");
+    if (!organizationId || !/^\d{1,64}$/.test(organizationId)) {
+      throw new ServiceUnavailableException("Invitation organization is not configured");
+    }
+    return { id, secret, redirectUri, organizationId };
   }
 
   private async invitation(token: string) {
@@ -79,7 +83,7 @@ export class TenantInvitationOnboardingService {
     url.searchParams.set("client_id", client.id);
     url.searchParams.set("redirect_uri", client.redirectUri);
     url.searchParams.set("response_type", "code");
-    url.searchParams.set("scope", "openid profile email");
+    url.searchParams.set("scope", `openid profile email urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:id:${client.organizationId}`);
     url.searchParams.set("code_challenge", createHash("sha256").update(verifier).digest("base64url"));
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", state);

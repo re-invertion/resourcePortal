@@ -139,6 +139,13 @@ export class OidcAuthService {
         this.getEmail(human) !== invitedEmail.trim().toLowerCase()) {
       throw new UnauthorizedException("Verified invitation email mismatch");
     }
+    // A requested org scope controls login context, not proof of ownership.
+    // Require the issuer-signed resource owner claim before linking/provisioning.
+    const organization = this.config.get<string>("ZITADEL_ORGANIZATION_ID");
+    if (!organization || !/^\d{1,64}$/.test(organization) ||
+        claims["urn:zitadel:iam:user:resourceowner:id"] !== organization) {
+      throw new UnauthorizedException("Invitation identity organization is not verified");
+    }
     // Never merge two distinct issuer+subject identities based on email alone.
     // Only the explicit, validated invitation callback can create a new User
     // when the normal OIDC_AUTO_PROVISION_USERS setting is disabled.

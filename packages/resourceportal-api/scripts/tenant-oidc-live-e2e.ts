@@ -7,6 +7,10 @@ import "reflect-metadata";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { ConfigService } from "@nestjs/config";
+import { OidcAuthService } from "../src/auth/oidc-auth.service";
+import { TenantsService } from "../src/tenants/tenants.service";
+import { TenantInvitationOnboardingService } from "../src/tenants/tenant-invitation-onboarding.service";
+import { invitationCallback, registerInvitedHuman, syntheticInvitation } from "./tenant-oidc-invitation-browser-e2e";
 import { MembershipStatus, PrismaClient, UserStatus } from "@prisma/client";
 import type { PrismaService } from "../src/prisma/prisma.service";
 import { TenantOidcService } from "../src/tenant-oidc/tenant-oidc.service";
@@ -859,6 +863,32 @@ async function main() {
     assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userAId, "web"), false);
     assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userBId, "web"), false);
 
+    // Create an identity-only client on the actual bootstrap project, not
+    // on a tenant project. Default and owner organizations must differ.
+    const defaultOrg = await api<{ org?: { id?: string } }>("GET", "/admin/v1/orgs/default");
+    assert.ok(defaultOrg.org?.id && defaultOrg.org.id !== orgId, "Invitation regression requires distinct organizations");
+    const inviteClient = await api<{ clientId?: string; clientSecret?: string }>(
+      "POST", "/management/v1/projects/" + encodeURIComponent(required("ZITADEL_PROJECT_ID")) + "/apps/oidc", {
+        name: "rp537-identity-only-" + suffix,
+        redirectUris: [invitationCallback],
+        responseTypes: ["OIDC_RESPONSE_TYPE_CODE"],
+        grantTypes: ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"],
+        appType: "OIDC_APP_TYPE_WEB", authMethodType: "OIDC_AUTH_METHOD_TYPE_BASIC",
+        version: "OIDC_VERSION_1_0", devMode: false, idTokenUserinfoAssertion: true,
+      });
+    assert.ok(inviteClient.clientId && inviteClient.clientSecret, "Isolated invitation client was not provisioned");
+    const smtp = await api<{ id?: string }>("POST", "/admin/v1/email/smtp", {
+      senderAddress: "no-reply@example.test", senderName: "RP isolated invitation",
+      host: "127.0.0.1:1025", tls: false, none: {},
+    });
+    assert.ok(smtp.id, "Isolated SMTP provider was not created");
+    await api("POST", "/admin/v1/email/" + encodeURIComponent(smtp.id) + "/_activate", {});
+    Object.assign(process.env, {
+      RP_INVITATION_ONBOARDING_ENABLED: "true",
+      OIDC_INVITATION_CLIENT_ID: inviteClient.clientId,
+      OIDC_INVITATION_CLIENT_SECRET: inviteClient.clientSecret,
+      OIDC_INVITATION_REDIRECT_URI: invitationCallback,
+    });
     // The live target's signing key is returned by ZITADEL at creation.
     // Use exactly that key for the production validator, not a fixture secret.
     let currentSigningKey = "";
@@ -868,6 +898,8 @@ async function main() {
       RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY: currentSigningKey,
       OIDC_ISSUER_URL: issuer,
       OIDC_CLIENT_ID: "rp-native-client-not-in-this-e2e",
+      OIDC_INVITATION_CLIENT_ID: inviteClient.clientId!,
+      RP_INVITATION_ONBOARDING_ENABLED: "true",
     } as Record<string, string>)[key] } as unknown as ConfigService;
     // Existing integration exercises tenant application grants, not ChatGPT
     // DCR. Keep an explicit fail-closed verifier for the newer constructor.
@@ -878,6 +910,7 @@ async function main() {
     const consumerGate = await startActionProof({
       api, issuer, testUserId: userAId, testProjectId: projectA,
       targetName: "rp-398-real-prisma-client-grants-" + suffix,
+      https: true,
       async authorize(raw, signature, signingKey) {
         currentSigningKey = signingKey;
         try {
@@ -929,48 +962,78 @@ async function main() {
       });
     let suspendedB = false;
     try {
-      // #463: simulate the actual delay between the local exact-client
-      // entitlement and assignment of a native tenant project grant, using
-      // a NEW sso-login-only member (no RP management permissions).
-      // Upstream assignment is deliberately held until readiness is observed
-      // pending; the already certified real Actions V2 execution remains live.
-      const userCId = await createZitadelHuman(suffix + "-c");
-      const userC = await prisma.user.create({ data: {
-        email: "oidc-live-" + suffix + "-c@rp.invalid",
-        displayName: "RP Delayed SSO E2E",
-        status: UserStatus.Active,
-        identities: { create: { providerType: "zitadel", issuer, externalSubject: userCId } },
-      } });
-      const memberC = await prisma.tenantMembership.create({ data: {
-        tenantId: tenantA.id, userId: userC.id, createdBy: userA.id,
-        status: MembershipStatus.Active,
-        roles: { create: [{ roleId: "sso-login" }] },
-      } });
-      const onlyA = await prisma.tenantAppClientGrant.create({ data: {
-        tenantId: tenantA.id, membershipId: memberC.id,
-        oauthApplicationId: apps[0].id, createdBy: userA.id, updatedBy: userA.id,
-      } });
-      // RP's per-client Action alone would approve A, but ZITADEL's native
-      // project check does not yet have the corresponding membership grant.
+      // #537: browser registration through real RP invitation start/complete,
+      // real verified ZITADEL mail, real membership and exact-client grant.
+      // Keep auto activation controlled by the test so readiness can be
+      // observed before calling the real reconciliation/activation path.
+      const invitationData = syntheticInvitation();
+      const p = prisma as unknown as PrismaService;
+      const invitationTenants = new TenantsService(p, {
+        sendTenantInvitation: () => Promise.resolve({ attempted: false, sent: false }),
+      } as never, tenants);
+      const onboarding = new TenantInvitationOnboardingService(
+        p, new OidcAuthService(config, p), invitationTenants, config);
+      Object.assign(process.env, {
+        RP_APP_CONSUMER_ACTIONS_V2_ENABLED: "true",
+        RP_APP_CONSUMER_ACTIONS_V2_CERTIFIED: "true",
+        RP_APP_CONSUMER_ACTIONS_V2_TARGET_ID: consumerGate.targetId,
+        RP_APP_CONSUMER_ACTIONS_V2_CALLBACK_URL: consumerGate.endpoint,
+        RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY: consumerGate.signingKey,
+      });
+      const invite = await invitationTenants.createInvitation(tenantA.id, {
+        email: invitationData.email, roleIds: ["sso-login"],
+        oauthApplicationIds: [apps[0].id], nativeApplicationKeys: [],
+      }, { id: userA.id, email: userA.email, displayName: userA.displayName, status: UserStatus.Active });
+      const completed = await registerInvitedHuman({
+        onboarding, token: invite.token, ...invitationData,
+      });
+      assert.equal(completed.tenantId, tenantA.id);
+      assert.equal(completed.webGranted, false);
+      assert.notEqual(completed.ssoProvisioning.status, "ready");
+      const userC = await prisma.user.findUniqueOrThrow({
+        where: { email: invitationData.email }, include: { identities: true },
+      });
+      assert.equal(userC.identities.length, 1);
+      const userCId = userC.identities[0].externalSubject;
+      await projects.verifyMemberOrganization(userCId);
       assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), true);
       assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, secondWeb.clientId), false);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, foreignWeb.clientId), false);
+      assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "web"), false);
+      assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "cli"), false);
+      assert.equal(await consumerService.mayIssueMcpDcrToken(issuer, userCId), false);
       assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id),
         { status: "pending", reason: "UPSTREAM_GRANT_PENDING" });
-      // Controlled barrier release: real Management API persists the missing
-      // role assignment. This proves readiness against the actual issuer,
-      // not against mocked verification or merely an RP local grant.
-      const remoteGrantC = await projects.assignMember(userCId, projectA);
-      const grantC = await prisma.tenantOidcGrant.create({ data: {
-        tenantId: tenantA.id, userId: userC.id, zitadelUserId: userCId,
-        zitadelGrantId: remoteGrantC, status: "Active",
-      } });
+      await tenants.activate(tenantA.id, true);
+      const grantC = await prisma.tenantOidcGrant.findFirstOrThrow({
+        where: { tenantId: tenantA.id, userId: userC.id },
+      });
+      assert.ok(grantC.zitadelGrantId);
+      const remoteGrantC = grantC.zitadelGrantId;
+      await tenants.activate(tenantA.id, true);
+      assert.equal((await prisma.tenantOidcGrant.findFirstOrThrow({
+        where: { tenantId: tenantA.id, userId: userC.id },
+      })).zitadelGrantId, remoteGrantC, "Repeated reconciliation changed the grant");
+      const memberC = await prisma.tenantMembership.findUniqueOrThrow({
+        where: { userId_tenantId: { userId: userC.id, tenantId: tenantA.id } },
+      });
+      const onlyA = await prisma.tenantAppClientGrant.findFirstOrThrow({
+        where: { tenantId: tenantA.id, membershipId: memberC.id, oauthApplicationId: apps[0].id },
+      });
       assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id), { status: "ready" });
       const issuedC = await runOidcAuthorizationE2E({
         issuer, projectId: projectA, foreignProjectId: projectB,
         clientId: web.clientId, clientSecret: web.clientSecret,
-        userId: userCId, userName: "oidc-live-" + suffix + "-c",
-        password: "E2e!Test-" + suffix + "-c", skipLogout: true,
+        userId: userCId, userName: invitationData.email,
+        password: invitationData.password, skipLogout: true,
       });
+      await assert.rejects(runOidcAuthorizationE2E({
+        issuer, projectId: projectA, foreignProjectId: projectB,
+        clientId: secondWeb.clientId, clientSecret: secondWeb.clientSecret,
+        userId: userCId, userName: invitationData.email, password: invitationData.password,
+      }), /OIDC_TOKEN_EXCHANGE_DENIED/);
+      assert.ok(consumerGate.events().some(e => e.userId === userCId &&
+        e.clientId === secondWeb.clientId && e.decision === "deny"));
       const renewedC = await refreshClient(web.clientId, web.clientSecret, issuedC.refreshToken);
       assert.equal(renewedC.status, 200, "Newly provisioned user C could not refresh allowed client A");
       const tokenC = await renewedC.json() as { refresh_token?: string };
@@ -992,7 +1055,7 @@ async function main() {
       assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id),
         { status: "pending", reason: "UPSTREAM_GRANT_UNVERIFIED" });
       await prisma.tenantOidcGrant.delete({ where: { id: grantC.id } });
-      console.log("PASS: #463 real delayed SSO-only member: pending before grant, " +
+      console.log("PASS: #537/#463 real browser invitation and SSO-only member: pending before grant, " +
         "native verified ready, client A token, B denied, revocation and remote-loss pending");
 
       // Real signed approval for both isolated tenants.
@@ -1102,6 +1165,11 @@ async function main() {
           where: { id: members[1].id }, data: { status: MembershipStatus.Active },
         });
       }
+      delete process.env.RP_APP_CONSUMER_ACTIONS_V2_ENABLED;
+      delete process.env.RP_APP_CONSUMER_ACTIONS_V2_CERTIFIED;
+      delete process.env.RP_APP_CONSUMER_ACTIONS_V2_TARGET_ID;
+      delete process.env.RP_APP_CONSUMER_ACTIONS_V2_CALLBACK_URL;
+      delete process.env.RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY;
       await consumerGate.close();
     }
 

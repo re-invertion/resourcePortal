@@ -460,6 +460,7 @@ jobs:
           FEDERATION: ${{ needs.federation.result }}
           INSTALLER: ${{ needs.installer.result }}
           TENANT_OIDC: ${{ needs.tenant-oidc.result }}
+          TENANT_OIDC_TESTED_SHA: ${{ needs.tenant-oidc.outputs.tested_sha }}
           LOGIN_V2_REQUIRED: ${{ needs.candidate.outputs.login_v2_required }}
           LOGIN_V2: ${{ needs.login-v2.result }}
           LOGIN_V2_TESTED_SHA: ${{ needs.login-v2.outputs.tested_sha }}
@@ -497,6 +498,7 @@ jobs:
           if [[ "$MODE" == milestone || "$FEDERATION_REQUIRED" == true ]]; then
             verify_gate federation "$FEDERATION" true
             verify_gate tenant-oidc "$TENANT_OIDC" true
+            [[ -n "$GITHUB_SHA" && "$TENANT_OIDC_TESTED_SHA" == "$GITHUB_SHA" ]] || { echo "Missing or mismatched HTTPS tenant OIDC candidate evidence" >&2; exit 1; }
           else
             verify_gate federation "$FEDERATION" false
             verify_gate tenant-oidc "$TENANT_OIDC" false

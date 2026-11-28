@@ -77,13 +77,36 @@ export class ZitadelTenantProjectService {
     }
   }
 
-  async verifyMemberGrant(userId: string, grantId: string, projectId: string): Promise<void> {
+  /** Native RP identities only. An org-scoped management request is not
+   * proof that the returned user belongs to that organization. */
+  async verifyMemberOrganization(userId: string): Promise<void> {
+    const organization = this.config.get<string>("ZITADEL_ORGANIZATION_ID");
     const response = await this.request<{
-      userGrant?: { projectId?: string; roleKeys?: string[] };
+      user?: { id?: string; state?: string; details?: { resourceOwner?: string } };
+    }>("GET", `/management/v1/users/${encodeURIComponent(userId)}`);
+    if (!organization || response.user?.id !== userId ||
+        response.user.state !== "USER_STATE_ACTIVE" ||
+        response.user.details?.resourceOwner !== organization) {
+      throw new ServiceUnavailableException("ZITADEL member organization or active identity is not verified");
+    }
+  }
+
+  async verifyMemberGrant(userId: string, grantId: string, projectId: string): Promise<void> {
+    await this.readProject(projectId);
+    await this.verifyMemberOrganization(userId);
+    const response = await this.request<{
+      userGrant?: { id?: string; userId?: string; projectId?: string; roleKeys?: string[];
+        state?: string; details?: { resourceOwner?: string }; projectGrantId?: string };
     }>("GET", `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`);
-    if (response.userGrant?.projectId !== projectId ||
-        !response.userGrant.roleKeys?.includes("rp.tenant.member")) {
+    const grant = response.userGrant;
+    if (grant?.id !== grantId || grant.userId !== userId || grant.projectId !== projectId ||
+        grant.state !== "USER_GRANT_STATE_ACTIVE" || grant.projectGrantId ||
+        grant.details?.resourceOwner !== this.config.get<string>("ZITADEL_ORGANIZATION_ID") ||
+        !grant.roleKeys?.includes("rp.tenant.member")) {
       throw new ServiceUnavailableException("ZITADEL member grant does not match this tenant project");
+    }
+    if (await this.findExistingMemberGrant(userId, projectId) !== grantId) {
+      throw new ServiceUnavailableException("ZITADEL tenant membership grant is not uniquely verified");
     }
   }
 
@@ -154,10 +177,16 @@ export class ZitadelTenantProjectService {
       query: { limit: 100 },
       queries: [{ userIdQuery: { userId } }],
     });
-    if (Number(response.details?.totalResult ?? 0) > (response.result?.length ?? 0)) {
+    // Proto JSON omits empty repeated fields and the zero total, but a
+    // missing details envelope or an inconsistent nonzero total is not an
+    // authoritative empty search.
+    const rows = response.result ?? [];
+    const total = Number(response.details?.totalResult ?? 0);
+    if (!response.details || !Array.isArray(rows) || !Number.isSafeInteger(total) ||
+        total !== rows.length || total > 100) {
       throw new ServiceUnavailableException("ZITADEL grant search is incomplete; manual recovery required");
     }
-    const found = (response.result ?? []).filter((row) =>
+    const found = rows.filter((row) =>
       row.userId === userId && row.projectId === projectId &&
       row.roleKeys?.includes("rp.tenant.member"),
     );
@@ -190,7 +219,8 @@ export class ZitadelTenantProjectService {
 
   async readProject(projectId: string) {
     const response = await this.request<{
-      project?: { id?: string; projectRoleCheck?: boolean; hasProjectCheck?: boolean };
+      project?: { id?: string; projectRoleCheck?: boolean; hasProjectCheck?: boolean;
+        state?: string; details?: { resourceOwner?: string } };
     }>("GET", `/management/v1/projects/${encodeURIComponent(projectId)}`);
     const project = response.project;
     if (
@@ -199,6 +229,11 @@ export class ZitadelTenantProjectService {
       project.hasProjectCheck !== true
     ) {
       throw new ServiceUnavailableException("Tenant ZITADEL project security checks are not enabled");
+    }
+    if (project.state !== "PROJECT_STATE_ACTIVE" ||
+        !this.config.get<string>("ZITADEL_ORGANIZATION_ID") ||
+        project.details?.resourceOwner !== this.config.get<string>("ZITADEL_ORGANIZATION_ID")) {
+      throw new ServiceUnavailableException("Tenant ZITADEL project organization or active state is not verified");
     }
     return project;
   }
@@ -279,6 +314,7 @@ export class ZitadelTenantProjectService {
     }
     const response = await fetch(`${base}${path}`, {
       method,
+      redirect: "error",
       headers: {
         authorization: `Bearer ${token}`,
         "x-zitadel-orgid": orgId,

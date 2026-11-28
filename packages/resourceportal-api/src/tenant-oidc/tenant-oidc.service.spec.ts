@@ -20,6 +20,7 @@ function fixture(configValues: Record<string, string> = {}) {
     verifyIssuerSecurity: vi.fn().mockResolvedValue(undefined),
     verifyAppConsumerActionsV2Gate: vi.fn().mockResolvedValue(undefined),
     verifyMemberGrant: vi.fn().mockResolvedValue(undefined),
+    verifyMemberOrganization: vi.fn().mockResolvedValue(undefined),
     assignMember: vi.fn().mockResolvedValue("grant-new"),
     findExistingMemberGrant: vi.fn().mockResolvedValue(null),
     revokeMember: vi.fn().mockResolvedValue(undefined),

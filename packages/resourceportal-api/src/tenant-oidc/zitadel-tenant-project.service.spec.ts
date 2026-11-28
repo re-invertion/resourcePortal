@@ -66,7 +66,7 @@ describe("ZITADEL tenant OIDC project security", () => {
         details: { totalResult: "1" },
       }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
-        project: { id: "123", projectRoleCheck: true, hasProjectCheck: true },
+        project: { id: "123", projectRoleCheck: true, hasProjectCheck: true, state: "PROJECT_STATE_ACTIVE", details: { resourceOwner: "global-org" } },
       }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(service().findExistingProjectForTenant("tenant-a")).resolves.toBe("123");
@@ -202,14 +202,40 @@ describe("ZITADEL tenant OIDC project security", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it("cross-checks existing ZITADEL grants against the intended tenant project", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify({
-      userGrant: { projectId: "project-7", roleKeys: ["rp.tenant.member"] },
-    }), { status: 200 }))));
-    await expect(service().verifyMemberGrant("user-1", "grant-1", "project-7"))
-      .resolves.toBeUndefined();
-    await expect(service().verifyMemberGrant("user-1", "grant-1", "wrong-project"))
-      .rejects.toThrow("does not match this tenant");
+  const project = { id: "project-7", projectRoleCheck: true, hasProjectCheck: true,
+    state: "PROJECT_STATE_ACTIVE", details: { resourceOwner: "global-org" } };
+  const user = { id: "user-1", state: "USER_STATE_ACTIVE", details: { resourceOwner: "global-org" } };
+  const grant = { id: "grant-1", userId: "user-1", projectId: "project-7",
+    state: "USER_GRANT_STATE_ACTIVE", details: { resourceOwner: "global-org" }, roleKeys: ["rp.tenant.member"] };
+  function mockGrantProof(overrides: { project?: unknown; user?: unknown; grant?: unknown; result?: unknown[] } = {}) {
+    const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+    const mock = vi.fn()
+      .mockResolvedValueOnce(json({ project: overrides.project ?? project }))
+      .mockResolvedValueOnce(json({ user: overrides.user ?? user }))
+      .mockResolvedValueOnce(json({ userGrant: overrides.grant ?? grant }))
+      .mockResolvedValueOnce(json({ details: { totalResult: (overrides.result ?? [grant]).length }, result: overrides.result ?? [grant] }));
+    vi.stubGlobal("fetch", mock);
+    return mock;
+  }
+  it("verifies native active identity, project owner and unique active direct member grant", async () => {
+    mockGrantProof();
+    await expect(service().verifyMemberGrant("user-1", "grant-1", "project-7")).resolves.toBeUndefined();
+  });
+  it.each([
+    { project: { ...project, details: { resourceOwner: "foreign-org" } } },
+    { project: { ...project, details: undefined } },
+    { user: { ...user, details: { resourceOwner: "foreign-org" } } },
+    { user: { ...user, details: undefined } },
+    { user: { ...user, state: "USER_STATE_INACTIVE" } },
+    { grant: { ...grant, userId: "other" } },
+    { grant: { ...grant, projectId: "other" } },
+    { grant: { ...grant, state: "USER_GRANT_STATE_INACTIVE" } },
+    { grant: { ...grant, projectGrantId: "foreign-project-grant" } },
+    { result: [grant, { ...grant, id: "duplicate" }] },
+    { result: [] },
+  ])("fails closed when upstream authorization evidence is invalid", async (overrides) => {
+    mockGrantProof(overrides);
+    await expect(service().verifyMemberGrant("user-1", "grant-1", "project-7")).rejects.toThrow();
   });
   it("retrieves a previously assigned tenant grant via the documented global ZITADEL search endpoint", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
@@ -224,6 +250,21 @@ describe("ZITADEL tenant OIDC project security", () => {
     expect(url).toBe("https://api.example.com/management/v1/users/grants/_search");
     const requestBody: unknown = JSON.parse(init.body as string);
     expect(requestBody).toMatchObject({ queries: [{ userIdQuery: { userId: "user-1" } }] });
+  });
+
+  it.each([
+    {},
+    { details: {}, result: [{ id: "unexpected" }] },
+    { details: { totalResult: 1 }, result: [] },
+    { details: { totalResult: "invalid" }, result: [] },
+  ])("rejects malformed or inconsistent grant inventory", async (inventory) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(inventory), { status: 200 })));
+    await expect(service().findExistingMemberGrant("user-1", "project-7")).rejects.toThrow();
+  });
+
+  it("accepts protobuf JSON empty grant inventory with details", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ details: {} }), { status: 200 })));
+    await expect(service().findExistingMemberGrant("user-1", "project-7")).resolves.toBeNull();
   });
 
   it("fails closed on an ambiguous or truncated ZITADEL membership grant search", async () => {

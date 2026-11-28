@@ -292,6 +292,8 @@ export class TenantOidcService {
             continue;
           }
 
+          await this.zitadel.verifyMemberOrganization(identity.externalSubject);
+
           // Persist a recoverable intent BEFORE creating upstream authorization.
           // If the process dies after ZITADEL succeeds, next reconciliation finds
           // the remote assignment and fills its existing row instead of duplicating.
@@ -306,6 +308,7 @@ export class TenantOidcService {
             identity.externalSubject, provider.zitadelProjectId,
           );
           try {
+            await this.zitadel.verifyMemberGrant(identity.externalSubject, grantId, provider.zitadelProjectId);
             await tx.tenantOidcGrant.update({
               where: { id: pending.id },
               data: { zitadelGrantId: grantId, status: "Active" },

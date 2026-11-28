@@ -8,6 +8,7 @@ const configValues: Record<string, string> = {
   OIDC_INVITATION_CLIENT_ID: "independent-onboard-client",
   OIDC_INVITATION_CLIENT_SECRET: "separate-confidential-client-secret-00001",
   OIDC_INVITATION_REDIRECT_URI: "https://rp.example.test/api/invitations/onboard/callback",
+  ZITADEL_ORGANIZATION_ID: "123456789",
   OIDC_CLIENT_ID: "rp-web-client",
   OIDC_CLI_CLIENT_ID: "rp-cli-client",
 };
@@ -55,7 +56,7 @@ describe("#430 first-login invitation onboarding client (no RP session)", () => 
     expect(url.origin).toBe("https://auth.example.test");
     expect(url.searchParams.get("client_id")).toBe(configValues.OIDC_INVITATION_CLIENT_ID);
     expect(url.searchParams.get("redirect_uri")).toBe(configValues.OIDC_INVITATION_REDIRECT_URI);
-    expect(url.searchParams.get("scope")).toBe("openid profile email");
+    expect(url.searchParams.get("scope")).toBe("openid profile email urn:zitadel:iam:user:resourceowner urn:zitadel:iam:org:id:123456789");
     expect(url.searchParams.has("refresh_token")).toBe(false);
     expect(url.searchParams.get("nonce")).toBe(request.state);
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
@@ -89,12 +90,14 @@ describe("#430 first-login invitation onboarding client (no RP session)", () => 
   });
 
   it("rejects same physical client as RP Web/CLI, disabled feature or non-HTTPS callback", async () => {
-    for(const values of [
+    for(const values of <Record<string, string>[]>[
       { RP_INVITATION_ONBOARDING_ENABLED: "false" },
       { OIDC_INVITATION_CLIENT_ID: configValues.OIDC_CLIENT_ID },
       { OIDC_INVITATION_CLIENT_ID: configValues.OIDC_CLI_CLIENT_ID },
       { OIDC_INVITATION_REDIRECT_URI: "http://rp.example.test/api/invitations/onboard/callback" },
       { OIDC_INVITATION_CLIENT_SECRET: "" },
+      { ZITADEL_ORGANIZATION_ID: "" },
+      { ZITADEL_ORGANIZATION_ID: "invalid org" },
     ]) {
       const f = setup(values);
       await expect(f.service.start(rawToken, false)).rejects.toThrow();

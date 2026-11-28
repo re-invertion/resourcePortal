@@ -274,7 +274,7 @@ const commands = {
 const classifiers = [
   // Explicit paths only: new SSO test surfaces must not evade real provider,
   // federation, installer or Swarm checks (including on merge_group).
-  [/^packages\/resourceportal-api\/scripts\/tenant-oidc-(?:device-project-grants|device-unapproved|totp)-e2e\.ts$/, ["identity", "security", "workflow", "sso-live"]],
+  [/^packages\/resourceportal-api\/scripts\/tenant-oidc-(?:device-project-grants|device-unapproved|totp|invitation-browser)-e2e\.ts$/, ["identity", "security", "workflow", "sso-live"]],
   [/^scripts\/(?:audit-sandbox-dcr-orphans\.mjs|run-mcp-resource-oauth-postgres-e2e\.cjs)$/, ["identity", "security", "mcp-oauth", "workflow", "sso-live"]],
   [/^scripts\/(?:run-tenant-oidc-login-v2-e2e\.sh|tenant-oidc-login-v2-proxy\.cjs)$/, ["identity", "security", "workflow", "sso-live"]],
   [/^test\/federation\/(?:docker-compose\.yml|zitadel-init-steps\.yaml|zitadel-config\.yaml)$/, ["identity", "security", "workflow", "sso-live"]],

@@ -26,6 +26,7 @@ async function createTokenFixture(
   clientClaims?: { audience?: string | string[]; azp?: string; client_id?: string },
   subjectId = "zitadel-user-1",
   omitVerifiedEmail = false,
+  organizationId?: string,
 ) {
   const issuer = "https://issuer.example.com";
   const audience = "resource-portal";
@@ -41,6 +42,7 @@ async function createTokenFixture(
     ...(includeEmail ? { email: "User@Example.com" } : {}),
     ...(omitVerifiedEmail ? {} : { email_verified: emailVerified }),
     name: "Example User",
+    ...(organizationId ? { "urn:zitadel:iam:user:resourceowner:id": organizationId } : {}),
     ...(nonce ? { nonce } : {}),
     ...(clientClaims?.azp ? { azp: clientClaims.azp } : {}),
     ...(clientClaims?.client_id ? { client_id: clientClaims.client_id } : {}),
@@ -768,11 +770,12 @@ describe("#430 onboarding ID tokens cannot authorize ordinary RP API or link unr
     OIDC_CLI_CLIENT_ID: "regular-rp-cli-client",
     OIDC_AUDIENCE: "regular-rp-web-client",
     OIDC_AUTO_PROVISION_USERS: "false",
+    ZITADEL_ORGANIZATION_ID: "123456789",
   });
 
   it("verifies a signed invite-client-specific ID token and nonce, then provisions only the invited subject", async () => {
     const nonce = "N".repeat(43);
-    const fixture = await createTokenFixture(true, true, undefined, nonce);
+    const fixture = await createTokenFixture(true, true, undefined, nonce, undefined, undefined, false, "123456789");
     installOidcFetch(fixture);
     const user = { id: "new-user", email: "user@example.com", displayName: "Example User", status: UserStatus.Active };
     const prisma = {
@@ -908,7 +911,7 @@ describe("#430 onboarding ID tokens cannot authorize ordinary RP API or link unr
 
   it("denies onboarding-client tokens on normal bearer API regardless of RP audience settings", async () => {
     const nonce = "N".repeat(43);
-    const fixture = await createTokenFixture(true, true, undefined, nonce);
+    const fixture = await createTokenFixture(true, true, undefined, nonce, undefined, undefined, false, "123456789");
     installOidcFetch(fixture);
     const cfg = createConfig({
       OIDC_ISSUER_URL: fixture.issuer,
@@ -926,7 +929,7 @@ describe("#430 onboarding ID tokens cannot authorize ordinary RP API or link unr
 
   it("rejects wrong nonce, wrong verified email, unverified email and native client confusion", async () => {
     const nonce = "N".repeat(43);
-    const signed = await createTokenFixture(true, true, undefined, nonce);
+    const signed = await createTokenFixture(true, true, undefined, nonce, undefined, undefined, false, "123456789");
     const unsignedEmail = await createTokenFixture(false, true, undefined, nonce);
     installOidcFetch(signed);
     const prisma = {
@@ -944,9 +947,21 @@ describe("#430 onboarding ID tokens cannot authorize ordinary RP API or link unr
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
+  it.each([undefined, "987654321", "invalid"])("rejects absent or foreign signed organization (%s) before provisioning", async (organizationId) => {
+    const nonce = "N".repeat(43);
+    const fixture = await createTokenFixture(true, true, undefined, nonce, undefined, undefined, false, organizationId);
+    installOidcFetch(fixture);
+    const prisma = { userIdentity: { findUnique: vi.fn() }, user: { create: vi.fn() } };
+    const service = new OidcAuthService(config(fixture.issuer, fixture.audience), prisma as unknown as PrismaService);
+    await expect(service.authenticateInvitationTokens(fixture.token, "access", nonce, "user@example.com"))
+      .rejects.toThrow("Invitation identity organization is not verified");
+    expect(prisma.userIdentity.findUnique).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
+  });
+
   it("never links a second ZITADEL subject to an existing RP User based solely on email", async () => {
     const nonce = "N".repeat(43);
-    const fixture = await createTokenFixture(true, true, undefined, nonce);
+    const fixture = await createTokenFixture(true, true, undefined, nonce, undefined, undefined, false, "123456789");
     installOidcFetch(fixture);
     const prisma = {
       userIdentity: { findUnique: vi.fn().mockResolvedValue(null) },
