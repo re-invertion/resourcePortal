@@ -23,7 +23,7 @@ function fixture(configValues: Record<string, string> = {}) {
     verifyMemberOrganization: vi.fn().mockResolvedValue(undefined),
     assignMember: vi.fn().mockResolvedValue("grant-new"),
     findExistingMemberGrant: vi.fn().mockResolvedValue(null),
-    revokeMember: vi.fn().mockResolvedValue(undefined),
+    revokeMember: vi.fn().mockResolvedValue(true),
   };
   const provider = {
     tenantId,
@@ -654,6 +654,33 @@ describe("Tenant OIDC management fails closed", () => {
       where: { id: "tracked-row" }, data: { zitadelGrantId: replacement ?? "grant-new", status: "Active" },
     });
     expect(f.project.assignMember).toHaveBeenCalledTimes(replacement ? 0 : 1);
+    expect(f.prisma.tenantOidcGrant.update).toHaveBeenCalledWith({
+      where: { id: "tracked-row" }, data: { zitadelGrantId: null, status: "Pending" },
+    });
+    if (!replacement) {
+      expect(f.prisma.tenantOidcGrant.update.mock.invocationCallOrder[0])
+        .toBeLessThan(f.project.assignMember.mock.invocationCallOrder[0]);
+    }
+  });
+
+  it("persists stale-grant recovery intent outside the transaction before a failed commit", async () => {
+    const f = staleGrantFixture();
+    const txUpdate = vi.fn().mockResolvedValue({});
+    const tx = { ...f.prisma, tenantOidcGrant: { ...f.prisma.tenantOidcGrant, update: txUpdate } };
+    f.prisma.$transaction.mockImplementationOnce(async (callback) => {
+      await callback(tx);
+      throw new Error("simulated commit failure");
+    });
+    f.project.verifyMemberGrant.mockRejectedValueOnce(new ZitadelMemberGrantMissing());
+    await expect(f.service.reconcileGrants(tenantId)).rejects.toThrow("simulated commit failure");
+    expect(f.prisma.tenantOidcGrant.update).toHaveBeenCalledExactlyOnceWith({
+      where: { id: "tracked-row" }, data: { zitadelGrantId: null, status: "Pending" },
+    });
+    expect(f.prisma.tenantOidcGrant.update.mock.invocationCallOrder[0])
+      .toBeLessThan(f.project.assignMember.mock.invocationCallOrder[0]);
+    expect(txUpdate).toHaveBeenCalledWith({
+      where: { id: "tracked-row" }, data: { zitadelGrantId: "grant-new", status: "Active" },
+    });
   });
 
   it.each(["upstream timeout", "wrong owner", "ambiguous grant", "HTTP 403"])(
@@ -686,6 +713,42 @@ describe("Tenant OIDC management fails closed", () => {
     }
     expect(f.project.verifyMemberOrganization).toHaveBeenCalledOnce();
   });
+
+  it.each(["disable", "membership removal", "reconcile", "safety monitor"] as const)(
+    "revokes a replacement after a stale tracked ID returns 404: %s", async (path) => {
+      const f = fixture();
+      const grant = { id: "tracked-row", tenantId, userId: "u1",
+        zitadelUserId: "native-u1", zitadelGrantId: "stale-id", status: "Active" };
+      f.prisma.tenantOidcGrant.findMany.mockResolvedValue([grant]);
+      f.prisma.tenantOidcGrant.findUnique = vi.fn().mockResolvedValue(grant);
+      f.prisma.tenantAppConsumer.findMany.mockResolvedValue([{ tenantId, membership: { userId: "u1" } }]);
+      f.project.revokeMember.mockResolvedValueOnce(false);
+      f.project.findExistingMemberGrant.mockResolvedValue("replacement-id");
+      if (path === "disable") await f.service.disable(tenantId);
+      else if (path === "membership removal") await f.service.revokeGrantBeforeMembershipRemoval(tenantId, "u1");
+      else if (path === "reconcile") await f.service.reconcileGrants(tenantId);
+      else await f.service.enforceAppConsumerActionsV2Safety();
+      expect(f.project.revokeMember).toHaveBeenNthCalledWith(1, "native-u1", "stale-id");
+      expect(f.project.findExistingMemberGrant).toHaveBeenCalledWith("native-u1", "123");
+      expect(f.project.revokeMember).toHaveBeenNthCalledWith(2, "native-u1", "replacement-id");
+      expect(f.prisma.tenantOidcGrant.delete).toHaveBeenCalledWith({ where: { id: "tracked-row" } });
+      expect(f.project.revokeMember.mock.invocationCallOrder[1])
+        .toBeLessThan(f.prisma.tenantOidcGrant.delete.mock.invocationCallOrder[0]);
+    });
+
+  it.each(["inventory error", "stale projection", "replacement disappeared"])(
+    "keeps local tracking on unresolved replacement revocation: %s", async (scenario) => {
+      const f = staleGrantFixture();
+      f.project.revokeMember.mockResolvedValueOnce(false);
+      if (scenario === "inventory error") f.project.findExistingMemberGrant.mockRejectedValue(new Error("inventory incomplete"));
+      else if (scenario === "stale projection") f.project.findExistingMemberGrant.mockResolvedValue("stale-id");
+      else {
+        f.project.findExistingMemberGrant.mockResolvedValue("replacement-id");
+        f.project.revokeMember.mockResolvedValueOnce(false);
+      }
+      await expect(f.service.disable(tenantId)).rejects.toThrow();
+      expect(f.prisma.tenantOidcGrant.delete).not.toHaveBeenCalled();
+    });
 
   it("finds an orphaned pending grant during disable and revokes it before deleting its local intent", async () => {
     const f = fixture();

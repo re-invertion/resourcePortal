@@ -13,7 +13,7 @@ import { EncryptionService } from "../src/security/encryption.service";
 import { TenantsService } from "../src/tenants/tenants.service";
 import { TenantInvitationOnboardingService } from "../src/tenants/tenant-invitation-onboarding.service";
 import { invitationCallback, registerInvitedHuman, syntheticInvitation } from "./tenant-oidc-invitation-browser-e2e";
-import { MembershipStatus, PrismaClient, UserStatus } from "@prisma/client";
+import { MembershipStatus, Prisma, PrismaClient, UserStatus } from "@prisma/client";
 import type { PrismaService } from "../src/prisma/prisma.service";
 import { TenantOidcService } from "../src/tenant-oidc/tenant-oidc.service";
 import { TenantOidcAutoRolloutService } from "../src/tenant-oidc/tenant-oidc-auto-rollout.service";
@@ -1228,6 +1228,53 @@ async function main() {
         replacementC, "A unique verified replacement was not recovered");
       await projects.verifyMemberGrant(userCId, replacementC, projectA);
       assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), false);
+      // Codex P2: fail the actual PostgreSQL transaction after the real
+      // upstream replacement was assigned and local Active was staged.
+      await projects.revokeMember(userCId, replacementC);
+      const rollbackPrisma = {
+        tenant: prisma.tenant,
+        tenantOidcProvider: prisma.tenantOidcProvider,
+        tenantOidcGrant: prisma.tenantOidcGrant,
+        $transaction: (callback: (tx: Prisma.TransactionClient) => Promise<unknown>,
+          options: { maxWait: number; timeout: number }) =>
+          prisma.$transaction(async tx => {
+            await callback(tx);
+            throw new Error("isolated replacement commit failure");
+          }, options),
+      } as unknown as PrismaService;
+      const rollbackService = new TenantOidcService(rollbackPrisma, projects, config);
+      await assert.rejects(rollbackService.reconcileGrants(tenantA.id), /isolated replacement commit failure/);
+      const durableIntent = await prisma.tenantOidcGrant.findUniqueOrThrow({ where: { id: grantC.id } });
+      assert.equal(durableIntent.zitadelGrantId, null, "Rolled-back replacement restored stale ID");
+      assert.equal(durableIntent.status, "Pending");
+      const orphan = await projects.findExistingMemberGrant(userCId, projectA);
+      assert.ok(orphan && orphan !== replacementC, "Real upstream replacement missing after rollback");
+      await prisma.$transaction(async tx => {
+        await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "Tenant" WHERE "id" = ${tenantA.id}::uuid FOR UPDATE`);
+        await tenants.revokeGrantBeforeMembershipRemoval(tenantA.id, userC.id, tx);
+      });
+      assert.equal(await projects.findExistingMemberGrant(userCId, projectA), null,
+        "Upstream replacement survived revocation of durable pending intent");
+      assert.equal(await prisma.tenantOidcGrant.findUnique({ where: { id: grantC.id } }), null);
+      await tenants.activate(tenantA.id, true);
+      // Also cover a pre-fix stale tracked row with a different real grant.
+      const legacyTracking = await prisma.tenantOidcGrant.findUniqueOrThrow({
+        where: { tenantId_userId: { tenantId: tenantA.id, userId: userC.id } },
+      });
+      assert.ok(legacyTracking.zitadelGrantId);
+      await projects.revokeMember(userCId, legacyTracking.zitadelGrantId);
+      const legacyReplacement = await projects.assignMember(userCId, projectA);
+      await projects.verifyMemberGrant(userCId, legacyReplacement, projectA);
+      await prisma.$transaction(async tx => {
+        await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "Tenant" WHERE "id" = ${tenantA.id}::uuid FOR UPDATE`);
+        await tenants.revokeGrantBeforeMembershipRemoval(tenantA.id, userC.id, tx);
+      });
+      assert.equal(await projects.findExistingMemberGrant(userCId, projectA), null,
+        "Replacement survived stale tracked-ID revocation");
+      assert.equal(await prisma.tenantOidcGrant.findUnique({ where: { id: legacyTracking.id } }), null);
+      await tenants.activate(tenantA.id, true);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), false);
+      console.log("PASS: Codex P2 real PostgreSQL rollback preserves intent; real replacement and legacy stale ID revoked");
       console.log("PASS: SEC-01 real stale grant recovery without local DB deletion");
       console.log("PASS: #537/#463 real browser invitation and SSO-only member: pending before grant, " +
         "native verified ready, client A token, B denied, revocation and remote-loss pending");

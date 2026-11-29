@@ -176,6 +176,7 @@ export async function registerInvitedHuman(input: {
       await page.waitForURL(url => atV2(url, "/verify"), { timeout: 30_000 });
       lastPath = "v2-verify";
       assert.equal(new URL(page.url()).searchParams.get("organization"), process.env.ZITADEL_ORGANIZATION_ID);
+      assert.equal(new URL(page.url()).searchParams.get("codeSent"), "true", "Login V2 did not confirm sending verification mail");
       assert.equal(callback, undefined, "Unverified registration unexpectedly reached the RP callback");
     } else {
       await page.locator('[name=firstname]').fill("RP");
@@ -206,8 +207,19 @@ export async function registerInvitedHuman(input: {
           for (const candidate of [body.Text, body.HTML].filter(Boolean).join(" ").match(/https?:\/\/[^\s)"<>]+/g) ?? []) {
             try {
               const link = new URL(candidate.replace(/&amp;/g, "&"));
-              if (link.origin === "https://localhost:8443" && link.searchParams.has("code") &&
-                  (!loginV2 || atV2(link, "/verify"))) {
+              // v4.19.5 getPublicHostWithProtocol deliberately emits HTTP
+              // for localhost, even behind our disposable HTTPS router.
+              // Never navigate to the mail URL: extract only the code for the
+              // exact current request and enter it into the real HTTPS UI.
+              const current = new URL(page.url());
+              const validV2Link = loginV2 &&
+                ["https://localhost:8443", "http://localhost:8443"].includes(link.origin) &&
+                link.pathname === v2Base + "/verify" && !link.username && !link.password &&
+                link.searchParams.get("organization") === process.env.ZITADEL_ORGANIZATION_ID &&
+                Boolean(current.searchParams.get("requestId")) &&
+                link.searchParams.get("requestId") === current.searchParams.get("requestId");
+              if (link.searchParams.has("code") &&
+                  (loginV2 ? validV2Link : link.origin === "https://localhost:8443")) {
                 code = link.searchParams.get("code");
                 break;
               }

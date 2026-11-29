@@ -220,13 +220,21 @@ export class ZitadelTenantProjectService {
     return response.userGrantId;
   }
 
-  async revokeMember(userId: string, grantId: string) {
-    await this.request(
-      "DELETE",
-      `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`,
-      undefined,
-      [404],
-    );
+  /** False means the exact upstream ID was already absent (not a successful deletion). */
+  async revokeMember(userId: string, grantId: string): Promise<boolean> {
+    try {
+      await this.request(
+        "DELETE",
+        `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`,
+        undefined,
+        [],
+        true,
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof ZitadelMemberGrantMissing) return false;
+      throw error;
+    }
   }
 
   async readProject(projectId: string) {

@@ -239,6 +239,13 @@ describe("ZITADEL tenant OIDC project security", () => {
     mockGrantProof(overrides);
     await expect(service().verifyMemberGrant("user-1", "grant-1", "project-7")).rejects.toThrow();
   });
+  it.each([204, 404, 403, 500])("distinguishes successful grant deletion from absence and failure: %s", async status => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status })));
+    const result = service().revokeMember("user-1", "grant-1");
+    if (status === 204 || status === 404) await expect(result).resolves.toBe(status === 204);
+    else await expect(result).rejects.toThrow();
+  });
+
   it.each([404, 401, 403, 429, 500])("only exact grant HTTP 404 signals stale-ID recovery: %s", async status => {
     vi.stubGlobal("fetch", vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ project }), { status: 200 }))

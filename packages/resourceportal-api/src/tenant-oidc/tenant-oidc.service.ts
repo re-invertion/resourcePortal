@@ -266,9 +266,7 @@ export class TenantOidcService {
         // Revocation FIRST: stale grants must not survive removal/suspension of membership.
         for (const grant of existing) {
           if (allowed.has(grant.userId)) continue;
-          const revokeId = grant.zitadelGrantId ??
-            await this.zitadel.findExistingMemberGrant(grant.zitadelUserId, provider.zitadelProjectId);
-          if (revokeId) await this.zitadel.revokeMember(grant.zitadelUserId, revokeId);
+          await this.revokeTrackedGrant(grant, provider.zitadelProjectId);
           await tx.tenantOidcGrant.delete({ where: { id: grant.id } });
         }
 
@@ -314,6 +312,15 @@ export class TenantOidcService {
           const alreadyAssigned = await this.zitadel.findExistingMemberGrant(
             identity.externalSubject, provider.zitadelProjectId,
           );
+          if (grant?.zitadelGrantId) {
+            // The old ID was authoritatively absent. Commit a Pending intent
+            // outside the reconciliation transaction, before adopting/creating
+            // a replacement. A rollback must not resurrect stale tracking.
+            await this.prisma.tenantOidcGrant.update({
+              where: { id: pending.id },
+              data: { zitadelGrantId: null, status: "Pending" },
+            });
+          }
           const grantId = alreadyAssigned ?? await this.zitadel.assignMember(
             identity.externalSubject, provider.zitadelProjectId,
           );
@@ -476,9 +483,7 @@ export class TenantOidcService {
             where: { tenantId, userId: { in: ids } },
           });
           for (const grant of grants) {
-            const remoteId = grant.zitadelGrantId ??
-              await this.zitadel.findExistingMemberGrant(grant.zitadelUserId, provider.zitadelProjectId);
-            if (remoteId) await this.zitadel.revokeMember(grant.zitadelUserId, remoteId);
+            await this.revokeTrackedGrant(grant, provider.zitadelProjectId);
             await tx.tenantOidcGrant.delete({ where: { id: grant.id } });
             revoked++;
           }
@@ -570,9 +575,7 @@ export class TenantOidcService {
       await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "Tenant" WHERE "id" = ${tenantId}::uuid FOR UPDATE`);
       const grants = await tx.tenantOidcGrant.findMany({ where: { tenantId } });
       for (const grant of grants) {
-        const revocationId = grant.zitadelGrantId ??
-          await this.zitadel.findExistingMemberGrant(grant.zitadelUserId, provider.zitadelProjectId!);
-        if (revocationId) await this.zitadel.revokeMember(grant.zitadelUserId, revocationId);
+        await this.revokeTrackedGrant(grant, provider.zitadelProjectId);
         await tx.tenantOidcGrant.delete({ where: { id: grant.id } });
       }
       await tx.tenantOidcProvider.update({
@@ -633,14 +636,32 @@ export class TenantOidcService {
       }
       return;
     }
-    const revocationId = grant.zitadelGrantId ??
-      await this.zitadel.findExistingMemberGrant(grant.zitadelUserId, provider.zitadelProjectId);
-    if (revocationId) await this.zitadel.revokeMember(grant.zitadelUserId, revocationId);
+    await this.revokeTrackedGrant(grant, provider.zitadelProjectId);
     await tx.tenantOidcGrant.delete({ where: { id: grant.id } });
     await tx.tenantOidcProvider.updateMany({
       where: { tenantId, status: { notIn: ["Disabling", "Disabled", "Deleted"] } },
       data: { enabled: false, status: "NeedsReconciliation", grantsReconciledAt: null },
     });
+  }
+
+  /** Called under the tenant lock. A tracked-ID 404 is not proof that the
+   * member has no grant: a prior reconciliation may have created a replacement
+   * before its local transaction committed. Never discard an unresolved intent. */
+  private async revokeTrackedGrant(
+    grant: { zitadelUserId: string; zitadelGrantId: string | null },
+    projectId: string | null,
+  ): Promise<void> {
+    if (!projectId) throw new ServiceUnavailableException("Tenant OIDC grant project is unresolved");
+    if (grant.zitadelGrantId &&
+        await this.zitadel.revokeMember(grant.zitadelUserId, grant.zitadelGrantId)) return;
+    const remoteId = await this.zitadel.findExistingMemberGrant(grant.zitadelUserId, projectId);
+    if (!remoteId) return;
+    // A conflicting projection or a second disappearance is not reliable
+    // absence. Keep the tracking row so the next attempt can retry.
+    if (remoteId === grant.zitadelGrantId ||
+        !await this.zitadel.revokeMember(grant.zitadelUserId, remoteId)) {
+      throw new ServiceUnavailableException("ZITADEL grant revocation is not verified; retry required");
+    }
   }
 
   async markStale(tenantId: string) {
