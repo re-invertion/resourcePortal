@@ -43,6 +43,10 @@ import {
 } from "./tenants.view";
 
 const TENANT_OWNER_ROLE_ID = "tenant-owner";
+// Native ownership verification is bounded by the management client's 10s
+// timeout. Allow another 10s for lock acquisition and transactional writes,
+// without extending the default budget for invitations that need no remote check.
+const SSO_INVITATION_TRANSACTION_TIMEOUT_MS = 20_000;
 
 @Injectable()
 export class TenantsService {
@@ -854,12 +858,13 @@ export class TenantsService {
     }
     await this.ensureRolesExist(invitation.roleIds);
 
+    const requiresNativeOwnership = invitation.roleIds.includes("sso-login");
     const membership = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "User" WHERE "id" = ${actor.id}::uuid FOR UPDATE`);
       // The public onboarding callback and the authenticated accept endpoint
       // share this invariant. Verify the persisted immutable subject, never
       // ownership inferred from email or caller-provided identity data.
-      if (invitation.roleIds.includes("sso-login")) {
+      if (requiresNativeOwnership) {
         if (!this.tenantOidc) throw new ServiceUnavailableException("SSO invitation verification unavailable");
         const user = await tx.user.findUnique({
           where: { id: actor.id }, select: { status: true, email: true, identities: true },
@@ -880,6 +885,12 @@ export class TenantsService {
 
       if (existingMembership) {
         throw new ConflictException("MembershipAlreadyExists");
+      }
+
+      // Do not consume an invite that expired while waiting for the user
+      // lock or the bounded upstream ownership verification.
+      if (invitation.expiresAt <= new Date()) {
+        throw new BadRequestException("TenantInvitationExpired");
       }
 
       const created = await tx.tenantMembership.create({
@@ -949,7 +960,7 @@ export class TenantsService {
       });
 
       return created;
-    });
+    }, requiresNativeOwnership ? { timeout: SSO_INVITATION_TRANSACTION_TIMEOUT_MS } : undefined);
 
     // The entitlement has committed, but tenant project membership is a
     // separate upstream operation. Attempt it immediately; do not claim the

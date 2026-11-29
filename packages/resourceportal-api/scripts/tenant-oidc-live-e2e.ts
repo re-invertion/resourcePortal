@@ -997,9 +997,27 @@ async function main() {
       // observed before calling the real reconciliation/activation path.
       const invitationData = syntheticInvitation();
       const p = prisma as unknown as PrismaService;
+      // P2 regression: deterministic latency above Prisma's default 5s
+      // transaction budget, while preserving the actual HTTPS ownership
+      // read and real PostgreSQL transaction. Delay only the positive
+      // invitation's next check, never the foreign-owner negative case.
+      let delayInvitationOwnership = false;
+      let slowOwnershipVerified = false;
+      class InvitationLatencyProjects extends ZitadelTenantProjectService {
+        override async verifyMemberOrganization(userId: string): Promise<void> {
+          const delayed = delayInvitationOwnership;
+          if (delayed) {
+            delayInvitationOwnership = false;
+            await new Promise<void>(resolve => setTimeout(resolve, 6_000));
+          }
+          await super.verifyMemberOrganization(userId);
+          if (delayed) slowOwnershipVerified = true;
+        }
+      }
+      const invitationOidc = new TenantOidcService(p, new InvitationLatencyProjects(config), config);
       const invitationTenants = new TenantsService(p, {
         sendTenantInvitation: () => Promise.resolve({ attempted: false, sent: false }),
-      } as never, tenants);
+      } as never, invitationOidc);
       const oidcAuth = new OidcAuthService(config, p);
       const onboarding = new TenantInvitationOnboardingService(p, oidcAuth, invitationTenants, config);
       process.env.AUTH_COOKIE_SECURE = "true";
@@ -1058,10 +1076,13 @@ async function main() {
         email: invitationData.email, roleIds: ["sso-login"],
         oauthApplicationIds: [apps[0].id], nativeApplicationKeys: [],
       }, { id: userA.id, email: userA.email, displayName: userA.displayName, status: UserStatus.Active });
+      delayInvitationOwnership = true;
       await registerInvitedHuman({
         onboarding, tenants: invitationTenants, sessions, readiness: tenants,
         token: invite.token, ...invitationData,
       });
+      assert.ok(slowOwnershipVerified, "Delayed real native ownership verification was not exercised");
+      console.log("PASS: P2 real PostgreSQL invitation commits after 6s injected ownership latency and actual HTTPS verification");
       const userC = await prisma.user.findUniqueOrThrow({
         where: { email: invitationData.email }, include: { identities: true },
       });
