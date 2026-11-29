@@ -667,7 +667,7 @@ describe("Tenant OIDC management fails closed", () => {
     const f = staleGrantFixture();
     const txUpdate = vi.fn().mockResolvedValue({});
     const tx = { ...f.prisma, tenantOidcGrant: { ...f.prisma.tenantOidcGrant, update: txUpdate } };
-    f.prisma.$transaction.mockImplementationOnce(async (callback) => {
+    f.prisma.$transaction.mockImplementationOnce(async (callback: (transaction: typeof tx) => Promise<unknown>) => {
       await callback(tx);
       throw new Error("simulated commit failure");
     });
