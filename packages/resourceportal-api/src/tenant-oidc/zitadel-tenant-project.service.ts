@@ -6,6 +6,12 @@ type ProjectResponse = { id?: string };
 type RoleResponse = Record<string, unknown>;
 type GrantResponse = { userGrantId?: string };
 
+// Only an HTTP 404 from the exact grant endpoint is a recovery signal.
+// A malformed response, wrong owner, permission error or timeout is not.
+export class ZitadelMemberGrantMissing extends Error {
+  constructor() { super("Tracked ZITADEL member grant is missing"); }
+}
+
 @Injectable()
 export class ZitadelTenantProjectService {
   constructor(private readonly config: ConfigService) {}
@@ -77,13 +83,36 @@ export class ZitadelTenantProjectService {
     }
   }
 
-  async verifyMemberGrant(userId: string, grantId: string, projectId: string): Promise<void> {
+  /** Native RP identities only. An org-scoped management request is not
+   * proof that the returned user belongs to that organization. */
+  async verifyMemberOrganization(userId: string): Promise<void> {
+    const organization = this.config.get<string>("ZITADEL_ORGANIZATION_ID");
     const response = await this.request<{
-      userGrant?: { projectId?: string; roleKeys?: string[] };
-    }>("GET", `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`);
-    if (response.userGrant?.projectId !== projectId ||
-        !response.userGrant.roleKeys?.includes("rp.tenant.member")) {
+      user?: { id?: string; state?: string; details?: { resourceOwner?: string } };
+    }>("GET", `/management/v1/users/${encodeURIComponent(userId)}`);
+    if (!organization || response.user?.id !== userId ||
+        response.user.state !== "USER_STATE_ACTIVE" ||
+        response.user.details?.resourceOwner !== organization) {
+      throw new ServiceUnavailableException("ZITADEL member organization or active identity is not verified");
+    }
+  }
+
+  async verifyMemberGrant(userId: string, grantId: string, projectId: string): Promise<void> {
+    await this.readProject(projectId);
+    await this.verifyMemberOrganization(userId);
+    const response = await this.request<{
+      userGrant?: { id?: string; userId?: string; projectId?: string; roleKeys?: string[];
+        state?: string; details?: { resourceOwner?: string }; projectGrantId?: string };
+    }>("GET", `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`, undefined, [], true);
+    const grant = response.userGrant;
+    if (grant?.id !== grantId || grant.userId !== userId || grant.projectId !== projectId ||
+        grant.state !== "USER_GRANT_STATE_ACTIVE" || grant.projectGrantId ||
+        grant.details?.resourceOwner !== this.config.get<string>("ZITADEL_ORGANIZATION_ID") ||
+        !Array.isArray(grant.roleKeys) || grant.roleKeys.length !== 1 || grant.roleKeys[0] !== "rp.tenant.member") {
       throw new ServiceUnavailableException("ZITADEL member grant does not match this tenant project");
+    }
+    if (await this.findExistingMemberGrant(userId, projectId) !== grantId) {
+      throw new ServiceUnavailableException("ZITADEL tenant membership grant is not uniquely verified");
     }
   }
 
@@ -154,14 +183,26 @@ export class ZitadelTenantProjectService {
       query: { limit: 100 },
       queries: [{ userIdQuery: { userId } }],
     });
-    if (Number(response.details?.totalResult ?? 0) > (response.result?.length ?? 0)) {
+    // Proto JSON omits empty repeated fields and the zero total, but a
+    // missing details envelope or an inconsistent nonzero total is not an
+    // authoritative empty search.
+    const rows = response.result === undefined ? [] : response.result;
+    const rawTotal = response.details?.totalResult;
+    const total = rawTotal === undefined ? 0 :
+      typeof rawTotal === "number" || (typeof rawTotal === "string" && /^\d+$/.test(rawTotal))
+        ? Number(rawTotal) : Number.NaN;
+    if (!response.details || typeof response.details !== "object" || Array.isArray(response.details) ||
+        !Array.isArray(rows) || !Number.isSafeInteger(total) || total < 0 ||
+        total !== rows.length || total > 100) {
       throw new ServiceUnavailableException("ZITADEL grant search is incomplete; manual recovery required");
     }
-    const found = (response.result ?? []).filter((row) =>
-      row.userId === userId && row.projectId === projectId &&
-      row.roleKeys?.includes("rp.tenant.member"),
-    );
-    if (found.length > 1 || found.some((row) => !row.id)) {
+    if (rows.some(row => !row || typeof row.id !== "string" || !row.id || row.userId !== userId ||
+        typeof row.projectId !== "string" || !row.projectId)) {
+      throw new ServiceUnavailableException("ZITADEL grant search contains unverified entries");
+    }
+    const found = rows.filter(row => row.projectId === projectId);
+    if (found.length > 1 || found.some(row => !Array.isArray(row.roleKeys) ||
+        row.roleKeys.length !== 1 || row.roleKeys[0] !== "rp.tenant.member")) {
       throw new ServiceUnavailableException("Ambiguous existing ZITADEL tenant membership grant");
     }
     return found[0]?.id ?? null;
@@ -179,18 +220,27 @@ export class ZitadelTenantProjectService {
     return response.userGrantId;
   }
 
-  async revokeMember(userId: string, grantId: string) {
-    await this.request(
-      "DELETE",
-      `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`,
-      undefined,
-      [404],
-    );
+  /** False means the exact upstream ID was already absent (not a successful deletion). */
+  async revokeMember(userId: string, grantId: string): Promise<boolean> {
+    try {
+      await this.request(
+        "DELETE",
+        `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`,
+        undefined,
+        [],
+        true,
+      );
+      return true;
+    } catch (error) {
+      if (error instanceof ZitadelMemberGrantMissing) return false;
+      throw error;
+    }
   }
 
   async readProject(projectId: string) {
     const response = await this.request<{
-      project?: { id?: string; projectRoleCheck?: boolean; hasProjectCheck?: boolean };
+      project?: { id?: string; projectRoleCheck?: boolean; hasProjectCheck?: boolean;
+        state?: string; details?: { resourceOwner?: string } };
     }>("GET", `/management/v1/projects/${encodeURIComponent(projectId)}`);
     const project = response.project;
     if (
@@ -199,6 +249,11 @@ export class ZitadelTenantProjectService {
       project.hasProjectCheck !== true
     ) {
       throw new ServiceUnavailableException("Tenant ZITADEL project security checks are not enabled");
+    }
+    if (project.state !== "PROJECT_STATE_ACTIVE" ||
+        !this.config.get<string>("ZITADEL_ORGANIZATION_ID") ||
+        project.details?.resourceOwner !== this.config.get<string>("ZITADEL_ORGANIZATION_ID")) {
+      throw new ServiceUnavailableException("Tenant ZITADEL project organization or active state is not verified");
     }
     return project;
   }
@@ -269,6 +324,7 @@ export class ZitadelTenantProjectService {
     path: string,
     body?: Record<string, unknown>,
     ignoredStatuses: number[] = [],
+    reportMissingMemberGrant = false,
   ): Promise<T> {
     const base = (this.config.get<string>("ZITADEL_MANAGEMENT_URL") ?? this.issuer)
       .replace(/\/$/, "");
@@ -279,6 +335,7 @@ export class ZitadelTenantProjectService {
     }
     const response = await fetch(`${base}${path}`, {
       method,
+      redirect: "error",
       headers: {
         authorization: `Bearer ${token}`,
         "x-zitadel-orgid": orgId,
@@ -287,6 +344,7 @@ export class ZitadelTenantProjectService {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(10000),
     });
+    if (reportMissingMemberGrant && response.status === 404) throw new ZitadelMemberGrantMissing();
     if (!response.ok && !ignoredStatuses.includes(response.status)) {
       throw new BadGatewayException(`ZITADEL tenant project operation failed (HTTP ${response.status})`);
     }

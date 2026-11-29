@@ -22,6 +22,8 @@ export async function runOidcAuthorizationE2E(input: {
   skipLogout?: boolean;
   /** Negative assertion on the actual isolated HTTPS issuer, never production. */
   assertCodeReplayDenied?: boolean;
+  /** Negative proof must see an explicit policy denial, never a timeout. */
+  expectDenied?: boolean;
 }) {
   assert.equal(input.issuer, "https://localhost:8443");
   const discovery = await (await fetch(input.issuer + "/.well-known/openid-configuration")).json() as {
@@ -72,6 +74,15 @@ export async function runOidcAuthorizationE2E(input: {
     let enteredPassword = false;
     for (let attempt = 0; attempt < 90; attempt++) {
       if (page.url().startsWith(callback)) break;
+      // APP-asb43 is the real Login V1 error for a native user with no
+      // application grant; APP-m92d is the organization/project denial.
+      // Both were reproduced on isolated ZITADEL v4.19.5. Never classify
+      // a timeout, password error or generic error page as policy denial.
+      if (input.expectDenied && enteredName && enteredPassword &&
+          new URL(page.url()).origin === input.issuer &&
+          await page.getByText(/\b(?:APP-asb43|APP-m92d)\b/).first().isVisible().catch(() => false)) {
+        throw new Error("OIDC_PROJECT_GRANT_DENIED");
+      }
       const mfaSkip = page.locator('form[action="/ui/login/mfa/prompt"] button[name="skip"][value="true"]');
       if (await mfaSkip.isVisible().catch(() => false)) {
         await mfaSkip.click();
@@ -103,6 +114,13 @@ export async function runOidcAuthorizationE2E(input: {
       await page.waitForTimeout(350);
     }
     if (!page.url().startsWith(callback)) {
+      if (input.expectDenied) {
+        const current = new URL(page.url());
+        const stage = current.origin === input.issuer && current.pathname === "/ui/login/password"
+          ? "password" : current.origin === input.issuer && current.pathname === "/ui/login/loginname"
+            ? "loginname" : current.origin === input.issuer ? "issuer" : "other";
+        throw new Error("OIDC_DENIAL_UNPROVEN " + stage + " name=" + enteredName + " password=" + enteredPassword);
+      }
       throw new Error("Live ZITADEL OIDC login did not reach callback (last path: " +
         new URL(page.url()).pathname + ")");
     }
@@ -111,6 +129,9 @@ export async function runOidcAuthorizationE2E(input: {
     ]);
     assert.equal(responseUrl.searchParams.get("state"), state);
     const code = responseUrl.searchParams.get("code");
+    if (input.expectDenied && !code && responseUrl.searchParams.get("error") === "access_denied") {
+      throw new Error("OIDC_AUTHORIZATION_DENIED");
+    }
     assert.ok(code && !responseUrl.searchParams.get("error"), "ZITADEL refused authorization code");
     const body = new URLSearchParams({
       grant_type: "authorization_code", code, redirect_uri: callback, code_verifier: challengeVerifier,
@@ -141,6 +162,7 @@ export async function runOidcAuthorizationE2E(input: {
         ? "OIDC_AUTH_REQUEST_NOT_FOUND" : "OIDC_TOKEN_EXCHANGE_DENIED";
       throw new Error("ZITADEL " + reason + " HTTP " + tokenResponse.status);
     }
+    if (input.expectDenied) throw new Error("SECURITY: forbidden client received a real token response");
     if (input.assertCodeReplayDenied) {
       // The same authorization code was just consumed by a real confidential
       // Web + PKCE exchange. It must not be redeemable twice (#498).

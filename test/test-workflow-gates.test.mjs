@@ -13,6 +13,17 @@ test('all RP GitHub workflow definitions parse as YAML with jobs',()=>{
     assert.ok(Object.keys(workflow.jobs).length>0,name);
   }
 });
+test('Playwright-dependent invitation harness is excluded from production build but exercised by real HTTPS CI',()=>{
+  const build=JSON.parse(readFileSync(new URL('../packages/resourceportal-api/tsconfig.build.json',import.meta.url),'utf8'));
+  const scripts=['tenant-oidc-browser-e2e.ts','tenant-oidc-invitation-browser-e2e.ts','tenant-oidc-live-e2e.ts'];
+  for(const name of scripts) assert.ok(build.exclude.includes('scripts/'+name),name);
+  const live=readFileSync(new URL('../packages/resourceportal-api/scripts/tenant-oidc-live-e2e.ts',import.meta.url),'utf8');
+  assert.ok(live.includes('registerInvitedHuman({'));
+  const run=readFileSync(new URL('../scripts/run-tenant-oidc-https-e2e.sh',import.meta.url),'utf8');
+  assert.ok(run.includes('ts-node --files scripts/tenant-oidc-live-e2e.ts'));
+  const gate=load('tenant-oidc-live.yml');
+  assert.ok(gate.on.pull_request.paths.includes('packages/resourceportal-api/scripts/tenant-oidc-invitation-browser-e2e.ts'));
+});
 test('Fast Fix PR uses scoped validation while all main pushes run full CI',()=>{
   const fastfix=load('fastfix.yml'),ci=load('ci.yml');
   assert.ok(fastfix.on.push.branches.includes('main'));
@@ -508,6 +519,8 @@ test('SEC-04 real Login V2 is a mandatory exact-candidate PR and merge-group dep
   assert.equal(job['runs-on'],'ubuntu-24.04');
   assert.equal(job.env.ZITADEL_VERSION,'v4.19.5');
   assert.equal(job.env.RP_LOGIN_V2_E2E_ISOLATED,'true');
+  const compose=readFileSync(new URL('../test/tenant-oidc-login-v2/docker-compose.yml',import.meta.url),'utf8');
+  assert.equal(YAML.parse(compose).services['zitadel-login'].environment.EMAIL_VERIFICATION,'true');
   assert.equal(job['continue-on-error'],undefined);
   const checkout=job.steps.find(step=>step.uses==='actions/checkout@v4');
   assert.equal(checkout.with['persist-credentials'],false);
@@ -519,6 +532,13 @@ test('SEC-04 real Login V2 is a mandatory exact-candidate PR and merge-group dep
   assert.match(actual.run,/git rev-parse HEAD/);
   assert.ok(actual.run.indexOf('bash scripts/run-tenant-oidc-login-v2-e2e.sh')>=0);
   assert.ok(actual.run.indexOf('bash scripts/run-tenant-oidc-login-v2-e2e.sh')<actual.run.indexOf('tested_sha='));
+  const runner=readFileSync(new URL('../scripts/run-tenant-oidc-login-v2-e2e.sh',import.meta.url),'utf8');
+  assert.match(runner,/npx ts-node --files scripts\/tenant-oidc-live-e2e\.ts --login-v2-invitation-only/);
+  assert.match(runner,/up -d rp-postgres zitadel-postgres zitadel mailpit/);
+  assert.ok(runner.indexOf('node test/tenant-oidc-login-v2/consent-e2e.cjs') <
+    runner.indexOf('npx ts-node --files scripts/tenant-oidc-live-e2e.ts --login-v2-invitation-only'));
+  assert.ok(live.on.pull_request.paths.includes('packages/resourceportal-api/scripts/tenant-oidc-invitation-browser-e2e.ts'));
+
   assert.ok(job.steps.some(step=>step.run?.includes('node --test test/tenant-oidc-login-v2/fail-safe-error.test.cjs')));
   assert.equal(job.outputs.tested_sha,'${{ steps.real-login-v2.outputs.tested_sha }}');
   assert.equal(live.on.workflow_call.outputs.tested_sha.value,'${{ jobs.login-v2-disposable.outputs.tested_sha }}');
@@ -538,7 +558,7 @@ test('SEC-04 executes actual final aggregation: missing, skipped, failed, cancel
     CANDIDATE:'success',MODE:'fastfix',VPN_SMOKE:'false',SWARM_SMOKE:'false',
     CAPACITY_SMOKE:'false',FEDERATION_REQUIRED:'false',INSTALLER_REQUIRED:'false',
     SWARM:'skipped',CAPACITY:'skipped',FEDERATION:'skipped',INSTALLER:'skipped',TENANT_OIDC:'skipped',
-    LOGIN_V2_REQUIRED:'true',LOGIN_V2:'success',LOGIN_V2_TESTED_SHA:sha,GITHUB_SHA:sha,
+    LOGIN_V2_REQUIRED:'true',LOGIN_V2:'success',LOGIN_V2_TESTED_SHA:sha,TENANT_OIDC_TESTED_SHA:sha,GITHUB_SHA:sha,
   };
   for (const mode of ['fastfix','milestone']) {
     const env={...baseline,MODE:mode};
@@ -561,5 +581,31 @@ test('SEC-04 executes actual final aggregation: missing, skipped, failed, cancel
       assert.equal(bad.status,1);
       assert.match(bad.stderr,/Missing mandatory Login V2 test plan/);
     }
+  }
+});
+
+test('#537 verifies real HTTPS tenant OIDC candidate SHA and fail-closed aggregation',()=>{
+  const workflow=load('tenant-oidc-live.yml');
+  const job=workflow.jobs['real-https-project-grants'];
+  const check=job.steps.find(step=>step.id==='real-https-oidc');
+  assert.equal(job.steps.find(step=>step.uses==='actions/checkout@v4').with.ref,'${{ github.sha }}');
+  assert.equal(check['continue-on-error'],undefined);
+  assert.ok(check.run.indexOf('bash scripts/run-tenant-oidc-https-e2e.sh')<check.run.indexOf('tested_sha='));
+  const sha='a'.repeat(40);
+  const run=load('release-readiness.yml').jobs['release-ready'].steps[0].run;
+  const env={...process.env,CANDIDATE:'success',MODE:'fastfix',VPN_SMOKE:'false',
+    SWARM_SMOKE:'false',CAPACITY_SMOKE:'false',FEDERATION_REQUIRED:'true',INSTALLER_REQUIRED:'false',
+    SWARM:'skipped',CAPACITY:'skipped',FEDERATION:'success',INSTALLER:'skipped',
+    TENANT_OIDC:'success',TENANT_OIDC_TESTED_SHA:sha,
+    LOGIN_V2_REQUIRED:'true',LOGIN_V2:'success',LOGIN_V2_TESTED_SHA:sha,GITHUB_SHA:sha};
+  const execute=changes=>spawnSync('bash',['-c',run],{encoding:'utf8',env:{...env,...changes}});
+  assert.equal(execute({}).status,0);
+  for(const result of ['skipped','failure','cancelled','']) {
+    assert.equal(execute({TENANT_OIDC:result}).status,1);
+  }
+  for(const testedSha of ['', 'b'.repeat(40)]) {
+    const bad=execute({TENANT_OIDC_TESTED_SHA:testedSha});
+    assert.equal(bad.status,1);
+    assert.match(bad.stderr,/Missing or mismatched HTTPS tenant OIDC candidate evidence/);
   }
 });

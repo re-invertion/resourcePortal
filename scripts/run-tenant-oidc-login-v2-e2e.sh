@@ -14,6 +14,7 @@ cd "$root"
 export COMPOSE_PROJECT_NAME=rp532-login-v2-ci
 compose=(docker compose -f test/federation/docker-compose.yml -f test/tenant-oidc-login-v2/docker-compose.yml)
 proxy_pid=""
+invitation_env_created=false
 cleanup() {
   local code=$?
   if [[ -n "$proxy_pid" ]]; then
@@ -22,6 +23,7 @@ cleanup() {
   fi
   "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   rm -f var/federation/zitadel/login-client.pat
+  if [[ "$invitation_env_created" == true ]]; then rm -f .env; fi
   exit "$code"
 }
 trap cleanup EXIT INT TERM
@@ -36,7 +38,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
 chmod 600 var/federation/zitadel/tls/issuer.key
 export NODE_EXTRA_CA_CERTS="$root/var/federation/zitadel/tls/issuer.crt"
 export LOGIN_SESSION_COOKIE_SECRET="$(openssl rand -hex 32)"
-"${compose[@]}" up -d zitadel-postgres zitadel
+"${compose[@]}" up -d rp-postgres zitadel-postgres zitadel mailpit
 node scripts/tenant-oidc-login-v2-proxy.cjs &
 proxy_pid=$!
 ready=false
@@ -66,3 +68,47 @@ done
 }
 node test/tenant-oidc-login-v2/smoke.cjs
 node test/tenant-oidc-login-v2/consent-e2e.cjs
+
+# Required additional #537 registration regression on the same real Login V2
+# frontend and pinned issuer. The exact-SHA output is emitted only after it
+# succeeds, in addition to the existing PKCE/device-consent suite.
+[[ ! -e .env ]] || { echo 'Refusing to overwrite an existing environment file' >&2; exit 1; }
+invitation_env_created=true
+cat >.env <<EOF
+NODE_ENV=test
+DATABASE_URL=postgresql://resource_portal:resource_portal@localhost:55432/resource_portal?schema=public
+AUTH_MODE=dev
+OIDC_ISSUER_URL=https://localhost:8443
+OIDC_CLIENT_ID=
+OIDC_CLIENT_SECRET=
+OIDC_AUDIENCE=
+OIDC_PROVIDER_TYPE=zitadel
+OIDC_REDIRECT_URI=https://localhost:8443/auth/callback
+OIDC_POST_LOGOUT_REDIRECT_URI=https://localhost:8443/auth/logout
+ZITADEL_MANAGEMENT_URL=https://localhost:8443
+ZITADEL_ORGANIZATION_ID=
+ZITADEL_PROJECT_ID=
+ZITADEL_BOOTSTRAP_PAT_FILE=$root/var/federation/zitadel/admin.pat
+ZITADEL_BOOTSTRAP_ORGANIZATION_NAME="RP Isolated Login V2 Invitation"
+ZITADEL_BOOTSTRAP_PROJECT_NAME="RP Isolated Login V2 Invitation"
+ZITADEL_BOOTSTRAP_APP_NAME="RP Tenant Login V2 Invitation Test"
+ZITADEL_BOOTSTRAP_REDIRECT_URIS=https://localhost:8443/auth/callback
+ZITADEL_BOOTSTRAP_POST_LOGOUT_REDIRECT_URIS=https://localhost:8443/auth/logout
+ZITADEL_BOOTSTRAP_TEST_USER_USERNAME=tenant-oidc-bootstrap
+ZITADEL_BOOTSTRAP_TEST_USER_EMAIL=bootstrap@example.test
+ZITADEL_BOOTSTRAP_TEST_USER_PASSWORD=TestOnlyE2ePass!123
+EOF
+
+npm --workspace @resource-portal/api run zitadel:bootstrap
+set -a
+# shellcheck disable=SC1091
+source "$root/.env"
+set +a
+export TENANT_OIDC_E2E_ISOLATED=true
+export ZITADEL_MANAGEMENT_TOKEN="$(tr -d '\r\n' <"$root/var/federation/zitadel/admin.pat")"
+
+(
+  cd packages/resourceportal-api
+  npx prisma migrate deploy
+  npx ts-node --files scripts/tenant-oidc-live-e2e.ts --login-v2-invitation-only
+)

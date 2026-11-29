@@ -11,6 +11,7 @@ services:
       ZITADEL_TLS_ENABLED: "true"
       ZITADEL_TLS_CERTPATH: /bootstrap/tls/issuer.crt
       ZITADEL_TLS_KEYPATH: /bootstrap/tls/issuer.key
+      SSL_CERT_FILE: /bootstrap/tls/issuer.crt
     command:
       - start-from-init
       - --config
@@ -23,3 +24,10 @@ services:
       - FederationMasterKey0123456789012
       - --tlsMode
       - enabled
+
+  mailpit:
+    image: axllent/mailpit:v1.27.8
+    network_mode: host
+    environment:
+      MP_SMTP_BIND_ADDR: "127.0.0.1:1025"
+      MP_UI_BIND_ADDR: "127.0.0.1:8025"

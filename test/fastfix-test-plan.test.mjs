@@ -704,6 +704,7 @@ test("API production build config is classified and retains narrow E2E-only excl
   const excludedScripts = config.exclude.filter((path) => path.startsWith("scripts/")).sort();
   assert.deepEqual(excludedScripts, [
     "scripts/tenant-oidc-browser-e2e.ts",
+    "scripts/tenant-oidc-invitation-browser-e2e.ts",
     "scripts/tenant-oidc-live-e2e.ts",
   ]);
   assert.ok(!config.exclude.some((path) => path === "scripts" || path === "src" || path === "src/**"));
