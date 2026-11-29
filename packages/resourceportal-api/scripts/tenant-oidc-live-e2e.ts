@@ -1082,9 +1082,11 @@ async function main() {
         client: { clientId: string; clientSecret?: string | null },
         targetProject: string,
         requireSignedAction: boolean,
+        scenario: "pending" | "foreign" | "native-web" | "native-cli" | "mcp",
       ) => {
         const before = consumerGate.events().length;
         let denied = false;
+        let failure = "unexpected";
         const expected = requireSignedAction ? /^ZITADEL OIDC_TOKEN_EXCHANGE_DENIED HTTP 4[0-9][0-9]$/ :
           /^(OIDC_PROJECT_GRANT_DENIED|OIDC_AUTHORIZATION_DENIED|ZITADEL OIDC_TOKEN_EXCHANGE_DENIED HTTP 4[0-9][0-9])$/;
         try {
@@ -1096,10 +1098,19 @@ async function main() {
           });
         } catch (error) {
           denied = error instanceof Error && expected.test(error.message);
+          if (error instanceof Error) {
+            if (/^OIDC_DENIAL_UNPROVEN (password|loginname|issuer|other) name=(true|false) password=(true|false)$/.test(error.message)) {
+              failure = error.message;
+            } else if (error.message === "SECURITY: forbidden client received a real token response") {
+              failure = "unexpected-token-response";
+            } else if (/^ZITADEL OIDC_(TOKEN_EXCHANGE_DENIED|AUTH_REQUEST_NOT_FOUND) HTTP [1-5][0-9][0-9]$/.test(error.message)) {
+              failure = error.message;
+            }
+          }
         }
         // Do not surface arbitrary browser error text, authorization URLs or
         // raw issuer responses as failed assertion diagnostics.
-        assert.ok(denied, "Expected explicit OAuth policy denial was not proven");
+        assert.ok(denied, "Expected explicit OAuth policy denial was not proven: " + scenario + " (" + failure + ")");
         const events = consumerGate.events().slice(before).filter(e =>
           e.userId === userCId && e.clientId === client.clientId);
         assert.ok(!events.some(e => e.decision === "allow"), "Forbidden client Action allowed issuance");
@@ -1107,7 +1118,9 @@ async function main() {
           "Expected explicit signed Action denial was not observed");
       };
       // Real browser/code exchange denial before upstream grant exists.
-      await denyInvitedClient(web, projectA, false);
+      assert.equal(await projects.findExistingMemberGrant(userCId, projectA), null,
+        "Pending user already has an upstream grant");
+      await denyInvitedClient(web, projectA, false, "pending");
       console.log("PASS: SEC-03 real pending invitation tenant client denied");
       await tenants.activate(tenantA.id, true);
       const grantC = await prisma.tenantOidcGrant.findFirstOrThrow({
@@ -1132,11 +1145,13 @@ async function main() {
       assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "web"), false);
       assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "cli"), false);
       assert.equal(await consumerService.mayIssueMcpDcrToken(issuer, userCId), false);
-      await denyInvitedClient(foreignWeb, projectB, false);
-      await denyInvitedClient(deniedNativeWeb, bootstrapProject, true);
-      await denyInvitedClient(deniedNativeCli, bootstrapProject, true);
+      assert.equal(await projects.findExistingMemberGrant(userCId, projectB), null,
+        "Invited user unexpectedly has a foreign project grant");
+      await denyInvitedClient(foreignWeb, projectB, false, "foreign");
+      await denyInvitedClient(deniedNativeWeb, bootstrapProject, true, "native-web");
+      await denyInvitedClient(deniedNativeCli, bootstrapProject, true, "native-cli");
       assert.equal(await consumerService.mayIssueMcpUpstreamToken(issuer, userCId, deniedMcp.clientId), false);
-      await denyInvitedClient(deniedMcp, bootstrapProject, true);
+      await denyInvitedClient(deniedMcp, bootstrapProject, true, "mcp");
       console.log("PASS: SEC-03 real foreign project, native Web/CLI and tenant-bound MCP upstream token denial for invited user");
       const issuedC = await runOidcAuthorizationE2E({
         issuer, projectId: projectA, foreignProjectId: projectB,

@@ -74,7 +74,13 @@ export async function runOidcAuthorizationE2E(input: {
     let enteredPassword = false;
     for (let attempt = 0; attempt < 90; attempt++) {
       if (page.url().startsWith(callback)) break;
-      if (input.expectDenied && await page.getByText(/APP-m92d/).first().isVisible().catch(() => false)) {
+      // APP-asb43 is the real Login V1 error for a native user with no
+      // application grant; APP-m92d is the organization/project denial.
+      // Both were reproduced on isolated ZITADEL v4.19.5. Never classify
+      // a timeout, password error or generic error page as policy denial.
+      if (input.expectDenied && enteredName && enteredPassword &&
+          new URL(page.url()).origin === input.issuer &&
+          await page.getByText(/\b(?:APP-asb43|APP-m92d)\b/).first().isVisible().catch(() => false)) {
         throw new Error("OIDC_PROJECT_GRANT_DENIED");
       }
       const mfaSkip = page.locator('form[action="/ui/login/mfa/prompt"] button[name="skip"][value="true"]');
@@ -108,6 +114,13 @@ export async function runOidcAuthorizationE2E(input: {
       await page.waitForTimeout(350);
     }
     if (!page.url().startsWith(callback)) {
+      if (input.expectDenied) {
+        const current = new URL(page.url());
+        const stage = current.origin === input.issuer && current.pathname === "/ui/login/password"
+          ? "password" : current.origin === input.issuer && current.pathname === "/ui/login/loginname"
+            ? "loginname" : current.origin === input.issuer ? "issuer" : "other";
+        throw new Error("OIDC_DENIAL_UNPROVEN " + stage + " name=" + enteredName + " password=" + enteredPassword);
+      }
       throw new Error("Live ZITADEL OIDC login did not reach callback (last path: " +
         new URL(page.url()).pathname + ")");
     }
