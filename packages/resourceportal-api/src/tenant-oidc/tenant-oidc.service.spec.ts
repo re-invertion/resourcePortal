@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ConfigService } from "@nestjs/config";
 import type { PrismaService } from "../prisma/prisma.service";
 import { TenantOidcService } from "./tenant-oidc.service";
-import type { ZitadelTenantProjectService } from "./zitadel-tenant-project.service";
+import { ZitadelMemberGrantMissing, type ZitadelTenantProjectService } from "./zitadel-tenant-project.service";
 
 const tenantId = "tenant-a";
 const nativeIssuer = "https://auth.example.com";
@@ -630,6 +630,61 @@ describe("Tenant OIDC management fails closed", () => {
     expect(f.prisma.tenantOidcGrant.update).toHaveBeenCalledWith({
       where: { id: "pending-row" }, data: { zitadelGrantId: "upstream-existing-grant", status: "Active" },
     });
+  });
+
+  function staleGrantFixture() {
+    const f = fixture();
+    f.prisma.tenantMembership.findMany.mockResolvedValue([{ userId: "u1", status: MembershipStatus.Active,
+      user: { identities: [{ issuer: nativeIssuer, providerType: "zitadel", externalSubject: "native-u1", identityProviderId: null }] },
+    }]);
+    f.prisma.tenantOidcGrant.findMany.mockResolvedValue([{ id: "tracked-row", tenantId, userId: "u1",
+      zitadelUserId: "native-u1", zitadelGrantId: "stale-id", status: "Active" }]);
+    return f;
+  }
+
+  it.each([null, "replacement-id"])("repairs a confirmed missing tracked grant using complete inventory: %s", async (replacement) => {
+    const f = staleGrantFixture();
+    f.project.verifyMemberGrant.mockRejectedValueOnce(new ZitadelMemberGrantMissing());
+    f.project.findExistingMemberGrant.mockResolvedValue(replacement);
+    await f.service.reconcileGrants(tenantId);
+    expect(f.project.verifyMemberOrganization).toHaveBeenCalledWith("native-u1");
+    expect(f.project.verifyMemberGrant).toHaveBeenLastCalledWith("native-u1", replacement ?? "grant-new", "123");
+    expect(f.prisma.tenantOidcGrant.create).not.toHaveBeenCalled();
+    expect(f.prisma.tenantOidcGrant.update).toHaveBeenCalledWith({
+      where: { id: "tracked-row" }, data: { zitadelGrantId: replacement ?? "grant-new", status: "Active" },
+    });
+    expect(f.project.assignMember).toHaveBeenCalledTimes(replacement ? 0 : 1);
+  });
+
+  it.each(["upstream timeout", "wrong owner", "ambiguous grant", "HTTP 403"])(
+    "does not repair a tracked grant on non-absence failure: %s", async (message) => {
+      const f = staleGrantFixture();
+      f.project.verifyMemberGrant.mockRejectedValueOnce(new Error(message));
+      await expect(f.service.reconcileGrants(tenantId)).rejects.toThrow(message);
+      expect(f.project.findExistingMemberGrant).not.toHaveBeenCalled();
+      expect(f.project.assignMember).not.toHaveBeenCalled();
+      expect(f.prisma.tenantOidcGrant.update).not.toHaveBeenCalled();
+    });
+
+  it("does not create a replacement if inventory is incomplete after a confirmed missing grant", async () => {
+    const f = staleGrantFixture();
+    f.project.verifyMemberGrant.mockRejectedValueOnce(new ZitadelMemberGrantMissing());
+    f.project.findExistingMemberGrant.mockRejectedValueOnce(new Error("inventory incomplete"));
+    await expect(f.service.reconcileGrants(tenantId)).rejects.toThrow("inventory incomplete");
+    expect(f.project.assignMember).not.toHaveBeenCalled();
+    expect(f.prisma.tenantOidcGrant.update).not.toHaveBeenCalled();
+  });
+
+  it("checks exactly one native identity in the shared invitation boundary", async () => {
+    const f = fixture();
+    const identity = { providerType: "zitadel", issuer: nativeIssuer, externalSubject: "native-u1", identityProviderId: null };
+    await expect(f.service.verifyInvitationNativeIdentity([identity])).resolves.toBeUndefined();
+    expect(f.project.verifyMemberOrganization).toHaveBeenCalledWith("native-u1");
+    for (const identities of [[], [identity, {...identity, externalSubject: "other"}],
+      [{...identity, issuer: "https://foreign.example.test"}], [{...identity, identityProviderId: "federated"}]]) {
+      await expect(f.service.verifyInvitationNativeIdentity(identities)).rejects.toThrow("one verified native");
+    }
+    expect(f.project.verifyMemberOrganization).toHaveBeenCalledOnce();
   });
 
   it("finds an orphaned pending grant during disable and revokes it before deleting its local intent", async () => {

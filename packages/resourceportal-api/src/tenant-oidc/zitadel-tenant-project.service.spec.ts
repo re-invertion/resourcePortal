@@ -1,6 +1,6 @@
 import { ConfigService } from "@nestjs/config";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ZitadelTenantProjectService } from "./zitadel-tenant-project.service";
+import { ZitadelMemberGrantMissing, ZitadelTenantProjectService } from "./zitadel-tenant-project.service";
 
 const values: Record<string, string> = {
   OIDC_ISSUER_URL: "https://auth.example.com",
@@ -231,11 +231,34 @@ describe("ZITADEL tenant OIDC project security", () => {
     { grant: { ...grant, projectId: "other" } },
     { grant: { ...grant, state: "USER_GRANT_STATE_INACTIVE" } },
     { grant: { ...grant, projectGrantId: "foreign-project-grant" } },
+    { grant: { ...grant, roleKeys: ["rp.tenant.member", "admin"] } },
+    { grant: { ...grant, roleKeys: "rp.tenant.member" } },
     { result: [grant, { ...grant, id: "duplicate" }] },
     { result: [] },
   ])("fails closed when upstream authorization evidence is invalid", async (overrides) => {
     mockGrantProof(overrides);
     await expect(service().verifyMemberGrant("user-1", "grant-1", "project-7")).rejects.toThrow();
+  });
+  it.each([404, 401, 403, 429, 500])("only exact grant HTTP 404 signals stale-ID recovery: %s", async status => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ project }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ user }), { status: 200 }))
+      .mockResolvedValueOnce(new Response("{}", { status })));
+    const result = service().verifyMemberGrant("user-1", "grant-1", "project-7");
+    if (status === 404) await expect(result).rejects.toBeInstanceOf(ZitadelMemberGrantMissing);
+    else await expect(result).rejects.not.toBeInstanceOf(ZitadelMemberGrantMissing);
+  });
+  it.each([
+    { id: "other-role", userId: "user-1", projectId: "project-7", roleKeys: ["different-role"] },
+    { id: "extra-role", userId: "user-1", projectId: "project-7", roleKeys: ["rp.tenant.member", "admin"] },
+    { id: "malformed-roles", userId: "user-1", projectId: "project-7", roleKeys: "rp.tenant.member" },
+    { id: "unexpected-user", userId: "foreign", projectId: "project-7", roleKeys: ["rp.tenant.member"] },
+    { id: "missing-project", userId: "user-1", roleKeys: ["rp.tenant.member"] },
+  ])("never treats conflicting inventory as absence", async row => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      details: { totalResult: 1 }, result: [row],
+    }), { status: 200 })));
+    await expect(service().findExistingMemberGrant("user-1", "project-7")).rejects.toThrow();
   });
   it("retrieves a previously assigned tenant grant via the documented global ZITADEL search endpoint", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
@@ -257,6 +280,11 @@ describe("ZITADEL tenant OIDC project security", () => {
     { details: {}, result: [{ id: "unexpected" }] },
     { details: { totalResult: 1 }, result: [] },
     { details: { totalResult: "invalid" }, result: [] },
+    { details: { totalResult: null }, result: [] },
+    { details: { totalResult: false }, result: [] },
+    { details: { totalResult: "" }, result: [] },
+    { details: [], result: [] },
+    { details: { totalResult: 0 }, result: null },
   ])("rejects malformed or inconsistent grant inventory", async (inventory) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify(inventory), { status: 200 })));
     await expect(service().findExistingMemberGrant("user-1", "project-7")).rejects.toThrow();

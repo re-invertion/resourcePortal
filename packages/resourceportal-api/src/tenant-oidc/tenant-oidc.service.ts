@@ -8,7 +8,7 @@ import {
 import { MembershipStatus, TenantStatus, UserStatus, Prisma } from "@prisma/client";
 import { ConfigService } from "@nestjs/config";
 import { PrismaService } from "../prisma/prisma.service";
-import { ZitadelTenantProjectService } from "./zitadel-tenant-project.service";
+import { ZitadelMemberGrantMissing, ZitadelTenantProjectService } from "./zitadel-tenant-project.service";
 
 @Injectable()
 export class TenantOidcService {
@@ -288,8 +288,18 @@ export class TenantOidcService {
             throw new ServiceUnavailableException("Mismatched ZITADEL user grant requires recovery");
           }
           if (grant?.zitadelGrantId) {
-            await this.zitadel.verifyMemberGrant(identity.externalSubject, grant.zitadelGrantId, provider.zitadelProjectId);
-            continue;
+            try {
+              await this.zitadel.verifyMemberGrant(identity.externalSubject, grant.zitadelGrantId, provider.zitadelProjectId);
+              if (grant.status !== "Active") {
+                await tx.tenantOidcGrant.update({ where: { id: grant.id }, data: { status: "Active" } });
+              }
+              continue;
+            } catch (error) {
+              // No recovery on invalid, ambiguous, or unavailable evidence.
+              // Only an authoritative missing tracked grant may reach the
+              // complete inventory search under this same tenant lock.
+              if (!(error instanceof ZitadelMemberGrantMissing)) throw error;
+            }
           }
 
           await this.zitadel.verifyMemberOrganization(identity.externalSubject);
@@ -351,6 +361,17 @@ export class TenantOidcService {
       });
       throw error;
     }
+  }
+
+  async verifyInvitationNativeIdentity(identities: ReadonlyArray<{
+    providerType: string; issuer: string; externalSubject: string; identityProviderId: string | null;
+  }>): Promise<void> {
+    const native = identities.filter(row => row.providerType === "zitadel" &&
+      row.identityProviderId === null && row.issuer.replace(/\/$/, "") === this.zitadel.issuer);
+    if (native.length !== 1) {
+      throw new ServiceUnavailableException("SSO invitation requires one verified native ZITADEL identity");
+    }
+    await this.zitadel.verifyMemberOrganization(native[0].externalSubject);
   }
 
   async verifyIssuerSecurity() {

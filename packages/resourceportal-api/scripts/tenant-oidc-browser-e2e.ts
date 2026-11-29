@@ -22,6 +22,8 @@ export async function runOidcAuthorizationE2E(input: {
   skipLogout?: boolean;
   /** Negative assertion on the actual isolated HTTPS issuer, never production. */
   assertCodeReplayDenied?: boolean;
+  /** Negative proof must see an explicit policy denial, never a timeout. */
+  expectDenied?: boolean;
 }) {
   assert.equal(input.issuer, "https://localhost:8443");
   const discovery = await (await fetch(input.issuer + "/.well-known/openid-configuration")).json() as {
@@ -72,6 +74,9 @@ export async function runOidcAuthorizationE2E(input: {
     let enteredPassword = false;
     for (let attempt = 0; attempt < 90; attempt++) {
       if (page.url().startsWith(callback)) break;
+      if (input.expectDenied && await page.getByText(/APP-m92d/).first().isVisible().catch(() => false)) {
+        throw new Error("OIDC_PROJECT_GRANT_DENIED");
+      }
       const mfaSkip = page.locator('form[action="/ui/login/mfa/prompt"] button[name="skip"][value="true"]');
       if (await mfaSkip.isVisible().catch(() => false)) {
         await mfaSkip.click();
@@ -111,6 +116,9 @@ export async function runOidcAuthorizationE2E(input: {
     ]);
     assert.equal(responseUrl.searchParams.get("state"), state);
     const code = responseUrl.searchParams.get("code");
+    if (input.expectDenied && !code && responseUrl.searchParams.get("error") === "access_denied") {
+      throw new Error("OIDC_AUTHORIZATION_DENIED");
+    }
     assert.ok(code && !responseUrl.searchParams.get("error"), "ZITADEL refused authorization code");
     const body = new URLSearchParams({
       grant_type: "authorization_code", code, redirect_uri: callback, code_verifier: challengeVerifier,
@@ -141,6 +149,7 @@ export async function runOidcAuthorizationE2E(input: {
         ? "OIDC_AUTH_REQUEST_NOT_FOUND" : "OIDC_TOKEN_EXCHANGE_DENIED";
       throw new Error("ZITADEL " + reason + " HTTP " + tokenResponse.status);
     }
+    if (input.expectDenied) throw new Error("SECURITY: forbidden client received a real token response");
     if (input.assertCodeReplayDenied) {
       // The same authorization code was just consumed by a real confidential
       // Web + PKCE exchange. It must not be redeemable twice (#498).

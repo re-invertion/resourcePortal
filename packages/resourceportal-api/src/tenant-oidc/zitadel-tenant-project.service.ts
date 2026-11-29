@@ -6,6 +6,12 @@ type ProjectResponse = { id?: string };
 type RoleResponse = Record<string, unknown>;
 type GrantResponse = { userGrantId?: string };
 
+// Only an HTTP 404 from the exact grant endpoint is a recovery signal.
+// A malformed response, wrong owner, permission error or timeout is not.
+export class ZitadelMemberGrantMissing extends Error {
+  constructor() { super("Tracked ZITADEL member grant is missing"); }
+}
+
 @Injectable()
 export class ZitadelTenantProjectService {
   constructor(private readonly config: ConfigService) {}
@@ -97,12 +103,12 @@ export class ZitadelTenantProjectService {
     const response = await this.request<{
       userGrant?: { id?: string; userId?: string; projectId?: string; roleKeys?: string[];
         state?: string; details?: { resourceOwner?: string }; projectGrantId?: string };
-    }>("GET", `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`);
+    }>("GET", `/management/v1/users/${encodeURIComponent(userId)}/grants/${encodeURIComponent(grantId)}`, undefined, [], true);
     const grant = response.userGrant;
     if (grant?.id !== grantId || grant.userId !== userId || grant.projectId !== projectId ||
         grant.state !== "USER_GRANT_STATE_ACTIVE" || grant.projectGrantId ||
         grant.details?.resourceOwner !== this.config.get<string>("ZITADEL_ORGANIZATION_ID") ||
-        !grant.roleKeys?.includes("rp.tenant.member")) {
+        !Array.isArray(grant.roleKeys) || grant.roleKeys.length !== 1 || grant.roleKeys[0] !== "rp.tenant.member") {
       throw new ServiceUnavailableException("ZITADEL member grant does not match this tenant project");
     }
     if (await this.findExistingMemberGrant(userId, projectId) !== grantId) {
@@ -180,17 +186,23 @@ export class ZitadelTenantProjectService {
     // Proto JSON omits empty repeated fields and the zero total, but a
     // missing details envelope or an inconsistent nonzero total is not an
     // authoritative empty search.
-    const rows = response.result ?? [];
-    const total = Number(response.details?.totalResult ?? 0);
-    if (!response.details || !Array.isArray(rows) || !Number.isSafeInteger(total) ||
+    const rows = response.result === undefined ? [] : response.result;
+    const rawTotal = response.details?.totalResult;
+    const total = rawTotal === undefined ? 0 :
+      typeof rawTotal === "number" || (typeof rawTotal === "string" && /^\d+$/.test(rawTotal))
+        ? Number(rawTotal) : Number.NaN;
+    if (!response.details || typeof response.details !== "object" || Array.isArray(response.details) ||
+        !Array.isArray(rows) || !Number.isSafeInteger(total) || total < 0 ||
         total !== rows.length || total > 100) {
       throw new ServiceUnavailableException("ZITADEL grant search is incomplete; manual recovery required");
     }
-    const found = rows.filter((row) =>
-      row.userId === userId && row.projectId === projectId &&
-      row.roleKeys?.includes("rp.tenant.member"),
-    );
-    if (found.length > 1 || found.some((row) => !row.id)) {
+    if (rows.some(row => !row || typeof row.id !== "string" || !row.id || row.userId !== userId ||
+        typeof row.projectId !== "string" || !row.projectId)) {
+      throw new ServiceUnavailableException("ZITADEL grant search contains unverified entries");
+    }
+    const found = rows.filter(row => row.projectId === projectId);
+    if (found.length > 1 || found.some(row => !Array.isArray(row.roleKeys) ||
+        row.roleKeys.length !== 1 || row.roleKeys[0] !== "rp.tenant.member")) {
       throw new ServiceUnavailableException("Ambiguous existing ZITADEL tenant membership grant");
     }
     return found[0]?.id ?? null;
@@ -304,6 +316,7 @@ export class ZitadelTenantProjectService {
     path: string,
     body?: Record<string, unknown>,
     ignoredStatuses: number[] = [],
+    reportMissingMemberGrant = false,
   ): Promise<T> {
     const base = (this.config.get<string>("ZITADEL_MANAGEMENT_URL") ?? this.issuer)
       .replace(/\/$/, "");
@@ -323,6 +336,7 @@ export class ZitadelTenantProjectService {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(10000),
     });
+    if (reportMissingMemberGrant && response.status === 404) throw new ZitadelMemberGrantMissing();
     if (!response.ok && !ignoredStatuses.includes(response.status)) {
       throw new BadGatewayException(`ZITADEL tenant project operation failed (HTTP ${response.status})`);
     }

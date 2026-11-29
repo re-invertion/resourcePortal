@@ -46,9 +46,17 @@ and logs. In a restricted operator session:
 - Same owner and missing grant: confirm an active authorized RP entitlement
   and live certified Actions V2 binding, then propose normal tenant
   reconciliation. Obtain the tenant administrator's authorization before
-  executing the existing reconciliation/activation operation. Recheck
+  executing the existing reconciliation/activation operation. A tracked grant
+  is recoverable only after an exact grant read returns HTTP 404 and the
+  complete upstream inventory confirms absence or a unique verified direct
+  replacement. The existing RP tracking row is retained; invalid ownership,
+  conflicting roles, incomplete/ambiguous inventory and transport failures
+  leave the provider disabled. Recheck
   ownership, readiness, exact-client authorization, revocation and unrelated
   client denial. Do not use direct SQL or bypass checks.
+- Both public onboarding and authenticated SSO invitation acceptance verify
+  the persisted native issuer/subject and active organization before consuming
+  the invitation, writing entitlement or invalidating tenant readiness.
 - Foreign owner: fail closed; an active direct User Grant alone is insufficient.
   Do not auto-create a Project Grant, move or delete the human, create a
   replacement identity or link by email. Preserve the account and its issuer/

@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { ConfigService } from "@nestjs/config";
 import { OidcAuthService } from "../src/auth/oidc-auth.service";
+import { AuthSessionService } from "../src/auth/auth-session.service";
+import { EncryptionService } from "../src/security/encryption.service";
 import { TenantsService } from "../src/tenants/tenants.service";
 import { TenantInvitationOnboardingService } from "../src/tenants/tenant-invitation-onboarding.service";
 import { invitationCallback, registerInvitedHuman, syntheticInvitation } from "./tenant-oidc-invitation-browser-e2e";
@@ -893,6 +895,27 @@ async function main() {
       OIDC_INVITATION_CLIENT_SECRET: inviteClient.clientSecret,
       OIDC_INVITATION_REDIRECT_URI: invitationCallback,
     });
+    // Actual isolated Web, CLI and MCP upstream clients, on the same bootstrap
+    // project as the identity-only application. Their exact IDs drive the
+    // production Action branches; the MCP fixture is bound to a real DB tenant.
+    const bootstrapProject = required("ZITADEL_PROJECT_ID");
+    const deniedPlatformClient = async (label: string, type: "Web" | "Native") => {
+      const client = await clients.provision({
+        name: "rp537-negative-" + label + "-" + suffix, type,
+        redirectUris: ["http://127.0.0.1:8765/oidc/callback"],
+        postLogoutRedirectUris: [],
+      }, bootstrapProject);
+      assert.ok(client.clientId);
+      ownedApps.push({ id: client.applicationId, projectId: bootstrapProject });
+      return client;
+    };
+    const deniedNativeWeb = await deniedPlatformClient("web", "Web");
+    const deniedNativeCli = await deniedPlatformClient("cli", "Native");
+    const deniedMcp = await deniedPlatformClient("mcp-upstream", "Web");
+    assert.ok(deniedNativeWeb.clientSecret && !deniedNativeCli.clientSecret && deniedMcp.clientSecret);
+    await prisma.mcpOAuthUpstreamClient.create({
+      data: { tenantId: tenantA.id, clientId: deniedMcp.clientId },
+    });
     // The live target's signing key is returned by ZITADEL at creation.
     // Use exactly that key for the production validator, not a fixture secret.
     let currentSigningKey = "";
@@ -901,7 +924,9 @@ async function main() {
       RP_APP_CONSUMER_ACTIONS_V2_CERTIFIED: "true",
       RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY: currentSigningKey,
       OIDC_ISSUER_URL: issuer,
-      OIDC_CLIENT_ID: "rp-native-client-not-in-this-e2e",
+      OIDC_CLIENT_ID: deniedNativeWeb.clientId,
+      OIDC_CLI_CLIENT_ID: deniedNativeCli.clientId,
+      RP_MCP_RESOURCE_OAUTH_ENABLED: "true",
       OIDC_INVITATION_CLIENT_ID: inviteClient.clientId!,
       RP_INVITATION_ONBOARDING_ENABLED: "true",
     } as Record<string, string>)[key] } as unknown as ConfigService;
@@ -975,8 +1000,10 @@ async function main() {
       const invitationTenants = new TenantsService(p, {
         sendTenantInvitation: () => Promise.resolve({ attempted: false, sent: false }),
       } as never, tenants);
-      const onboarding = new TenantInvitationOnboardingService(
-        p, new OidcAuthService(config, p), invitationTenants, config);
+      const oidcAuth = new OidcAuthService(config, p);
+      const onboarding = new TenantInvitationOnboardingService(p, oidcAuth, invitationTenants, config);
+      process.env.AUTH_COOKIE_SECURE = "true";
+      const sessions = new AuthSessionService(config, p, oidcAuth, new EncryptionService(config));
       Object.assign(process.env, {
         RP_APP_CONSUMER_ACTIONS_V2_ENABLED: "true",
         RP_APP_CONSUMER_ACTIONS_V2_CERTIFIED: "true",
@@ -984,16 +1011,57 @@ async function main() {
         RP_APP_CONSUMER_ACTIONS_V2_CALLBACK_URL: consumerGate.endpoint,
         RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY: consumerGate.signingKey,
       });
+      // SEC-02: the same shared acceptance boundary is used by the
+      // authenticated /invitations/accept route. A real foreign-owner human
+      // must not consume an invite even with an active RP identity.
+      const foreignFixture = syntheticInvitation();
+      const foreignResponse = await fetch(issuer + "/management/v1/users/human/_import", {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(20_000),
+        headers: { authorization: "Bearer " + token, "content-type": "application/json",
+          "x-zitadel-orgid": defaultOrg.org.id },
+        body: JSON.stringify({
+          userName: foreignFixture.email, profile: { firstName: "Foreign", lastName: "Fixture" },
+          email: { email: foreignFixture.email, isEmailVerified: true },
+          password: foreignFixture.password, passwordChangeRequired: false,
+        }),
+      });
+      assert.ok(foreignResponse.ok, "Could not create disposable foreign-organization fixture");
+      const foreign = await foreignResponse.json() as { userId?: string };
+      assert.ok(foreign.userId, "Foreign fixture missing immutable subject");
+      const foreignReadback = await fetch(issuer + "/management/v1/users/" + encodeURIComponent(foreign.userId), {
+        redirect: "error", signal: AbortSignal.timeout(20_000),
+        headers: { authorization: "Bearer " + token, "x-zitadel-orgid": defaultOrg.org.id },
+      });
+      assert.ok(foreignReadback.ok, "Could not verify foreign test user ownership");
+      const foreignUserProof = await foreignReadback.json() as { user?: { id?: string; details?: { resourceOwner?: string } } };
+      assert.equal(foreignUserProof.user?.id, foreign.userId);
+      assert.equal(foreignUserProof.user?.details?.resourceOwner, defaultOrg.org.id);
+      const foreignActor = await prisma.user.create({ data: {
+        email: foreignFixture.email, displayName: "Foreign fixture", status: UserStatus.Active,
+        identities: { create: { providerType: "zitadel", issuer, externalSubject: foreign.userId } },
+      } });
+      const foreignInvite = await invitationTenants.createInvitation(tenantA.id, {
+        email: foreignFixture.email, roleIds: ["sso-login"], oauthApplicationIds: [apps[0].id],
+        nativeApplicationKeys: ["web"],
+      }, { id: userA.id, email: userA.email, displayName: userA.displayName, status: UserStatus.Active });
+      const providerBeforeForeign = await prisma.tenantOidcProvider.findUniqueOrThrow({ where: { tenantId: tenantA.id } });
+      await assert.rejects(invitationTenants.acceptInvitation({ token: foreignInvite.token }, foreignActor),
+        /ZITADEL member organization or active identity is not verified|ZITADEL tenant project operation failed \(HTTP (403|404)\)/);
+      assert.equal(await prisma.tenantMembership.count({ where: { tenantId: tenantA.id, userId: foreignActor.id } }), 0);
+      assert.ok(await prisma.tenantInvitation.findUnique({ where: { id: foreignInvite.id } }));
+      assert.deepEqual(await prisma.tenantOidcProvider.findUniqueOrThrow({ where: { tenantId: tenantA.id } }),
+        providerBeforeForeign, "Foreign invitation mutated provider readiness");
+      await prisma.tenantInvitation.delete({ where: { id: foreignInvite.id } });
+      await prisma.user.delete({ where: { id: foreignActor.id } });
+      console.log("PASS: SEC-02 real foreign-owner identity rejected by shared acceptance before membership or provider change");
       const invite = await invitationTenants.createInvitation(tenantA.id, {
         email: invitationData.email, roleIds: ["sso-login"],
         oauthApplicationIds: [apps[0].id], nativeApplicationKeys: [],
       }, { id: userA.id, email: userA.email, displayName: userA.displayName, status: UserStatus.Active });
-      const completed = await registerInvitedHuman({
-        onboarding, token: invite.token, ...invitationData,
+      await registerInvitedHuman({
+        onboarding, tenants: invitationTenants, sessions, readiness: tenants,
+        token: invite.token, ...invitationData,
       });
-      assert.equal(completed.tenantId, tenantA.id);
-      assert.equal(completed.webGranted, false);
-      assert.notEqual(completed.ssoProvisioning.status, "ready");
       const userC = await prisma.user.findUniqueOrThrow({
         where: { email: invitationData.email }, include: { identities: true },
       });
@@ -1010,6 +1078,37 @@ async function main() {
       assert.equal(await consumerService.mayIssueMcpDcrToken(issuer, userCId), false);
       assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id),
         { status: "pending", reason: "UPSTREAM_GRANT_PENDING" });
+      const denyInvitedClient = async (
+        client: { clientId: string; clientSecret?: string | null },
+        targetProject: string,
+        requireSignedAction: boolean,
+      ) => {
+        const before = consumerGate.events().length;
+        let denied = false;
+        const expected = requireSignedAction ? /^ZITADEL OIDC_TOKEN_EXCHANGE_DENIED HTTP 4[0-9][0-9]$/ :
+          /^(OIDC_PROJECT_GRANT_DENIED|OIDC_AUTHORIZATION_DENIED|ZITADEL OIDC_TOKEN_EXCHANGE_DENIED HTTP 4[0-9][0-9])$/;
+        try {
+          await runOidcAuthorizationE2E({
+            issuer, projectId: targetProject, foreignProjectId: targetProject === projectA ? projectB : projectA,
+            clientId: client.clientId, clientSecret: client.clientSecret ?? "",
+            userId: userCId, userName: invitationData.email, password: invitationData.password,
+            expectDenied: true,
+          });
+        } catch (error) {
+          denied = error instanceof Error && expected.test(error.message);
+        }
+        // Do not surface arbitrary browser error text, authorization URLs or
+        // raw issuer responses as failed assertion diagnostics.
+        assert.ok(denied, "Expected explicit OAuth policy denial was not proven");
+        const events = consumerGate.events().slice(before).filter(e =>
+          e.userId === userCId && e.clientId === client.clientId);
+        assert.ok(!events.some(e => e.decision === "allow"), "Forbidden client Action allowed issuance");
+        if (requireSignedAction) assert.ok(events.some(e => e.decision === "deny"),
+          "Expected explicit signed Action denial was not observed");
+      };
+      // Real browser/code exchange denial before upstream grant exists.
+      await denyInvitedClient(web, projectA, false);
+      console.log("PASS: SEC-03 real pending invitation tenant client denied");
       await tenants.activate(tenantA.id, true);
       const grantC = await prisma.tenantOidcGrant.findFirstOrThrow({
         where: { tenantId: tenantA.id, userId: userC.id },
@@ -1033,6 +1132,12 @@ async function main() {
       assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "web"), false);
       assert.equal(await consumerService.mayIssueNativeRpToken(issuer, userCId, "cli"), false);
       assert.equal(await consumerService.mayIssueMcpDcrToken(issuer, userCId), false);
+      await denyInvitedClient(foreignWeb, projectB, false);
+      await denyInvitedClient(deniedNativeWeb, bootstrapProject, true);
+      await denyInvitedClient(deniedNativeCli, bootstrapProject, true);
+      assert.equal(await consumerService.mayIssueMcpUpstreamToken(issuer, userCId, deniedMcp.clientId), false);
+      await denyInvitedClient(deniedMcp, bootstrapProject, true);
+      console.log("PASS: SEC-03 real foreign project, native Web/CLI and tenant-bound MCP upstream token denial for invited user");
       const issuedC = await runOidcAuthorizationE2E({
         issuer, projectId: projectA, foreignProjectId: projectB,
         clientId: web.clientId, clientSecret: web.clientSecret,
@@ -1066,7 +1171,28 @@ async function main() {
       await projects.revokeMember(userCId, remoteGrantC);
       assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id),
         { status: "pending", reason: "UPSTREAM_GRANT_UNVERIFIED" });
-      await prisma.tenantOidcGrant.delete({ where: { id: grantC.id } });
+      // Recovery must work with the stale local ID intact (SEC-01).
+      await tenants.activate(tenantA.id, true);
+      const recoveredC = await prisma.tenantOidcGrant.findUniqueOrThrow({ where: { id: grantC.id } });
+      assert.ok(recoveredC.zitadelGrantId && recoveredC.zitadelGrantId !== remoteGrantC);
+      await projects.verifyMemberGrant(userCId, recoveredC.zitadelGrantId, projectA);
+      assert.deepEqual(await tenants.memberReadiness(tenantA.id, userC.id), { status: "ready" });
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), false);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, secondWeb.clientId), false);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, foreignWeb.clientId), false);
+      await tenants.activate(tenantA.id, true);
+      assert.equal((await prisma.tenantOidcGrant.findUniqueOrThrow({ where: { id: grantC.id } })).zitadelGrantId,
+        recoveredC.zitadelGrantId, "Recovery must be idempotent");
+      // Also adopt an externally replaced direct grant, without creating
+      // a duplicate or replacing the durable tracking row.
+      await projects.revokeMember(userCId, recoveredC.zitadelGrantId);
+      const replacementC = await projects.assignMember(userCId, projectA);
+      await tenants.activate(tenantA.id, true);
+      assert.equal((await prisma.tenantOidcGrant.findUniqueOrThrow({ where: { id: grantC.id } })).zitadelGrantId,
+        replacementC, "A unique verified replacement was not recovered");
+      await projects.verifyMemberGrant(userCId, replacementC, projectA);
+      assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), false);
+      console.log("PASS: SEC-01 real stale grant recovery without local DB deletion");
       console.log("PASS: #537/#463 real browser invitation and SSO-only member: pending before grant, " +
         "native verified ready, client A token, B denied, revocation and remote-loss pending");
 
@@ -1177,6 +1303,7 @@ async function main() {
           where: { id: members[1].id }, data: { status: MembershipStatus.Active },
         });
       }
+      await prisma.mcpOAuthUpstreamClient.deleteMany({ where: { tenantId: tenantA.id, clientId: deniedMcp.clientId } });
       delete process.env.RP_APP_CONSUMER_ACTIONS_V2_ENABLED;
       delete process.env.RP_APP_CONSUMER_ACTIONS_V2_CERTIFIED;
       delete process.env.RP_APP_CONSUMER_ACTIONS_V2_TARGET_ID;
