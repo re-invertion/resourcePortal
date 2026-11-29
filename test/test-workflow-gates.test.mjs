@@ -530,6 +530,13 @@ test('SEC-04 real Login V2 is a mandatory exact-candidate PR and merge-group dep
   assert.match(actual.run,/git rev-parse HEAD/);
   assert.ok(actual.run.indexOf('bash scripts/run-tenant-oidc-login-v2-e2e.sh')>=0);
   assert.ok(actual.run.indexOf('bash scripts/run-tenant-oidc-login-v2-e2e.sh')<actual.run.indexOf('tested_sha='));
+  const runner=readFileSync(new URL('../scripts/run-tenant-oidc-login-v2-e2e.sh',import.meta.url),'utf8');
+  assert.match(runner,/npx ts-node --files scripts\/tenant-oidc-live-e2e\.ts --login-v2-invitation-only/);
+  assert.match(runner,/up -d rp-postgres zitadel-postgres zitadel mailpit/);
+  assert.ok(runner.indexOf('node test/tenant-oidc-login-v2/consent-e2e.cjs') <
+    runner.indexOf('npx ts-node --files scripts/tenant-oidc-live-e2e.ts --login-v2-invitation-only'));
+  assert.ok(live.on.pull_request.paths.includes('packages/resourceportal-api/scripts/tenant-oidc-invitation-browser-e2e.ts'));
+
   assert.ok(job.steps.some(step=>step.run?.includes('node --test test/tenant-oidc-login-v2/fail-safe-error.test.cjs')));
   assert.equal(job.outputs.tested_sha,'${{ steps.real-login-v2.outputs.tested_sha }}');
   assert.equal(live.on.workflow_call.outputs.tested_sha.value,'${{ jobs.login-v2-disposable.outputs.tested_sha }}');

@@ -7,6 +7,7 @@ services:
       ZITADEL_EXTERNALPORT: "8443"
       ZITADEL_EXTERNALSECURE: "true"
       ZITADEL_TLS_ENABLED: "false"
+      SSL_CERT_FILE: /bootstrap/tls/issuer.crt
       ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_REQUIRED: "true"
       ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_BASEURI: https://localhost:8443/ui/v2/login/
       ZITADEL_OIDC_DEFAULTLOGINURLV2: https://localhost:8443/ui/v2/login/login?authRequest=
@@ -26,3 +27,9 @@ services:
     depends_on:
       zitadel:
         condition: service_started
+  mailpit:
+    image: axllent/mailpit:v1.27.8
+    network_mode: host
+    environment:
+      MP_SMTP_BIND_ADDR: "127.0.0.1:1025"
+      MP_UI_BIND_ADDR: "127.0.0.1:8025"

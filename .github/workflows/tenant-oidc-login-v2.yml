@@ -10,6 +10,16 @@ on:
       - 'test/federation/zitadel-config.yaml'
       - 'test/federation/zitadel-init-steps.yaml'
       - 'test/federation/docker-compose.yml'
+      - 'packages/resourceportal-api/scripts/tenant-oidc-live-e2e.ts'
+      - 'packages/resourceportal-api/scripts/tenant-oidc-invitation-browser-e2e.ts'
+      - 'packages/resourceportal-api/scripts/tenant-oidc-actions-v2-proof.ts'
+      - 'packages/resourceportal-api/scripts/bootstrap-zitadel.ts'
+      - 'packages/resourceportal-api/src/tenants/**'
+      - 'packages/resourceportal-api/src/tenant-oidc/**'
+      - 'packages/resourceportal-api/src/auth/oidc-auth.service*'
+      - 'packages/resourceportal-api/src/app-consumers/**'
+      - 'packages/resourceportal-api/prisma/**'
+      - 'package-lock.json'
   workflow_dispatch:
   workflow_call:
     outputs:
@@ -44,7 +54,7 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Assert OAuth secrets cannot leak through Login V2 browser failures
         run: node --test test/tenant-oidc-login-v2/fail-safe-error.test.cjs
-      - name: Run real Login V2 browser PKCE and explicit device consent regression
+      - name: Run real Login V2 browser PKCE, device consent and invitation registration
         id: real-login-v2
         shell: bash
         run: |

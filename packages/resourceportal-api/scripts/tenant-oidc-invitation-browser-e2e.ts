@@ -26,12 +26,18 @@ export async function registerInvitedHuman(input: {
   token: string;
   email: string;
   password: string;
+  loginVersion?: "v1" | "v2";
 }) {
   assert.equal(process.env.TENANT_OIDC_E2E_ISOLATED, "true");
   assert.equal(process.env.GITHUB_ACTIONS, "true");
   assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
   assert.match(input.email, /^rp537-[a-f0-9]+@example\.test$/);
   assert.equal(input.sessions.isCookieSecure(), true);
+  const loginV2 = input.loginVersion === "v2";
+  if (loginV2) assert.equal(process.env.RP_LOGIN_V2_E2E_ISOLATED, "true");
+  const v2Base = "/ui/v2/login";
+  const atV2 = (url: URL, route: string) => url.origin === "https://localhost:8443" &&
+    url.pathname === v2Base + route;
   const callbackUrl = new URL(invitationCallback);
   const startUrl = new URL("/api/invitations/onboard/start", callbackUrl);
   startUrl.searchParams.set("token", input.token);
@@ -144,12 +150,41 @@ export async function registerInvitedHuman(input: {
     assert.equal(new URL(page.url()).origin, "https://localhost:8443");
     const originalCookies = (await context.cookies([invitationCallback])).filter(cookie => cookieNames.includes(cookie.name));
     assert.equal(originalCookies.length, 3, "Browser did not retain the three signed invitation cookies");
-    await page.locator('[name=firstname]').fill("RP");
-    await page.locator('[name=lastname]').fill("Invitation");
-    await page.locator('[name=email]').fill(input.email);
-    await page.locator('[name=register-password]').fill(input.password);
-    await page.locator('[name=register-password-confirmation]').fill(input.password);
-    await page.getByRole("button", { name: "Next", exact: true }).click();
+    if (loginV2) {
+      // Pinned v4.19.5 Login V2 acceptance test IDs. Do not construct a
+      // registration URL, override the org, or fall back to Login V1.
+      await page.waitForURL(url => atV2(url, "/register"), { timeout: 30_000 });
+      assert.equal(new URL(page.url()).searchParams.get("organization"), process.env.ZITADEL_ORGANIZATION_ID,
+        "Login V2 did not carry the configured owner organization from the authorization request");
+      assert.ok(new URL(page.url()).searchParams.get("requestId"), "Login V2 lost the OAuth request");
+      lastPath = "v2-register";
+      await page.getByTestId("firstname-text-input").fill("RP");
+      await page.getByTestId("lastname-text-input").fill("Invitation");
+      await page.getByTestId("email-text-input").fill(input.email);
+      const passwordRadio = page.getByTestId("password-radio");
+      if (await passwordRadio.isVisible()) await passwordRadio.click();
+      for (const id of ["privacy-policy-checkbox", "tos-checkbox"]) {
+        const checkbox = page.getByTestId(id);
+        if (await checkbox.isVisible()) await checkbox.check();
+      }
+      await page.getByTestId("submit-button").click();
+      await page.waitForURL(url => atV2(url, "/register/password"), { timeout: 30_000 });
+      lastPath = "v2-register-password";
+      await page.getByTestId("password-text-input").fill(input.password);
+      await page.getByTestId("password-confirm-text-input").fill(input.password);
+      await page.getByTestId("submit-button").click();
+      await page.waitForURL(url => atV2(url, "/verify"), { timeout: 30_000 });
+      lastPath = "v2-verify";
+      assert.equal(new URL(page.url()).searchParams.get("organization"), process.env.ZITADEL_ORGANIZATION_ID);
+      assert.equal(callback, undefined, "Unverified registration unexpectedly reached the RP callback");
+    } else {
+      await page.locator('[name=firstname]').fill("RP");
+      await page.locator('[name=lastname]').fill("Invitation");
+      await page.locator('[name=email]').fill(input.email);
+      await page.locator('[name=register-password]').fill(input.password);
+      await page.locator('[name=register-password-confirmation]').fill(input.password);
+      await page.getByRole("button", { name: "Next", exact: true }).click();
+    }
     stage = "email-delivery";
     let code: string | null = null;
     const mail = "http://127.0.0.1:8025";
@@ -159,34 +194,61 @@ export async function registerInvitedHuman(input: {
       });
       if (result.ok) {
         const list = await result.json() as { messages?: Array<{ ID: string }> };
-        const id = list.messages?.[0]?.ID;
-        if (id) {
-          const message = await fetch(mail + "/api/v1/message/" + encodeURIComponent(id), {
+        // A provider may emit an initial message and then a dedicated
+        // Login V2 verification message. Only the latter is acceptable in
+        // V2 mode, not a stale Login V1 code or an administrative bypass.
+        for (const row of (list.messages ?? []).slice(0, 10)) {
+          const message = await fetch(mail + "/api/v1/message/" + encodeURIComponent(row.ID), {
             signal: AbortSignal.timeout(5_000), redirect: "error",
           });
           assert.ok(message.ok, "Isolated initialization message unavailable");
           const body = await message.json() as { Text?: string; HTML?: string };
-          for (const candidate of (body.Text ?? body.HTML ?? "").match(/https?:\/\/[^\s)]+/g) ?? []) {
+          for (const candidate of [body.Text, body.HTML].filter(Boolean).join(" ").match(/https?:\/\/[^\s)"<>]+/g) ?? []) {
             try {
-              const link = new URL(candidate);
-              if (link.origin === "https://localhost:8443" && link.searchParams.has("code")) {
+              const link = new URL(candidate.replace(/&amp;/g, "&"));
+              if (link.origin === "https://localhost:8443" && link.searchParams.has("code") &&
+                  (!loginV2 || atV2(link, "/verify"))) {
                 code = link.searchParams.get("code");
                 break;
               }
             } catch { /* Ignore non-URL mail text. */ }
           }
+          if (code) break;
+          if (!loginV2) break;
         }
       }
       if (!code) await page.waitForTimeout(1000);
     }
     assert.ok(code, "No real ZITADEL initialization code delivered");
     stage = "email-verification";
-    await page.locator('[name=code]').fill(code);
-    await page.getByRole("button", { name: "Next", exact: true }).click();
+    if (loginV2) {
+      assert.ok(atV2(new URL(page.url()), "/verify"), "Login V2 verification route was lost");
+      await page.getByTestId("code-text-input").fill(code);
+      await page.getByTestId("submit-button").click();
+    } else {
+      await page.locator('[name=code]').fill(code);
+      await page.getByRole("button", { name: "Next", exact: true }).click();
+    }
     stage = "browser-callback";
     let enteredName = false;
     let enteredPassword = false;
     for (let attempt = 0; attempt < 120 && !callback; attempt++) {
+      if (loginV2) {
+        const current = new URL(page.url());
+        if (current.origin === callbackUrl.origin && current.pathname === callbackUrl.pathname) {
+          await page.waitForTimeout(350);
+          continue;
+        }
+        assert.ok(current.origin === "https://localhost:8443" && current.pathname.startsWith(v2Base + "/"),
+          "Login V2 fell back to another frontend before RP callback");
+        const proceed = page.getByTestId("continue-button");
+        if (atV2(current, "/verify/success") && await proceed.isVisible()) {
+          await proceed.click();
+          continue;
+        }
+        await page.waitForTimeout(350);
+        continue;
+      }
       const skip = page.locator('form[action="/ui/login/mfa/prompt"] button[name="skip"][value="true"]');
       if (await skip.isVisible()) { await skip.click(); continue; }
       const password = page.locator('input[type=password]').first();
@@ -235,6 +297,7 @@ export async function registerInvitedHuman(input: {
     const consumed = await context.request.get(startUrl.toString(), { maxRedirects: 0 });
     assert.equal(consumed.status(), 403, "Consumed invitation was reusable");
     console.log("PASS: SEC-03 actual production HTTP invitation controller accepts pending, clears cookies and rejects replay");
+    if (loginV2) console.log("PASS: SEC-03 Login V2 registration and SMTP verification reached the actual RP invitation HTTP callback without Login V1 fallback");
   } catch (error) {
     // Whitelist only fixed application-authored messages; arbitrary
     // Playwright or provider diagnostics can contain passwords and tokens.

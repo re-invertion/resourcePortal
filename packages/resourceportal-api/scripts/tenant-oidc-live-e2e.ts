@@ -1389,7 +1389,155 @@ async function main() {
     await prisma.$disconnect();
   }
 }
-void main().catch(err => {
+async function mainLoginV2Invitation() {
+  assert.equal(process.env.RP_LOGIN_V2_E2E_ISOLATED, "true");
+  assert.equal(process.env.GITHUB_ACTIONS, "true");
+  assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+  assert.equal(process.env.ZITADEL_VERSION, "v4.19.5");
+  const database = new URL(required("DATABASE_URL"));
+  assert.equal(database.hostname, "localhost");
+  assert.equal(database.port, "55432");
+  assert.equal(database.pathname, "/resource_portal");
+  let gate: Awaited<ReturnType<typeof startActionProof>> | undefined;
+  let stage = "setup";
+  try {
+    const defaultOrg = await api<{ org?: { id?: string } }>("GET", "/admin/v1/orgs/default");
+    assert.ok(defaultOrg.org?.id && defaultOrg.org.id !== orgId, "Distinct organization fixture required");
+    const suffix = randomUUID().slice(0, 12);
+    const actorSubject = await createZitadelHuman(suffix + "-v2-owner");
+    const actor = await prisma.user.create({ data: {
+      email: "v2-owner-" + suffix + "@example.test", displayName: "V2 fixture owner",
+      status: UserStatus.Active,
+      identities: { create: { providerType: "zitadel", issuer, externalSubject: actorSubject } },
+    } });
+    await prisma.role.upsert({ where: { id: "sso-login" },
+      create: { id: "sso-login", name: "SSO Login", permissions: [] }, update: {} });
+    await prisma.role.upsert({ where: { id: "tenant-owner" },
+      create: { id: "tenant-owner", name: "Tenant Owner", permissions: [] }, update: {} });
+    const tenant = await prisma.tenant.create({ data: {
+      name: "rp537-v2-" + suffix, displayName: "V2 invitation fixture", contactEmail: actor.email,
+      memberships: { create: { userId: actor.id, createdBy: actor.id, status: MembershipStatus.Active,
+        roles: { create: [{ roleId: "tenant-owner" }] } } },
+    } });
+    const provider = await tenants.provision(tenant.id);
+    assert.ok(provider.projectId);
+    const project = await projects.readProject(provider.projectId);
+    assert.equal(project.hasProjectCheck, true);
+    assert.equal(project.projectRoleCheck, true);
+    const web = await clients.provision({ name: "rp537-v2-tenant-app-" + suffix, type: "Web",
+      redirectUris: ["http://127.0.0.1:8765/oidc/callback"], postLogoutRedirectUris: [] }, provider.projectId);
+    assert.ok(web.clientId);
+    const application = await prisma.oAuthApplication.create({ data: {
+      tenantId: tenant.id, name: "V2 tenant application", type: "Web",
+      redirectUris: ["http://127.0.0.1:8765/oidc/callback"], postLogoutRedirectUris: [],
+      zitadelApplicationId: web.applicationId, zitadelProjectId: provider.projectId, clientId: web.clientId,
+      createdBy: actor.id, updatedBy: actor.id,
+    } });
+    const bootstrap = await api<{ id?: string }>("POST", "/management/v1/projects", {
+      name: "rp537-v2-invitation-identity-" + suffix,
+      projectRoleCheck: false, hasProjectCheck: false, projectRoleAssertion: false,
+    });
+    assert.ok(bootstrap.id);
+    const inviteClient = await api<{ clientId?: string; clientSecret?: string }>(
+      "POST", "/management/v1/projects/" + encodeURIComponent(bootstrap.id) + "/apps/oidc", {
+        name: "rp537-v2-identity-only-" + suffix,
+        redirectUris: [invitationCallback],
+        responseTypes: ["OIDC_RESPONSE_TYPE_CODE"],
+        grantTypes: ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"],
+        appType: "OIDC_APP_TYPE_WEB", authMethodType: "OIDC_AUTH_METHOD_TYPE_BASIC",
+        version: "OIDC_VERSION_1_0", devMode: false, idTokenUserinfoAssertion: true,
+      });
+    assert.ok(inviteClient.clientId && inviteClient.clientSecret, "Isolated invitation client was not provisioned");
+    const smtp = await api<{ id?: string }>("POST", "/admin/v1/email/smtp", {
+      senderAddress: "no-reply@example.test", senderName: "RP isolated invitation",
+      host: "127.0.0.1:1025", tls: false, none: {},
+    });
+    assert.ok(smtp.id, "Isolated SMTP provider was not created");
+    await api("POST", "/admin/v1/email/" + encodeURIComponent(smtp.id) + "/_activate", {});
+    Object.assign(process.env, {
+      RP_INVITATION_ONBOARDING_ENABLED: "true",
+      AUTH_COOKIE_SECURE: "true",
+      TENANT_OIDC_ACTIVATION_ALLOWED: "auto",
+      TENANT_OIDC_AUTO_ROLLOUT: "true",
+      RP_APP_CONSUMER_ACTIONS_V2_ENABLED: "true",
+      RP_APP_CONSUMER_ACTIONS_V2_CERTIFIED: "true",
+      OIDC_INVITATION_CLIENT_ID: inviteClient.clientId,
+      OIDC_INVITATION_CLIENT_SECRET: inviteClient.clientSecret,
+      OIDC_INVITATION_REDIRECT_URI: invitationCallback,
+    });
+    const p = prisma as unknown as PrismaService;
+    const consumers = new AppConsumersService(p);
+    const authorization = new AppConsumerActionService(config, consumers, new McpDcrClientVerifierService(config));
+    gate = await startActionProof({ api, issuer, testUserId: actorSubject, testProjectId: provider.projectId,
+      targetName: "rp537-v2-invitation-action-" + suffix, https: true,
+      async authorize(raw, signature, signingKey) {
+        process.env.RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY = signingKey;
+        await authorization.authorize(raw, signature);
+      },
+    });
+    Object.assign(process.env, {
+      RP_APP_CONSUMER_ACTIONS_V2_TARGET_ID: gate.targetId,
+      RP_APP_CONSUMER_ACTIONS_V2_CALLBACK_URL: gate.endpoint,
+      RP_APP_CONSUMER_ACTIONS_V2_SIGNING_KEY: gate.signingKey,
+    });
+    const invitationTenants = new TenantsService(p, {
+      sendTenantInvitation: () => Promise.resolve({ attempted: false, sent: false }),
+    } as never, tenants);
+    const oidcAuth = new OidcAuthService(config, p);
+    const onboarding = new TenantInvitationOnboardingService(p, oidcAuth, invitationTenants, config);
+    const sessions = new AuthSessionService(config, p, oidcAuth, new EncryptionService(config));
+    assert.equal(onboarding.isOnboardingAvailable(), true);
+    const fixture = syntheticInvitation();
+    assert.equal(await prisma.user.count({ where: { email: fixture.email } }), 0);
+    const invite = await invitationTenants.createInvitation(tenant.id, {
+      email: fixture.email, roleIds: ["sso-login"], oauthApplicationIds: [application.id], nativeApplicationKeys: [],
+    }, actor);
+    stage = "v2-browser-registration";
+    await registerInvitedHuman({ onboarding, tenants: invitationTenants, sessions, readiness: tenants,
+      token: invite.token, ...fixture, loginVersion: "v2" });
+    stage = "v2-persisted-identity";
+    const member = await prisma.user.findUniqueOrThrow({ where: { email: fixture.email }, include: { identities: true } });
+    assert.equal(member.identities.length, 1);
+    const identity = member.identities[0];
+    assert.equal(identity.issuer, issuer);
+    assert.equal(identity.providerType, "zitadel");
+    assert.equal(identity.identityProviderId, null);
+    await projects.verifyMemberOrganization(identity.externalSubject);
+    const upstream = await api<{ user?: { human?: { email?: { email?: string; isEmailVerified?: boolean } } } }>(
+      "GET", "/management/v1/users/" + encodeURIComponent(identity.externalSubject));
+    assert.equal(upstream.user?.human?.email?.email, fixture.email);
+    assert.equal(upstream.user?.human?.email?.isEmailVerified, true);
+    assert.equal(await prisma.tenantInvitation.count({ where: { id: invite.id } }), 0);
+    assert.equal(await prisma.portalSession.count({ where: { userId: member.id } }), 0);
+    assert.ok(gate.events().some(event => event.userId === identity.externalSubject &&
+      event.clientId === inviteClient.clientId && event.decision === "allow"), "Actual signed invitation Action allow not observed");
+    assert.deepEqual(await tenants.memberReadiness(tenant.id, member.id),
+      { status: "pending", reason: "UPSTREAM_GRANT_PENDING" });
+    assert.equal(await projects.findExistingMemberGrant(identity.externalSubject, provider.projectId), null);
+    assert.equal(await consumers.mayIssueClientToken(issuer, identity.externalSubject, web.clientId), false);
+    stage = "v2-reconciliation";
+    await tenants.activate(tenant.id, true);
+    assert.deepEqual(await tenants.memberReadiness(tenant.id, member.id), { status: "ready" });
+    const grant = await prisma.tenantOidcGrant.findUniqueOrThrow({
+      where: { tenantId_userId: { tenantId: tenant.id, userId: member.id } },
+    });
+    assert.ok(grant.zitadelGrantId);
+    await projects.verifyMemberGrant(identity.externalSubject, grant.zitadelGrantId, provider.projectId);
+    assert.equal(await consumers.mayIssueClientToken(issuer, identity.externalSubject, web.clientId), true);
+    assert.equal(await consumers.mayIssueNativeRpToken(issuer, identity.externalSubject, "web"), false);
+    assert.equal(await consumers.mayIssueNativeRpToken(issuer, identity.externalSubject, "cli"), false);
+    assert.equal(await consumers.mayIssueMcpDcrToken(issuer, identity.externalSubject), false);
+    console.log("PASS: SEC-03 genuine Login V2 first registration, verified SMTP, distinct owner, signed Action, real RP HTTP callback and PostgreSQL pending-to-ready reconciliation");
+  } catch (error) {
+    const safe = error instanceof Error && /^Real browser invitation failed: [a-z-]+ \([a-z0-9-]+; [A-Za-z0-9 -]+\)$/.test(error.message);
+    throw new Error("Login V2 invitation " + stage + " failed" + (safe && error instanceof Error ? ": " + error.message : " (details withheld)"));
+  } finally {
+    try { await gate?.close(); } finally { await prisma.$disconnect(); }
+  }
+}
+
+const selectedMain = process.argv.includes("--login-v2-invitation-only") ? mainLoginV2Invitation : main;
+void selectedMain().catch(err => {
   console.error("BLOCKED: isolated tenant OIDC live integration failed:", err instanceof Error ? err.message : String(err));
   process.exitCode = 1;
 });
