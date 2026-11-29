@@ -519,6 +519,8 @@ test('SEC-04 real Login V2 is a mandatory exact-candidate PR and merge-group dep
   assert.equal(job['runs-on'],'ubuntu-24.04');
   assert.equal(job.env.ZITADEL_VERSION,'v4.19.5');
   assert.equal(job.env.RP_LOGIN_V2_E2E_ISOLATED,'true');
+  const compose=readFileSync(new URL('../test/tenant-oidc-login-v2/docker-compose.yml',import.meta.url),'utf8');
+  assert.equal(YAML.parse(compose).services['zitadel-login'].environment.EMAIL_VERIFICATION,'true');
   assert.equal(job['continue-on-error'],undefined);
   const checkout=job.steps.find(step=>step.uses==='actions/checkout@v4');
   assert.equal(checkout.with['persist-credentials'],false);
