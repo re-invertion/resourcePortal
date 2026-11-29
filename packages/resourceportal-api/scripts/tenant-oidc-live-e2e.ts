@@ -873,16 +873,28 @@ async function main() {
     // on a tenant project. Default and owner organizations must differ.
     const defaultOrg = await api<{ org?: { id?: string } }>("GET", "/admin/v1/orgs/default");
     assert.ok(defaultOrg.org?.id && defaultOrg.org.id !== orgId, "Invitation regression requires distinct organizations");
-    const inviteClient = await api<{ clientId?: string; clientSecret?: string }>(
+    const inviteClient = await api<{ appId?: string; clientId?: string; clientSecret?: string }>(
       "POST", "/management/v1/projects/" + encodeURIComponent(required("ZITADEL_PROJECT_ID")) + "/apps/oidc", {
         name: "rp537-identity-only-" + suffix,
         redirectUris: [invitationCallback],
         responseTypes: ["OIDC_RESPONSE_TYPE_CODE"],
         grantTypes: ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"],
         appType: "OIDC_APP_TYPE_WEB", authMethodType: "OIDC_AUTH_METHOD_TYPE_BASIC",
-        version: "OIDC_VERSION_1_0", devMode: false, idTokenUserinfoAssertion: true,
+        // Match the installer invitation client. ZITADEL v4.19.5 invokes
+        // PreAccessTokenCreation from createJWT, not opaque bearer issuance.
+        version: "OIDC_VERSION_1_0", devMode: false,
+        accessTokenType: "OIDC_TOKEN_TYPE_JWT", idTokenUserinfoAssertion: true,
       });
-    assert.ok(inviteClient.clientId && inviteClient.clientSecret, "Isolated invitation client was not provisioned");
+    assert.ok(inviteClient.appId && inviteClient.clientId && inviteClient.clientSecret,
+      "Isolated invitation client was not provisioned");
+    const inviteReadback = await api<{ app?: { id?: string; oidcConfig?: {
+      clientId?: string; accessTokenType?: string;
+    } } }>("GET", "/management/v1/projects/" + encodeURIComponent(required("ZITADEL_PROJECT_ID")) +
+      "/apps/" + encodeURIComponent(inviteClient.appId));
+    assert.equal(inviteReadback.app?.id, inviteClient.appId, "Invitation app readback ID mismatch");
+    assert.equal(inviteReadback.app?.oidcConfig?.clientId, inviteClient.clientId, "Invitation client readback mismatch");
+    assert.equal(inviteReadback.app?.oidcConfig?.accessTokenType, "OIDC_TOKEN_TYPE_JWT",
+      "Invitation fixture must exercise the signed preaccesstoken hook");
     const smtp = await api<{ id?: string }>("POST", "/admin/v1/email/smtp", {
       senderAddress: "no-reply@example.test", senderName: "RP isolated invitation",
       host: "127.0.0.1:1025", tls: false, none: {},
@@ -1089,6 +1101,10 @@ async function main() {
       assert.equal(userC.identities.length, 1);
       const userCId = userC.identities[0].externalSubject;
       await projects.verifyMemberOrganization(userCId);
+      assert.ok(consumerGate.events().some(event => event.userId === userCId &&
+        event.clientId === inviteClient.clientId && event.decision === "allow"),
+      "Actual signed invitation Action allow not observed");
+      console.log("PASS: SEC-03 invitation-only JWT client exercised the real signed Action");
       // Acceptance atomically disables the provider until upstream reconciliation.
       // Even the explicitly invited client must fail closed while pending.
       assert.equal(await consumerService.mayIssueClientToken(issuer, userCId, web.clientId), false);
@@ -1485,16 +1501,30 @@ async function mainLoginV2Invitation() {
       projectRoleCheck: false, hasProjectCheck: false, projectRoleAssertion: false,
     });
     assert.ok(bootstrap.id);
-    const inviteClient = await api<{ clientId?: string; clientSecret?: string }>(
+    const inviteClient = await api<{ appId?: string; clientId?: string; clientSecret?: string }>(
       "POST", "/management/v1/projects/" + encodeURIComponent(bootstrap.id) + "/apps/oidc", {
         name: "rp537-v2-identity-only-" + suffix,
         redirectUris: [invitationCallback],
         responseTypes: ["OIDC_RESPONSE_TYPE_CODE"],
         grantTypes: ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"],
         appType: "OIDC_APP_TYPE_WEB", authMethodType: "OIDC_AUTH_METHOD_TYPE_BASIC",
-        version: "OIDC_VERSION_1_0", devMode: false, idTokenUserinfoAssertion: true,
+        // Match the installer invitation client. ZITADEL v4.19.5 invokes
+        // PreAccessTokenCreation from createJWT, not opaque bearer issuance.
+        version: "OIDC_VERSION_1_0", devMode: false,
+        accessTokenType: "OIDC_TOKEN_TYPE_JWT", idTokenUserinfoAssertion: true,
       });
-    assert.ok(inviteClient.clientId && inviteClient.clientSecret, "Isolated invitation client was not provisioned");
+    assert.ok(inviteClient.appId && inviteClient.clientId && inviteClient.clientSecret,
+      "Isolated invitation client was not provisioned");
+    stage = "v2-invitation-client-readback";
+    const inviteReadback = await api<{ app?: { id?: string; oidcConfig?: {
+      clientId?: string; accessTokenType?: string;
+    } } }>("GET", "/management/v1/projects/" + encodeURIComponent(bootstrap.id) +
+      "/apps/" + encodeURIComponent(inviteClient.appId));
+    assert.equal(inviteReadback.app?.id, inviteClient.appId, "Invitation app readback ID mismatch");
+    assert.equal(inviteReadback.app?.oidcConfig?.clientId, inviteClient.clientId, "Invitation client readback mismatch");
+    assert.equal(inviteReadback.app?.oidcConfig?.accessTokenType, "OIDC_TOKEN_TYPE_JWT",
+      "Invitation fixture must exercise the signed preaccesstoken hook");
+    stage = "v2-smtp-setup";
     const smtp = await api<{ id?: string }>("POST", "/admin/v1/email/smtp", {
       senderAddress: "no-reply@example.test", senderName: "RP isolated invitation",
       host: "127.0.0.1:1025", tls: false, none: {},
@@ -1542,37 +1572,59 @@ async function mainLoginV2Invitation() {
     stage = "v2-browser-registration";
     await registerInvitedHuman({ onboarding, tenants: invitationTenants, sessions, readiness: tenants,
       token: invite.token, ...fixture, loginVersion: "v2" });
-    stage = "v2-persisted-identity";
+    // Every stage is a fixed non-sensitive label, never dump Prisma records,
+    // upstream JSON, emails, IDs, secrets, or AssertionError actual/expected.
+    stage = "v2-persisted-user";
     const member = await prisma.user.findUniqueOrThrow({ where: { email: fixture.email }, include: { identities: true } });
+    assert.equal(member.status, UserStatus.Active);
+    stage = "v2-identity-count";
     assert.equal(member.identities.length, 1);
     const identity = member.identities[0];
+    stage = "v2-identity-issuer";
     assert.equal(identity.issuer, issuer);
+    stage = "v2-identity-native";
     assert.equal(identity.providerType, "zitadel");
     assert.equal(identity.identityProviderId, null);
+    stage = "v2-upstream-owner";
     await projects.verifyMemberOrganization(identity.externalSubject);
+    stage = "v2-upstream-email-readback";
     const upstream = await api<{ user?: { human?: { email?: { email?: string; isEmailVerified?: boolean } } } }>(
       "GET", "/management/v1/users/" + encodeURIComponent(identity.externalSubject));
     assert.equal(upstream.user?.human?.email?.email, fixture.email);
+    stage = "v2-upstream-email-verified";
     assert.equal(upstream.user?.human?.email?.isEmailVerified, true);
+    stage = "v2-invitation-consumed";
     assert.equal(await prisma.tenantInvitation.count({ where: { id: invite.id } }), 0);
+    stage = "v2-no-rp-session";
     assert.equal(await prisma.portalSession.count({ where: { userId: member.id } }), 0);
+    stage = "v2-signed-invitation-action";
     assert.ok(gate.events().some(event => event.userId === identity.externalSubject &&
       event.clientId === inviteClient.clientId && event.decision === "allow"), "Actual signed invitation Action allow not observed");
+    console.log("PASS: SEC-03 Login V2 persisted native identity, verified email and real signed invitation Action");
+    stage = "v2-pending-readiness";
     assert.deepEqual(await tenants.memberReadiness(tenant.id, member.id),
       { status: "pending", reason: "UPSTREAM_GRANT_PENDING" });
+    stage = "v2-pending-no-grant";
     assert.equal(await projects.findExistingMemberGrant(identity.externalSubject, provider.projectId), null);
+    stage = "v2-pending-client-denied";
     assert.equal(await consumers.mayIssueClientToken(issuer, identity.externalSubject, web.clientId), false);
     stage = "v2-reconciliation";
     await tenants.activate(tenant.id, true);
+    stage = "v2-ready-readiness";
     assert.deepEqual(await tenants.memberReadiness(tenant.id, member.id), { status: "ready" });
+    stage = "v2-ready-grant";
     const grant = await prisma.tenantOidcGrant.findUniqueOrThrow({
       where: { tenantId_userId: { tenantId: tenant.id, userId: member.id } },
     });
     assert.ok(grant.zitadelGrantId);
     await projects.verifyMemberGrant(identity.externalSubject, grant.zitadelGrantId, provider.projectId);
+    stage = "v2-ready-allowed-client";
     assert.equal(await consumers.mayIssueClientToken(issuer, identity.externalSubject, web.clientId), true);
+    stage = "v2-native-web-denied";
     assert.equal(await consumers.mayIssueNativeRpToken(issuer, identity.externalSubject, "web"), false);
+    stage = "v2-native-cli-denied";
     assert.equal(await consumers.mayIssueNativeRpToken(issuer, identity.externalSubject, "cli"), false);
+    stage = "v2-mcp-denied";
     assert.equal(await consumers.mayIssueMcpDcrToken(issuer, identity.externalSubject), false);
     console.log("PASS: SEC-03 genuine Login V2 first registration, verified SMTP, distinct owner, signed Action, real RP HTTP callback and PostgreSQL pending-to-ready reconciliation");
   } catch (error) {
