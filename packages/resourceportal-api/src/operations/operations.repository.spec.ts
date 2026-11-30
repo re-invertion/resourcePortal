@@ -228,7 +228,9 @@ describe("Stage 16 OperationsRepository", () => {
     );
     expect(result).toEqual(pending);
     const sql = (queryRaw.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
-    expect(sql).toContain("WITH current_operation AS MATERIALIZED");
+    expect(sql).toContain("WITH locked_operation AS MATERIALIZED");
+    expect(sql).toContain("current_operation AS MATERIALIZED");
+    expect(sql).toContain("clock_timestamp() AS checked_at");
     expect(sql).toContain('UPDATE "AppGroupDeployment" deployment');
     expect(sql).toContain('current."resourceId" = deployment.id');
     expect(sql).toContain('deployment.id = current."resourceId"');
@@ -237,8 +239,8 @@ describe("Stage 16 OperationsRepository", () => {
     expect(sql).toContain('GREATEST(operation."attempt" - 1, 0)');
     expect(sql).toContain("DeploymentRuntimeBusy");
     expect(sql).toContain("DeploymentLeaseActive");
-    expect(sql).toContain('state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > NOW()');
-    expect(sql).toContain("NOW() + INTERVAL '5 minutes'");
+    expect(sql).toContain('state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > current.checked_at');
+    expect(sql).toContain("current.checked_at + INTERVAL '5 minutes'");
   });
 
   it("allows retry after an exact active deployment has relinquished its lease", async () => {
@@ -251,7 +253,7 @@ describe("Stage 16 OperationsRepository", () => {
     expect(sql).toContain('current."resourceId" = current."id"');
     expect(sql).toContain("state.status IN ('Deploying','RollingBack')");
     expect(sql).toContain('state."leaseOwner" IS NULL');
-    expect(sql).toContain('state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" <= NOW()');
+    expect(sql).toContain('state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" <= current.checked_at');
     expect(sql).toContain('state."leaseOwner" <> current."leaseOwner"');
   });
 

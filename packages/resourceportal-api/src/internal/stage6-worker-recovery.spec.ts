@@ -440,13 +440,13 @@ describe("Stage 6 unified Worker deployment recovery", () => {
 });
 
 describe("#539 orphan rollback reconciliation", () => {
-  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean } = {}) {
+  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean; historicalImage?: string; observedImage?: string } = {}) {
     const groupId = "app-group-1";
     const tenantId = "tenant-1";
     const targetConfig = JSON.stringify({
       appGroup: { id: groupId, tenantId, runtimeState: "Running" },
       singleApps: [{
-        id: "single-app-1", name: "api", image: "registry.example.test/api@sha256:" + "a".repeat(64),
+        id: "single-app-1", name: "api", image: options.historicalImage ?? ("registry.example.test/api@sha256:" + "a".repeat(64)),
         desiredReplicas: 1, runtimeState: "Running", resources: { cpu: "0.1", memoryBytes: "33554432", gpu: 0 },
       }],
     });
@@ -454,11 +454,11 @@ describe("#539 orphan rollback reconciliation", () => {
     const failed = deployment({ status: DeploymentStatus.RollingBack, phase: DeploymentPhase.RollingBack, rollbackTargetVersion: 1, stackConfig: targetConfig });
     const input = {
       deploymentId: failed.id, appGroupId: groupId, correlationId: failed.correlationId, version: failed.version,
-      rollbackReconciliation: { key: "recover-1", requestedBy: "actor-1", targetId: target.id, targetVersion: 1 },
+      rollbackReconciliation: { protocol: "inspection-v1", requestedAt: new Date().toISOString(), key: "recover-1", requestedBy: "actor-1", targetId: target.id, targetVersion: 1 },
     };
     const operation = { id: failed.id, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment", resourceId: failed.id, tenantId,
-      status: "Running", leaseOwner: failed.leaseOwner, leaseExpiresAt: failed.leaseExpiresAt, attempt: 2, input };
-    const observed = [{ name: "rp_app_group_1_api", image: "registry.example.test/api@sha256:" + "a".repeat(64), desiredReplicas: 1, runningReplicas: 1 }];
+      status: "RollingBack", leaseOwner: failed.leaseOwner, leaseExpiresAt: failed.leaseExpiresAt, attempt: 2, input };
+    const observed = [{ name: "rp_app_group_1_api", image: options.observedImage ?? ("registry.example.test/api@sha256:" + "a".repeat(64)), desiredReplicas: 1, runningReplicas: 1 }];
     const complete = { ...failed, status: DeploymentStatus.RolledBack, phase: DeploymentPhase.Completed };
     const updateDeployment = vi.fn().mockResolvedValue(complete);
     const updateOperation = vi.fn().mockResolvedValue({});
@@ -466,7 +466,11 @@ describe("#539 orphan rollback reconciliation", () => {
     const census = vi.fn().mockResolvedValue(options.census === false ? { success: false, reason: "NodeNotReady" } : { success: true });
     const verifyOwnership = vi.fn().mockResolvedValue(true);
     const tx = {
-      $queryRaw: vi.fn().mockResolvedValue([{ locked: options.lock !== false }]),
+      $queryRaw: vi.fn((strings: TemplateStringsArray) => Promise.resolve(
+        strings.join(" ").includes("clock_timestamp()")
+          ? [{ now: new Date() }]
+          : [{ locked: options.lock !== false }],
+      )),
       operation: { findFirst: vi.fn().mockResolvedValueOnce(operation).mockResolvedValue(options.leaseLost ? null : operation), update: updateOperation },
       appGroupDeployment: {
         findFirst: vi.fn().mockResolvedValue(failed),
@@ -502,7 +506,20 @@ describe("#539 orphan rollback reconciliation", () => {
     expect(f.apply).not.toHaveBeenCalled();
   });
 
+  it("classifies real inspection-only runtime contention as retryable", async () => {
+    const f = fixture({ lock: false });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toMatchObject({
+      code: "DeploymentRuntimeBusy", retryable: true,
+    });
+    expect(f.updateDeployment).not.toHaveBeenCalled();
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+
   it.each([
+    [{ historicalImage: "registry.example.test/api:stable", observedImage: "registry.example.test/api:stable@sha256:" + "b".repeat(64) }, "RollbackHistoricalImageDigestUnverified"],
+    [{ historicalImage: "registry.example.test/api:stable" }, "RollbackHistoricalImageDigestUnverified"],
+    [{ historicalImage: "registry.example.test/api:stable@sha256:" + "a".repeat(64),
+       observedImage: "registry.example.test/api:stable@sha256:" + "b".repeat(64) }, "RollbackRuntimeImageOrReplicasMismatch"],
     [{ census: false }, "NodeNotReady"],
     [{ lock: false }, "DeploymentRuntimeBusy"],
     [{ leaseLost: true }, "RollbackReconciliationLeaseLost"],

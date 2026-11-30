@@ -44,7 +44,10 @@ const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
  const draft=await apps.getDeployableDraft(tenantId,groupId);
  const base=apps.buildStackConfigSnapshot(draft);
  snapshot=image=>JSON.stringify({...base,singleApps:base.singleApps.map(app=>({...app,image,command:['sh','-c','sleep 3600']}))});
- await prisma.appGroupDeployment.create({data:{id:targetId,appGroupId:groupId,version:145,status:'Succeeded',phase:'Completed',stackConfig:snapshot('alpine:3.20'),sourceDraftRevision:1,correlationId:uuid(13),createdBy:actorId,completedAt:new Date()}});
+ // Capture the immutable image at fixture creation, before modelling the incident.
+ const historicalImage=docker('service','inspect',name,'--format','{{.Spec.TaskTemplate.ContainerSpec.Image}}');
+ assert.match(historicalImage,/^alpine:3\.20@sha256:[a-f0-9]{64}$/);
+ await prisma.appGroupDeployment.create({data:{id:targetId,appGroupId:groupId,version:145,status:'Succeeded',phase:'Completed',stackConfig:snapshot(historicalImage),sourceDraftRevision:1,correlationId:uuid(13),createdBy:actorId,completedAt:new Date()}});
  await prisma.appGroupDeployment.create({data:{id,appGroupId:groupId,version:146,status:'RollingBack',phase:'RollingBack',stackConfig:snapshot('alpine:3.21'),sourceDraftRevision:2,correlationId,rollbackTargetVersion:145,createdBy:actorId,leaseOwner:'old-worker',leaseExpiresAt:new Date(Date.now()+60000),errorCode:'RolloutFailed'}});
  await prisma.operation.create({data:{id,type:'APP_GROUP_DEPLOY',tenantId,resourceType:'AppGroupDeployment',resourceId:id,status:'Running',phase:'RollingBack',createdBy:actorId,createdByEmail:actor.email,createdByDisplayName:actor.displayName,input:{deploymentId:id,appGroupId:groupId,version:146,rollbackTargetVersion:null,correlationId},idempotencyKey:'deployment:'+id,attempt:1,maxAttempts:1,leaseOwner:'old-worker',leaseExpiresAt:new Date(Date.now()-10000)}});
  assert.equal((await repo.failExhaustedOperations()).length,0);
@@ -60,7 +63,7 @@ const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
  assert.deepEqual((await state()).map(x=>x.status),['Failed','RollingBack']); console.log('PASS real repository exhaustion reproduced only after mirrored lease expiry');
  await assert.rejects(ops.retry(tenantId,id),/OperationNotRetryable/);
  const concurrent=await Promise.all([ops.reconcileRollback(tenantId,id,'attempt-one',actor),ops.reconcileRollback(tenantId,id,'attempt-one',actor)]);
- assert.equal(concurrent[0].status,'Pending'); assert.equal(concurrent[1].status,'Pending');
+ assert.equal(concurrent[0].status,'RollingBack'); assert.equal(concurrent[1].status,'RollingBack');
  assert.equal(await prisma.operationEvent.count({where:{operationId:id,event:'RollbackReconciliationRequested'}}),1);
  console.log('PASS exact-ID idempotent concurrent request; generic retry blocked');
  await worker.processNext('fixture-worker',120);
@@ -86,13 +89,15 @@ const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
  try {
   await worker.processNext('fixture-worker',120);
   const [busyOp,busyDeployment]=await state();
-  assert.equal(busyOp.status,'Failed'); assert.equal(busyOp.errorCode,'DeploymentRuntimeBusy');
+  assert.equal(busyOp.status,'RollingBack'); assert.equal(busyOp.errorCode,'DeploymentRuntimeBusy');
+  assert.equal(busyOp.attempt,busyOp.maxAttempts-1); assert.equal(busyOp.leaseOwner,null);
   assert.equal(busyDeployment.status,'RollingBack');
   assert.equal(docker('service','inspect',name,'--format','{{.Version.Index}}|{{.Spec.TaskTemplate.ContainerSpec.Image}}'),serviceBefore);
   console.log('PASS distinct concurrent keys serialize; busy mutation fence fails closed without changing runtime');
  } finally { unlock(); await holder; }
 
- await ops.reconcileRollback(tenantId,id,'attempt-two',actor);
+ // The same protected request is reclaimable after the contention backoff.
+ await prisma.operation.update({where:{id},data:{nextAttemptAt:new Date(0)}});
  await worker.processNext('fixture-worker',120);
  [o,d]=await state();
  console.log('RESULT '+JSON.stringify({operation:o.status,deployment:d.status,errorCode:o.errorCode,errorMessage:o.errorMessage}));

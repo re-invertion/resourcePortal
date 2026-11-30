@@ -86,7 +86,7 @@ export class OperationsWorkerService {
       message: `Operation execution started by worker ${workerId}`,
       details: { attempt: operation.attempt, workerId },
     });
-    await this.safePublish(operation, "Running", "ExecutionStarted", {
+    await this.safePublish(operation, operation.status, "ExecutionStarted", {
       attempt: operation.attempt,
       workerId,
     });
@@ -175,9 +175,16 @@ export class OperationsWorkerService {
       operation.resourceType === "AppGroupDeployment" &&
       operation.resourceId === operation.id &&
       (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive");
+    const marker = (operation.input as Record<string, unknown> | null)?.rollbackReconciliation as
+      { protocol?: string; requestedAt?: string } | undefined;
+    const contentionStart = marker?.protocol === "inspection-v1" && typeof marker.requestedAt === "string"
+      ? Date.parse(marker.requestedAt)
+      : operation.startedAt?.getTime() ?? operation.createdAt.getTime();
+    const withinContentionBudget = Number.isFinite(contentionStart) &&
+      Date.now() >= contentionStart && Date.now() - contentionStart < 30 * 60 * 1000;
     const canRetry =
       isRetryableOperationError(error) &&
-      (nonConsumingContention || operation.attempt < operation.maxAttempts);
+      (nonConsumingContention ? withinContentionBudget : operation.attempt < operation.maxAttempts);
 
     if (canRetry) {
       const retryDelayMs = computeRetryDelayMs(operation.attempt);
@@ -206,7 +213,7 @@ export class OperationsWorkerService {
         message: `Operation retry scheduled for ${details.nextAttemptAt}`,
         details,
       });
-      await this.safePublish(operation, "Pending", "RetryScheduled", details);
+      await this.safePublish(operation, pending.status, "RetryScheduled", details);
       this.logOperation("warn", "worker.operation.retry_scheduled", operation, {
         workerId,
         attempt: operation.attempt,

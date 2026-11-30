@@ -181,7 +181,7 @@ describe("v0.2 OperationsWorkerService", () => {
     const { OperationsWorkerService } = await loadWorkerModule();
     const claimed: OperationRecord = {
       ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",
-      resourceId: operation.id, attempt: 5, maxAttempts: 5, leaseOwner: "claim-token",
+      resourceId: operation.id, attempt: 5, maxAttempts: 5, leaseOwner: "claim-token", startedAt: new Date(),
     };
     const pending: OperationRecord = {
       ...claimed, status: "Pending", attempt: 4, leaseOwner: null,
@@ -203,6 +203,26 @@ describe("v0.2 OperationsWorkerService", () => {
       event: "RetryScheduled",
       details: expect.objectContaining({ nextAttemptAt: pending.nextAttemptAt.toISOString() }) as unknown,
     }));
+  });
+
+  it("does not refund a protected recovery after its elapsed contention budget", async () => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = {
+      ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",
+      resourceId: operation.id, status: "RollingBack", attempt: 2, maxAttempts: 2,
+      leaseOwner: "claim-token", input: { rollbackReconciliation: {
+        protocol: "inspection-v1", requestedAt: new Date(Date.now() - 31 * 60 * 1000).toISOString(),
+      } },
+    };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed) });
+    const executor: Executor = {
+      types: ["APP_GROUP_DEPLOY"],
+      execute: vi.fn().mockRejectedValue({ code: "DeploymentRuntimeBusy", message: "contention", retryable: true }),
+    };
+    const worker = new OperationsWorkerService(repo, { resolve: () => executor });
+    expect((await worker.processNext("worker-a", 300))?.status).toBe("Failed");
+    expect(repo.scheduleRetry).not.toHaveBeenCalled();
+    expect(repo.markFailed).toHaveBeenCalledWith(claimed.id, "claim-token", "DeploymentRuntimeBusy", "contention");
   });
 
   it.each([
