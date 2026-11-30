@@ -145,7 +145,7 @@ export class OperationsRepository {
           )
           OR (
             "status" = 'RollingBack'::"OperationStatus"
-            AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')
+            AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')
             AND "nextAttemptAt" <= NOW()
             AND (("leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL)
                  OR "leaseExpiresAt" <= NOW())
@@ -181,7 +181,7 @@ export class OperationsRepository {
             )
             OR (
               operation."status" = 'RollingBack'::"OperationStatus"
-              AND operation."input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')
+              AND operation."input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')
               AND operation."nextAttemptAt" <= NOW()
               AND ((operation."leaseOwner" IS NULL AND operation."leaseExpiresAt" IS NULL)
                    OR operation."leaseExpiresAt" <= NOW())
@@ -236,7 +236,7 @@ export class OperationsRepository {
       WITH locked_operation AS MATERIALIZED (
         SELECT * FROM "Operation"
         WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
-          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')))
+          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
       ), locked_deployment AS MATERIALIZED (
@@ -326,7 +326,7 @@ export class OperationsRepository {
       WITH locked_operation AS MATERIALIZED (
         SELECT id, "leaseExpiresAt" FROM "Operation"
         WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
-          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')))
+          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
       ), checked AS MATERIALIZED (
@@ -364,7 +364,7 @@ export class OperationsRepository {
         FROM "Operation"
         WHERE "id" = ${operationId}::uuid
           AND ("status" = 'Running'::"OperationStatus" OR
-               ("status" = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')))
+               ("status" = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
       ), deployment_state AS MATERIALIZED (
@@ -380,7 +380,13 @@ export class OperationsRepository {
         SELECT current.*, clock_timestamp() AS checked_at
         FROM locked_operation current CROSS JOIN (SELECT count(*) FROM deployment_state) locked
       ), current_operation AS MATERIALIZED (
-        SELECT * FROM checked WHERE "leaseExpiresAt" > checked_at
+        SELECT * FROM checked current WHERE "leaseExpiresAt" > checked_at
+          AND NOT EXISTS (
+            SELECT 1 FROM "OperationEvent" event
+            WHERE event."operationId" = current.id
+              AND event.event = 'OrphanRestorationMutationBoundary'
+              AND event.details->>'key' = current."input"->'rollbackReconciliation'->>'key'
+          )
       ), released_deployment AS (
         UPDATE "AppGroupDeployment" deployment
         SET "leaseOwner" = NULL, "leaseExpiresAt" = NULL, "heartbeatAt" = NULL
@@ -425,6 +431,10 @@ export class OperationsRepository {
               AND current."resourceId" = current."id"
               AND ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive')
               THEN GREATEST(operation."attempt" - 1, 0)
+            WHEN current."type" IN ('APP_GROUP_START','APP_GROUP_STOP','APP_GROUP_RESTART',
+              'SINGLE_APP_START','SINGLE_APP_STOP','SINGLE_APP_RESTART')
+              AND ${errorCode} = 'RuntimeGroupBusy'
+              THEN GREATEST(operation."attempt" - 1, 0)
             ELSE operation."attempt"
           END,
           "errorCode" = ${errorCode},
@@ -467,7 +477,7 @@ export class OperationsRepository {
   }
 
   /** Exact-ID, inspection-only recovery. The normal deployment retry remains forbidden. */
-  async requestRollbackReconciliation(tenantId: string, operationId: string, key: string, actor: AuthenticatedUser, restore = false) {
+  async requestRollbackReconciliation(tenantId: string, operationId: string, key: string, actor: AuthenticatedUser, restore = false, restoreHistoricalRuntimeIntent = false) {
     return this.prisma.$transaction(async tx => {
       // Serialize all requests with claim/finalization of this exact Operation.
       const rows = await tx.$queryRaw<OperationRecord[]>(Prisma.sql`
@@ -496,7 +506,9 @@ export class OperationsRepository {
       });
       if (previous) {
         const previousProtocol = (previous.details as Record<string, unknown> | null)?.protocol;
-        if ((previousProtocol === "restore-v1") !== restore) throw new ConflictException("ReconciliationIdempotencyModeMismatch");
+        const previousIntent = (previous.details as Record<string, unknown> | null)?.restoreHistoricalRuntimeIntent === true;
+        if ((previousProtocol === "restore-v1" || previousProtocol === "restore-v2") !== restore ||
+            previousIntent !== restoreHistoricalRuntimeIntent) throw new ConflictException("ReconciliationIdempotencyModeMismatch");
         return { operation, queued: false };
       }
       if ((operation.status === "RolledBack" && deployment.status === "RolledBack") ||
@@ -538,7 +550,7 @@ export class OperationsRepository {
         select: { id: true },
       })) throw new ConflictException("RollbackTargetUnverified");
       const marker = {
-        protocol: restore ? "restore-v1" : "inspection-v1", requestedAt: now.toISOString(), key, requestedBy: actor.id,
+        protocol: restore ? "restore-v2" : "inspection-v1", restoreHistoricalRuntimeIntent, requestedAt: now.toISOString(), key, requestedBy: actor.id,
         targetId: target?.id ?? null, targetVersion, mode: target ? "previous-version" : "runtime-absent",
         sourceStatus: deployment.status, sourcePhase: deployment.phase,
         previousRollbackTargetVersion: deployment.rollbackTargetVersion,

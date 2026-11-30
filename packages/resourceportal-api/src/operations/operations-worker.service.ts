@@ -191,13 +191,14 @@ export class OperationsWorkerService {
     // A runtime fence or mirrored lease conflict does not execute deployment
     // work. The repository refunds that claim, even on the last budget slot.
     const nonConsumingContention =
-      (operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK") &&
+      ((operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK") &&
       operation.resourceType === "AppGroupDeployment" &&
       operation.resourceId === operation.id &&
-      (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive");
+      (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive")) ||
+      (/^(APP_GROUP|SINGLE_APP)_(START|STOP|RESTART)$/.test(operation.type) && errorCode === "RuntimeGroupBusy");
     const marker = (operation.input as Record<string, unknown> | null)?.rollbackReconciliation as
       { protocol?: string; requestedAt?: string } | undefined;
-    const contentionStart = (marker?.protocol === "inspection-v1" || marker?.protocol === "restore-v1") && typeof marker.requestedAt === "string"
+    const contentionStart = (marker?.protocol === "inspection-v1" || marker?.protocol === "restore-v1" || marker?.protocol === "restore-v2") && typeof marker.requestedAt === "string"
       ? Date.parse(marker.requestedAt)
       : operation.startedAt?.getTime() ?? operation.createdAt.getTime();
     const withinContentionBudget = Number.isFinite(contentionStart) &&

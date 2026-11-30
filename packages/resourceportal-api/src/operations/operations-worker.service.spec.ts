@@ -205,6 +205,30 @@ describe("v0.2 OperationsWorkerService", () => {
     }));
   });
 
+  it.each(["SINGLE_APP_RESTART", "APP_GROUP_STOP"] as const)("refunds pre-mutation runtime contention on the final %s claim", async type => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = { ...operation, type, resourceType: type.startsWith("SINGLE") ? "SingleApp" : "AppGroup",
+      attempt: 1, maxAttempts: 1, startedAt: new Date(), leaseOwner: "unique-claim" };
+    const pending: OperationRecord = { ...claimed, status: "Pending", attempt: 0, leaseOwner: null };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed), scheduleRetry: vi.fn().mockResolvedValue(pending) });
+    const worker = new OperationsWorkerService(repo, { resolve: () => ({ types: [type],
+      execute: vi.fn().mockRejectedValue({ code: "RuntimeGroupBusy", message: "contention", retryable: true }) }) });
+    expect(await worker.processNext("worker", 60)).toEqual(pending);
+    expect(repo.scheduleRetry).toHaveBeenCalledOnce();
+    expect(repo.markFailed).not.toHaveBeenCalled();
+  });
+
+  it("never refunds an uncertain restoration after a possible mutation", async () => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = { ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",
+      resourceId: operation.id, status: "RollingBack", attempt: 2, maxAttempts: 2, startedAt: new Date() };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed) });
+    const worker = new OperationsWorkerService(repo, { resolve: () => ({ types: ["APP_GROUP_DEPLOY"],
+      execute: vi.fn().mockRejectedValue({ code: "OrphanRestorationOutcomeUnknown", message: "unknown", retryable: false }) }) });
+    expect((await worker.processNext("worker", 60))?.status).toBe("Failed");
+    expect(repo.scheduleRetry).not.toHaveBeenCalled();
+  });
+
   it("does not refund a protected recovery after its elapsed contention budget", async () => {
     const { OperationsWorkerService } = await loadWorkerModule();
     const claimed: OperationRecord = {

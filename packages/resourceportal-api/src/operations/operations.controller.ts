@@ -61,8 +61,9 @@ export class OperationsController {
     @Param("operationId", ParseUUIDPipe) operationId: string,
     @Headers("idempotency-key") key: string | undefined,
     @CurrentUser() actor: AuthenticatedUser,
+    @Headers("restore-historical-runtime-intent") historicalIntent?: string,
   ) {
-    return this.operations.restoreOrphanRuntime(tenantId, operationId, key, actor);
+    return this.operations.restoreOrphanRuntime(tenantId, operationId, key, actor, historicalIntent);
   }
 
   @RequirePermissions("operation.retry")

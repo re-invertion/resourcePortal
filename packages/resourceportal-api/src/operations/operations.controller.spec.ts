@@ -84,7 +84,9 @@ describe("#539 reconciliation HTTP permission boundary", () => {
       expect(restore).not.toHaveBeenCalled();
       permissions = ["operation.retry", "appgroup.deploy", "appgroup.runtime.manage"];
       expect((await app.inject(restoreRequest)).statusCode).toBe(202);
-      expect(restore).toHaveBeenCalledExactlyOnceWith(tenantId, operationId, "test-key", actor);
+      expect(restore).toHaveBeenCalledExactlyOnceWith(tenantId, operationId, "test-key", actor, undefined);
+      expect((await app.inject({ ...restoreRequest, headers: { ...restoreRequest.headers, "restore-historical-runtime-intent": "true" } })).statusCode).toBe(202);
+      expect(restore).toHaveBeenLastCalledWith(tenantId, operationId, "test-key", actor, "true");
     } finally { await app.close(); }
   });
 });

@@ -85,19 +85,25 @@ export class DeploymentRecoveryService {
     const tenantId = operation.tenantId;
     const id = operation.id;
     const input = operation.input as Record<string, unknown> | null;
-    const marker = input?.rollbackReconciliation as { protocol?: string; requestedAt?: string; key?: string; requestedBy?: string; targetId?: string | null; targetVersion?: number | null; mode?: string; sourceStatus?: string; sourcePhase?: string; previousRollbackTargetVersion?: number | null } | undefined;
+    const marker = input?.rollbackReconciliation as { protocol?: string; requestedAt?: string; key?: string; requestedBy?: string; targetId?: string | null; targetVersion?: number | null; mode?: string; sourceStatus?: string; sourcePhase?: string; previousRollbackTargetVersion?: number | null; restoreHistoricalRuntimeIntent?: boolean } | undefined;
     const reject = (reason: string): never => { throw Object.assign(new ConflictException(reason), { code: reason, retryable: reason === "DeploymentRuntimeBusy" || reason === "DeploymentLeaseActive" }); };
     if (!owner || !tenantId || operation.resourceId !== id ||
         operation.resourceType !== "AppGroupDeployment" ||
         !["APP_GROUP_DEPLOY", "APP_GROUP_ROLLBACK"].includes(operation.type) ||
-        operation.status !== "RollingBack" || !marker || !["inspection-v1", "restore-v1"].includes(marker.protocol ?? "") ||
+        operation.status !== "RollingBack" || !marker || !["inspection-v1", "restore-v2"].includes(marker.protocol ?? "") ||
         typeof marker.requestedAt !== "string" || !Number.isFinite(Date.parse(marker.requestedAt)) ||
         !marker.key || !marker.requestedBy ||
         (marker.mode === "runtime-absent"
           ? marker.targetId !== null || marker.targetVersion !== null
           : (marker.mode !== undefined && marker.mode !== "previous-version") ||
             !marker.targetId || !Number.isSafeInteger(marker.targetVersion))) return reject("RollbackReconciliationIdentityUnverified");
-    const restoration = marker.protocol === "restore-v1";
+    const restoration = marker.protocol === "restore-v2";
+    const restoreIntent = restoration && marker.restoreHistoricalRuntimeIntent === true;
+    if (marker.restoreHistoricalRuntimeIntent === true && !restoration)
+      return reject("RollbackReconciliationIdentityUnverified");
+    let mutationArmed = false;
+    const mutationBoundary = { operationId: id, event: "OrphanRestorationMutationBoundary",
+      details: { path: ["key"], equals: marker.key } } satisfies Prisma.OperationEventWhereInput;
     const databaseNow = async (tx: Prisma.TransactionClient) => {
       const [row] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS "now"`;
       if (!row?.now) return reject("RollbackReconciliationClockUnavailable");
@@ -122,7 +128,8 @@ export class DeploymentRecoveryService {
           current.targetVersion !== marker.targetVersion || current.requestedBy !== marker.requestedBy ||
           current.mode !== marker.mode || current.sourceStatus !== marker.sourceStatus ||
           current.sourcePhase !== marker.sourcePhase ||
-          current.previousRollbackTargetVersion !== marker.previousRollbackTargetVersion) return reject("RollbackReconciliationLeaseLost");
+          current.previousRollbackTargetVersion !== marker.previousRollbackTargetVersion ||
+          current.restoreHistoricalRuntimeIntent !== marker.restoreHistoricalRuntimeIntent) return reject("RollbackReconciliationLeaseLost");
       return { live, now };
     };
     const assertRuntimeQueueDrained = async (tx: Prisma.TransactionClient, appGroupId: string) => {
@@ -148,7 +155,29 @@ export class DeploymentRecoveryService {
         message: "Inspection-only rollback reconciliation claimed" });
       return tx.appGroupDeployment.findUniqueOrThrow({ where: { id } });
     });
-    const assertRestoreAuthority = async (target: AppGroupDeployment | null) => {
+    const assertHistoricalIntent = (snapshot: RecoverySnapshot, group: {
+      runtimeState: string; singleApps: Array<{ id: string; runtimeState: string; pendingDeletion: boolean }>;
+    }) => {
+      if (!["Running", "Stopped"].includes(group.runtimeState) ||
+          !["Running", "Stopped"].includes(snapshot.appGroup.runtimeState))
+        return reject("OrphanRuntimeIntentUnverified");
+      for (const app of snapshot.singleApps) {
+        const current = group.singleApps.find(row => row.id === app.id);
+        if (!current || !["Running", "Stopped"].includes(current.runtimeState) ||
+            !["Running", "Stopped"].includes(app.runtimeState))
+          return reject("OrphanRuntimeIntentUnverified");
+        const historicalReplicas = this.effectiveReplicas(snapshot, app);
+        const intendedReplicas = group.runtimeState === "Running" && current.runtimeState === "Running" &&
+          !current.pendingDeletion ? app.desiredReplicas : 0;
+        // Never undo a separate pending-deletion draft. A new explicit intent
+        // authorization can change runtime state, not delete or rewrite drafts.
+        if (historicalReplicas > 0 && current.pendingDeletion)
+          return reject("OrphanRuntimeIntentMismatch");
+        if (historicalReplicas !== intendedReplicas && !restoreIntent)
+          return reject("OrphanRuntimeIntentMismatch");
+      }
+    };
+    const assertRestoreAuthority = async (target: AppGroupDeployment | null, armMutation = false) => {
       await this.prisma.$transaction(async tx => {
         const { now } = await lockOperation(tx);
         const current = await tx.appGroupDeployment.findFirst({
@@ -158,7 +187,7 @@ export class DeploymentRecoveryService {
         const group = await tx.appGroup.findFirst({
           where: { id: deployment.appGroupId, tenantId, tenant: { status: "Active" },
             currentDeploymentVersion: marker.targetVersion, status: { in: ["Ready", "Error"] } },
-          include: { singleApps: { select: { id: true, name: true } } },
+          include: { singleApps: { select: { id: true, name: true, runtimeState: true, pendingDeletion: true } } },
         });
         const latest = await tx.appGroupDeployment.findFirst({
           where: { appGroupId: deployment.appGroupId }, orderBy: { version: "desc" },
@@ -188,13 +217,29 @@ export class DeploymentRecoveryService {
               !await this.worker.verifyRollbackArtifactOwnership(artifact, group.id, tx))
             return reject("OrphanRestorationOwnershipUnverified");
         }
+        if (target?.stackConfig) assertHistoricalIntent(this.parseSnapshot(target.stackConfig), group);
         await assertRuntimeQueueDrained(tx, group.id);
+        // Durable, committed before a possible Docker mutation. A process
+        // crash, lost acknowledgement or later contention cannot refund/replay
+        // this request. A fresh explicit request is a separate authority.
+        if (armMutation && !mutationArmed) {
+          if (await tx.operationEvent.findFirst({ where: mutationBoundary }))
+            return reject("OrphanRestorationOutcomeUnknown");
+          await tx.operationEvent.create({ data: {
+            operationId: id, phase: "RollingBack", level: "Info",
+            event: "OrphanRestorationMutationBoundary",
+            message: "Restoration may issue runtime mutations; automatic replay disabled",
+            details: { key: marker.key!, protocol: marker.protocol!, attempt: operation.attempt,
+              correlationId: deployment.correlationId },
+          } });
+        }
         const finished = await databaseNow(tx);
         if (!current.leaseExpiresAt || current.leaseExpiresAt <= finished)
           return reject("RollbackReconciliationLeaseLost");
         // lockOperation checks the Operation again after potentially long ownership reads.
         await lockOperation(tx);
       });
+      if (armMutation) mutationArmed = true;
     };
     const allowedServiceNames = (artifact: string | null, stackName: string) => {
       if (!artifact) return reject("RollbackSnapshotIdentityUnverified");
@@ -207,6 +252,9 @@ export class DeploymentRecoveryService {
       return snapshot.singleApps.map(app => stackName + "_" + this.serviceName(app.name));
     };
     try {
+      if (restoration && await this.prisma.$transaction(tx =>
+        tx.operationEvent.findFirst({ where: mutationBoundary })))
+        return reject("OrphanRestorationOutcomeUnknown");
       if (marker.mode === "runtime-absent") {
         // First deployment with no committed runtime version: do not claim a
         // rollback or success. Only close as Failed after positive absence
@@ -231,9 +279,10 @@ export class DeploymentRecoveryService {
             const names = new Set(allowedServiceNames(deployment.stackConfig, stackName));
             const guard = async () => {
               await tx.$queryRaw`SELECT 1`;
-              await assertRestoreAuthority(null);
+              await assertRestoreAuthority(null, true);
             };
-            await guard();
+            await tx.$queryRaw`SELECT 1`;
+            await assertRestoreAuthority(null);
             if (!await this.stackRuntime.removeOwnedOrphanServices(stackName, names, guard))
               return reject("OrphanRestorationServiceOwnershipUnverified");
           }
@@ -353,8 +402,9 @@ export class DeploymentRecoveryService {
           await assertRestoreAuthority(target);
           if (!await this.stackRuntime.inspectOwnedOrphanServices(stackName, names))
             return reject("OrphanRestorationServiceOwnershipUnverified");
-          // Inventory reads can outlive the lease.
-          await assertRestoreAuthority(target);
+          // Inventory reads can outlive the lease; persist boundary in a
+          // separate committed transaction before the guarded Docker request.
+          await assertRestoreAuthority(target, true);
         };
         // This method acquires the shared runtime fence and propagates the
         // callback immediately before each network/stack mutation.
@@ -404,7 +454,7 @@ export class DeploymentRecoveryService {
             Date.now() >= deadline) return reject("RollbackReconciliationLeaseLost");
         const group = await tx.appGroup.findFirst({
           where: { id: deployment.appGroupId, tenantId, tenant: { status: "Active" } },
-          include: { tenant: { select: { name: true } }, singleApps: { select: { id: true, name: true } } },
+          include: { tenant: { select: { name: true } }, singleApps: { select: { id: true, name: true, runtimeState: true, pendingDeletion: true } } },
         });
         if (!group || !["Ready","Error"].includes(group.status) ||
             group.currentDeploymentVersion !== target.version) return reject("RollbackReservationBoundaryUnverified");
@@ -431,20 +481,34 @@ export class DeploymentRecoveryService {
         const finalCensus = await this.stackRollout.verifyStackTaskCensus(stackName, finalObserved, deadline);
         if (!finalCensus.success) return reject(finalCensus.reason);
         await assertRuntimeQueueDrained(tx, deployment.appGroupId);
-        // Preserve every dedicated GPU reservation and all draft records.
+        assertHistoricalIntent(targetSnapshot, group);
+        // Preserve every dedicated GPU reservation and all unrelated draft
+        // records. Only an explicit new restore-v2 consent can align runtime
+        // intent; capacity then accounts the historical deployed replica count
+        // even before the runtime observer refreshes its cached counts.
         const now = await databaseNow(tx);
         if (!live.leaseExpiresAt || live.leaseExpiresAt <= now ||
             !current.leaseExpiresAt || current.leaseExpiresAt <= now)
           return reject("RollbackReconciliationLeaseLost");
         const result = { deploymentId: id, version: deployment.version, deploymentStatus: "RolledBack",
-          phase: "Completed", rollbackTargetVersion: target.version, reconciliationOnly: !restoration, restorationAuthorized: restoration };
+          phase: "Completed", rollbackTargetVersion: target.version, reconciliationOnly: !restoration, restorationAuthorized: restoration, historicalRuntimeIntentRestored: restoreIntent };
         const next = await tx.appGroupDeployment.update({
           where: { id, status: "RollingBack", leaseOwner: owner, leaseExpiresAt: { gt: now } },
           data: { status: "RolledBack", phase: "Completed", completedAt: now,
             leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null },
         });
+        if (restoreIntent) {
+          for (const app of targetSnapshot.singleApps) {
+            const changed = await tx.singleApp.updateMany({
+              where: { id: app.id, appGroupId: deployment.appGroupId, name: app.name },
+              data: { runtimeState: app.runtimeState === "Running" ? "Running" : "Stopped" },
+            });
+            if (changed.count !== 1) return reject("OrphanRuntimeIntentUnverified");
+          }
+        }
         await tx.appGroup.update({ where: { id: deployment.appGroupId },
-          data: { currentDeploymentVersion: target.version, hasPendingChanges: true, status: "Ready", driftStatus: "InSync" } });
+          data: { currentDeploymentVersion: target.version, hasPendingChanges: true, status: "Ready", driftStatus: "InSync",
+            ...(restoreIntent ? { runtimeState: targetSnapshot.appGroup.runtimeState === "Running" ? "Running" as const : "Stopped" as const } : {}) } });
         await tx.operation.update({
           where: { id, status: "RollingBack", leaseOwner: owner, attempt: operation.attempt, leaseExpiresAt: { gt: now } },
           data: { status: "RolledBack", phase: "Completed", result, completedAt: now,
@@ -480,6 +544,8 @@ export class DeploymentRecoveryService {
           message: "Orphan recovery did not establish safe runtime state",
         });
       }).catch(() => undefined);
+      if (mutationArmed && (error as { code?: string } | null)?.code !== "RollbackReconciliationLeaseLost")
+        return reject("OrphanRestorationOutcomeUnknown");
       throw error;
     }
   }

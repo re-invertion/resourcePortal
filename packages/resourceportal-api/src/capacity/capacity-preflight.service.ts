@@ -618,7 +618,7 @@ export class CapacityPreflightService {
       const proof = mirror?.result as Record<string, unknown> | null;
       if (!input || input.deploymentId !== candidate.id || input.appGroupId !== candidate.appGroupId ||
           input.version !== candidate.version || input.correlationId !== candidate.correlationId ||
-          (marker?.protocol !== "inspection-v1" && marker?.protocol !== "restore-v1") || marker.mode !== "runtime-absent" ||
+          (marker?.protocol !== "inspection-v1" && marker?.protocol !== "restore-v1" && marker?.protocol !== "restore-v2") || marker.mode !== "runtime-absent" ||
           marker.targetId !== null || marker.targetVersion !== null ||
           proof?.deploymentId !== candidate.id || proof.version !== candidate.version ||
           proof.deploymentStatus !== "Failed" || proof.phase !== "Completed" || proof.rollbackTargetVersion !== null ||
