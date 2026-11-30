@@ -177,7 +177,7 @@ export class DeploymentRecoveryService {
       // Require exactly the historical immutable image reference for both
       // service and task census, without promoting runtime evidence to authority.
       const inspect = async () => {
-        const observed = await this.stackRuntime.inspectStackServices(stackName);
+        const observed = await this.stackRuntime.inspectStackServices(stackName, { requireImmutableImage: true, deadline });
         if (!observed || observed.length !== expected.length ||
             deriveAppGroupDriftStatus(expected, observed) !== "InSync") return reject("RollbackRuntimeUnverified");
         return expected.map(service => {

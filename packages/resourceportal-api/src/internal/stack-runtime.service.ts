@@ -713,7 +713,9 @@ export class StackRuntimeService {
 
   async inspectStackServices(
     stackName: string,
+    options: { requireImmutableImage?: boolean; deadline?: number } = {},
   ): Promise<ObservedRuntimeService[] | null> {
+    if (options.requireImmutableImage && !/^[a-z0-9_-]{1,128}$/.test(stackName)) return null;
     const result = await this.runDocker([
       "stack",
       "services",
@@ -731,7 +733,7 @@ export class StackRuntimeService {
     }
 
     try {
-      return result.stdout.split("\n").map((line) => {
+      const services = result.stdout.split("\n").map((line) => {
         const service = JSON.parse(line) as {
           Name?: unknown;
           Image?: unknown;
@@ -746,6 +748,7 @@ export class StackRuntimeService {
           throw new Error("Unexpected docker stack services output");
         }
 
+        if (options.requireImmutableImage && !/^\d+\/\d+$/.test(service.Replicas)) throw new Error("Unverified replica summary");
         const replicas = this.parseReplicas(service.Replicas);
 
         if (replicas === null) {
@@ -759,6 +762,35 @@ export class StackRuntimeService {
           desiredReplicas: replicas.desired,
         };
       });
+      if (!options.requireImmutableImage) return services;
+      // stack services omits the digest even for a pinned ServiceSpec.
+      // Never use its display image as immutable identity evidence.
+      if (new Set(services.map(service => service.name)).size !== services.length) return null;
+      const verified: ObservedRuntimeService[] = [];
+      for (const service of services) {
+        if (!/^[a-z0-9_-]{1,256}$/.test(service.name) || !service.name.startsWith(stackName + "_") ||
+            (options.deadline !== undefined && Date.now() >= options.deadline)) return null;
+        const inspected = await this.runDocker(["service", "inspect", service.name, "--format", "{{json .}}"]);
+        if (inspected.exitCode !== 0) return null;
+        const spec = JSON.parse(inspected.stdout) as {
+          ID?: unknown;
+          Spec?: {
+            Name?: unknown;
+            Labels?: Record<string, unknown>;
+            Mode?: { Replicated?: { Replicas?: unknown } };
+            TaskTemplate?: { ContainerSpec?: { Image?: unknown } };
+          };
+        };
+        const image = spec.Spec?.TaskTemplate?.ContainerSpec?.Image;
+        if (typeof spec.ID !== "string" || !/^[a-z0-9]{20,40}$/.test(spec.ID) ||
+            spec.Spec?.Name !== service.name ||
+            spec.Spec.Labels?.["com.docker.stack.namespace"] !== stackName ||
+            spec.Spec.Mode?.Replicated?.Replicas !== service.desiredReplicas ||
+            typeof image !== "string" || !/^[^@]+@sha256:[a-f0-9]{64}$/.test(image)) return null;
+        verified.push({ ...service, image });
+      }
+      if (options.deadline !== undefined && Date.now() >= options.deadline) return null;
+      return verified;
     } catch {
       return null;
     }

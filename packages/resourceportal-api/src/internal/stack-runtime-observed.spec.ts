@@ -109,3 +109,34 @@ describe("StackRuntimeService observed service state", () => {
     ).resolves.toBeNull();
   });
 });
+
+describe("immutable service identity for inspection-only rollback", () => {
+  beforeEach(() => spawnMock.mockReset());
+  const digest = "nginx:1.29@sha256:" + "a".repeat(64);
+  const summary = JSON.stringify({ Name: "rp_stack_web", Image: "nginx:1.29", Replicas: "1/1" });
+  function spec(image: string, namespace = "rp_stack", replicas = 1) {
+    return JSON.stringify({
+      ID: "abcde12345abcde12345abcde",
+      Spec: { Name: "rp_stack_web", Labels: { "com.docker.stack.namespace": namespace },
+        Mode: { Replicated: { Replicas: replicas } }, TaskTemplate: { ContainerSpec: { Image: image } } },
+    });
+  }
+  it("uses the full service spec digest rather than the truncated stack display", async () => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(summary))
+      .mockImplementationOnce(() => dockerProcess(spec(digest)));
+    await expect(service().inspectStackServices("rp_stack", { requireImmutableImage: true })).resolves.toEqual([
+      { name: "rp_stack_web", image: digest, runningReplicas: 1, desiredReplicas: 1 },
+    ]);
+    const args = spawnMock.mock.calls[1]?.[1] as string[];
+    expect(args).toContain("inspect");
+    expect(args).toContain("rp_stack_web");
+  });
+  it.each([
+    spec("nginx:1.29"), spec(digest, "other_stack"), spec(digest, "rp_stack", 2),
+    "malformed output",
+  ])("rejects unverified service spec: %s", async (output) => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(summary))
+      .mockImplementationOnce(() => dockerProcess(output));
+    await expect(service().inspectStackServices("rp_stack", { requireImmutableImage: true })).resolves.toBeNull();
+  });
+});

@@ -1291,3 +1291,10 @@ test("issue #539 atomic artifact generation regression is selected without weake
     command.includes("src/internal/deployment-artifact-generation.spec.ts")));
   assert.throws(() => selectProfiles(["packages/resourceportal-api/src/internal/deployment-artifact-generation-unreviewed.spec.ts"]), /unclassified changes/);
 });
+
+test("issue #539 strict service-spec image observation is explicitly exercised", () => {
+  for (const path of ["stack-runtime.service.ts", "stack-runtime-observed.spec.ts"]) {
+    const plan = selectProfiles(["packages/resourceportal-api/src/internal/" + path]);
+    assert.ok(commandsForProfiles(plan.profiles).some(command => command.includes("src/internal/stack-runtime-observed.spec.ts")));
+  }
+});

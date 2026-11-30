@@ -328,6 +328,7 @@ const classifiers = [
   [/^test\/installer\/test-gpu-readiness\.sh$/, ["gpu-security", "installer"]],
   [/^test\/installer\/test-gpu-swarm-gate-safety\.sh$/, ["gpu-security", "installer"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-runtime\.service\.ts$/, ["gpu-security", "deployment-rollout"]],
+  [/^packages\/resourceportal-api\/src\/internal\/stack-runtime-observed\.spec\.ts$/, ["recovery-safety", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/app-group-delete-operation\.executor(?:\.spec)?\.ts$/, ["gpu-security", "operations"]],
 
   // The HTTP entrypoint owns rate limiting and the global security/CSRF

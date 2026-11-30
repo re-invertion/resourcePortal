@@ -500,16 +500,19 @@ describe("#539 orphan rollback reconciliation", () => {
       appGroupDeployment: { findFirst: vi.fn().mockResolvedValue(target) },
     };
     const apply = vi.fn();
+    const inspectStackServices = vi.fn().mockResolvedValue(observed);
     const recovery = recoveryService(prisma, { verifyRollbackArtifactOwnership: verifyOwnership, applyDeploymentArtifactWithRegistryAuth: apply },
-      { verifyStackTaskCensus: census }, { inspectStackServices: vi.fn().mockResolvedValue(observed) });
+      { verifyStackTaskCensus: census }, { inspectStackServices });
     return { recovery, operation: operation as unknown as import("../operations/operation.types").OperationRecord,
-      updateDeployment, updateOperation, audit, census, apply, tx };
+      updateDeployment, updateOperation, audit, census, apply, tx, inspectStackServices };
   }
 
   it("finalizes both records only after repeated census and ownership proof, never applies the stack", async () => {
     const f = fixture();
     await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).resolves.toMatchObject({ status: "RolledBack" });
     expect(f.census).toHaveBeenCalledTimes(2);
+    expect(f.inspectStackServices).toHaveBeenCalledTimes(2);
+    expect(f.inspectStackServices).toHaveBeenCalledWith("rp_app_group_1", { requireImmutableImage: true, deadline: expect.any(Number) as unknown });
     expect(f.updateDeployment).toHaveBeenCalledOnce();
     expect(f.updateOperation).toHaveBeenCalledOnce();
     expect(f.audit).toHaveBeenCalledOnce();
