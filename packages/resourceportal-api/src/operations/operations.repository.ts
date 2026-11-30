@@ -314,11 +314,12 @@ export class OperationsRepository {
           AND "leaseExpiresAt" > NOW()
         FOR UPDATE
       ), deployment_state AS MATERIALIZED (
-        SELECT deployment.id, deployment."leaseOwner", deployment."leaseExpiresAt"
+        SELECT deployment.id, deployment.status, deployment."leaseOwner", deployment."leaseExpiresAt"
         FROM "AppGroupDeployment" deployment
         JOIN current_operation current
           ON current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
           AND current."resourceType" = 'AppGroupDeployment'
+          AND current."resourceId" = current."id"
           AND current."resourceId" = deployment.id
         FOR UPDATE OF deployment
       ), released_deployment AS (
@@ -358,7 +359,10 @@ export class OperationsRepository {
             ELSE ${nextAttemptAt}
           END,
           "attempt" = CASE
-            WHEN ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive')
+            WHEN current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+              AND current."resourceType" = 'AppGroupDeployment'
+              AND current."resourceId" = current."id"
+              AND ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive')
               THEN GREATEST(operation."attempt" - 1, 0)
             ELSE operation."attempt"
           END,
@@ -376,6 +380,14 @@ export class OperationsRepository {
           AND (
             current."type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
             OR EXISTS (SELECT 1 FROM released_deployment)
+            -- Recovery may already have relinquished its lease. Require an
+            -- exact, locked active deployment with no owner or live expiry.
+            OR EXISTS (
+              SELECT 1 FROM deployment_state state
+              WHERE state.status IN ('Deploying','RollingBack')
+                AND state."leaseOwner" IS NULL
+                AND (state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" <= NOW())
+            )
             OR (
               ${errorCode} = 'DeploymentLeaseActive'
               AND EXISTS (

@@ -168,9 +168,16 @@ export class OperationsWorkerService {
   ) {
     const errorCode = operationErrorCode(error);
     const errorMessage = operationErrorMessage(error);
+    // A runtime fence or mirrored lease conflict does not execute deployment
+    // work. The repository refunds that claim, even on the last budget slot.
+    const nonConsumingContention =
+      (operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK") &&
+      operation.resourceType === "AppGroupDeployment" &&
+      operation.resourceId === operation.id &&
+      (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive");
     const canRetry =
       isRetryableOperationError(error) &&
-      operation.attempt < operation.maxAttempts;
+      (nonConsumingContention || operation.attempt < operation.maxAttempts);
 
     if (canRetry) {
       const retryDelayMs = computeRetryDelayMs(operation.attempt);
@@ -190,13 +197,13 @@ export class OperationsWorkerService {
         attempt: operation.attempt,
         errorCode,
         errorMessage,
-        nextAttemptAt: nextAttemptAt.toISOString(),
+        nextAttemptAt: pending.nextAttemptAt.toISOString(),
       };
       await this.safeAppendEvent(operation.id, {
         phase: operation.phase,
         level: "Warn",
         event: "RetryScheduled",
-        message: `Operation retry scheduled after ${retryDelayMs}ms`,
+        message: `Operation retry scheduled for ${details.nextAttemptAt}`,
         details,
       });
       await this.safePublish(operation, "Pending", "RetryScheduled", details);
@@ -205,7 +212,7 @@ export class OperationsWorkerService {
         attempt: operation.attempt,
         errorCode,
         errorMessage,
-        nextAttemptAt: nextAttemptAt.toISOString(),
+        nextAttemptAt: details.nextAttemptAt,
       });
       return pending;
     }

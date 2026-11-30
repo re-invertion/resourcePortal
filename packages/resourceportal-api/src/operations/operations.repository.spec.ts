@@ -241,6 +241,20 @@ describe("Stage 16 OperationsRepository", () => {
     expect(sql).toContain("NOW() + INTERVAL '5 minutes'");
   });
 
+  it("allows retry after an exact active deployment has relinquished its lease", async () => {
+    const { OperationsRepository } = await loadRepositoryModule();
+    const queryRaw = vi.fn().mockResolvedValue([]);
+    const repository = new OperationsRepository({ $queryRaw: queryRaw } as unknown as PrismaService);
+    await repository.scheduleRetry(operationRow.id, "worker-token", new Date(),
+      "DeploymentRecoveryDeferred", "inspection unavailable");
+    const sql = (queryRaw.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
+    expect(sql).toContain('current."resourceId" = current."id"');
+    expect(sql).toContain("state.status IN ('Deploying','RollingBack')");
+    expect(sql).toContain('state."leaseOwner" IS NULL');
+    expect(sql).toContain('state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" <= NOW()');
+    expect(sql).toContain('state."leaseOwner" <> current."leaseOwner"');
+  });
+
   it("defers deployment claims and exhaustion while another live mirrored lease exists", async () => {
     const { OperationsRepository } = await loadRepositoryModule();
     const queryRaw = vi.fn().mockResolvedValue([]);

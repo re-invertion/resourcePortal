@@ -47,8 +47,8 @@ const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
  await prisma.appGroupDeployment.create({data:{id:targetId,appGroupId:groupId,version:145,status:'Succeeded',phase:'Completed',stackConfig:snapshot('alpine:3.20'),sourceDraftRevision:1,correlationId:uuid(13),createdBy:actorId,completedAt:new Date()}});
  await prisma.appGroupDeployment.create({data:{id,appGroupId:groupId,version:146,status:'RollingBack',phase:'RollingBack',stackConfig:snapshot('alpine:3.21'),sourceDraftRevision:2,correlationId,rollbackTargetVersion:145,createdBy:actorId,leaseOwner:'old-worker',leaseExpiresAt:new Date(Date.now()+60000),errorCode:'RolloutFailed'}});
  await prisma.operation.create({data:{id,type:'APP_GROUP_DEPLOY',tenantId,resourceType:'AppGroupDeployment',resourceId:id,status:'Running',phase:'RollingBack',createdBy:actorId,createdByEmail:actor.email,createdByDisplayName:actor.displayName,input:{deploymentId:id,appGroupId:groupId,version:146,rollbackTargetVersion:null,correlationId},idempotencyKey:'deployment:'+id,attempt:1,maxAttempts:1,leaseOwner:'old-worker',leaseExpiresAt:new Date(Date.now()-10000)}});
- const exhausted=await repo.failExhaustedOperations(); assert.equal(exhausted[0].errorCode,'OperationAttemptsExhausted');
- assert.deepEqual((await state()).map(x=>x.status),['Failed','RollingBack']); console.log('PASS real repository exhaustion reproduced');
+ assert.equal((await repo.failExhaustedOperations()).length,0);
+ assert.deepEqual((await state()).map(x=>x.status),['Running','RollingBack']);
  await assert.rejects(ops.reconcileRollback(otherTenant,id,'foreign',actor),/not found/i);
  await assert.rejects(ops.reconcileRollback(tenantId,id,'active',actor),/DeploymentLeaseActive/);
  assert.equal(await repo.heartbeat(id,'old-worker',300),null);
@@ -56,6 +56,8 @@ const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
  console.log('PASS tenant isolation, active lease denied, stale heartbeat/finalization refused');
  // Fault fixture only: model time passing beyond the prior worker lease.
  await prisma.appGroupDeployment.update({where:{id},data:{leaseExpiresAt:new Date(Date.now()-10000)}});
+ const exhausted=await repo.failExhaustedOperations(); assert.equal(exhausted[0].errorCode,'OperationAttemptsExhausted');
+ assert.deepEqual((await state()).map(x=>x.status),['Failed','RollingBack']); console.log('PASS real repository exhaustion reproduced only after mirrored lease expiry');
  await assert.rejects(ops.retry(tenantId,id),/OperationNotRetryable/);
  const concurrent=await Promise.all([ops.reconcileRollback(tenantId,id,'attempt-one',actor),ops.reconcileRollback(tenantId,id,'attempt-one',actor)]);
  assert.equal(concurrent[0].status,'Pending'); assert.equal(concurrent[1].status,'Pending');
@@ -130,5 +132,37 @@ const docker=(...args)=>execFileSync('docker',args,{encoding:'utf8'}).trim();
  assert.equal((await prisma.appGroup.findUniqueOrThrow({where:{id:groupId}})).currentDeploymentVersion,147);
  assert.equal(docker('service','inspect',name,'--format','{{.Spec.TaskTemplate.Resources.Limits.MemoryBytes}}'),'50331648');
  console.log('PASS subsequent real deployment v147 through ordinary API service, admission, worker and Swarm apply');
+
+ // Additional P2 fault fixtures: real database and OperationsWorkerService,
+ // with deterministic injected runtime/inspection errors, not Swarm mutations.
+ const retryGroup=uuid(30), retryId=uuid(31);
+ await prisma.appGroup.create({data:{id:retryGroup,tenantId,name:'retry-test',runtimeState:'Running',createdBy:actorId,updatedBy:actorId}});
+ await prisma.appGroupDeployment.create({data:{id:retryId,appGroupId:retryGroup,version:1,status:'Deploying',phase:'ApplyingStack',sourceDraftRevision:1,correlationId:uuid(32),createdBy:actorId,leaseOwner:null,leaseExpiresAt:new Date(0)}});
+ await prisma.operation.create({data:{id:retryId,type:'APP_GROUP_DEPLOY',tenantId,resourceType:'AppGroupDeployment',resourceId:retryId,status:'Running',phase:'ApplyingStack',createdBy:actorId,createdByEmail:actor.email,createdByDisplayName:actor.displayName,input:{},attempt:3,maxAttempts:5,leaseOwner:'recovery-owner',leaseExpiresAt:new Date(Date.now()+120000)}});
+ const deferred=await repo.scheduleRetry(retryId,'recovery-owner',new Date(Date.now()+15000),'DeploymentRecoveryDeferred','inspection unavailable');
+ assert.equal(deferred.status,'Pending'); assert.equal(deferred.attempt,3);
+ assert.equal((await prisma.appGroupDeployment.findUniqueOrThrow({where:{id:retryId}})).leaseOwner,null);
+
+ // A foreign lease must not be cleared or accepted as a released lease.
+ await prisma.operation.update({where:{id:retryId},data:{status:'Running',leaseOwner:'recovery-owner',leaseExpiresAt:new Date(Date.now()+120000)}});
+ await prisma.appGroupDeployment.update({where:{id:retryId},data:{leaseOwner:'foreign-owner',leaseExpiresAt:new Date(Date.now()+120000)}});
+ assert.equal(await repo.scheduleRetry(retryId,'recovery-owner',new Date(),'DeploymentRecoveryDeferred','inspection unavailable'),null);
+ assert.equal((await prisma.appGroupDeployment.findUniqueOrThrow({where:{id:retryId}})).leaseOwner,'foreign-owner');
+
+ // Model expiry and queue the last budget slot. Inject contention AFTER claim.
+ await prisma.appGroupDeployment.update({where:{id:retryId},data:{leaseOwner:null,leaseExpiresAt:new Date(0)}});
+ await prisma.operation.update({where:{id:retryId},data:{status:'Pending',attempt:4,leaseOwner:null,leaseExpiresAt:null,nextAttemptAt:new Date(0)}});
+ const contentionWorker=new OperationsWorkerService(repo,{resolve:()=>({execute:async operation=>{
+   assert.equal(operation.id,retryId); assert.equal(operation.attempt,5);
+   await prisma.appGroupDeployment.update({where:{id:retryId},data:{leaseOwner:operation.leaseOwner,leaseExpiresAt:operation.leaseExpiresAt}});
+   throw Object.assign(new Error('runtime lock busy'),{code:'DeploymentRuntimeBusy',retryable:true});
+ }})});
+ const refunded=await contentionWorker.processNext('fixture-contention-worker',120);
+ assert.equal(refunded.status,'Pending'); assert.equal(refunded.attempt,4);
+ assert.equal((await prisma.appGroupDeployment.findUniqueOrThrow({where:{id:retryId}})).leaseOwner,null);
+ await prisma.operation.update({where:{id:retryId},data:{nextAttemptAt:new Date(0)}});
+ const reclaimed=await repo.claimNext('fixture-next-worker',120);
+ assert.equal(reclaimed.id,retryId); assert.equal(reclaimed.attempt,5); assert.equal(reclaimed.status,'Running');
+ console.log('PASS P2 released recovery lease accepted, foreign owner preserved, final contention attempt refunded and reclaimable');
 
 })().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>prisma.$disconnect());

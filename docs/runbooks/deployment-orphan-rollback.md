@@ -21,6 +21,7 @@ For #539, the affected operation/deployment UUID is 7d7cfe50-2441-4877-bfe8-e4a9
 ## Retry lease handling
 - When a retryable deployment failure is caused by `DeploymentRuntimeBusy`, scheduling the Operation retry and releasing its matching `AppGroupDeployment` lease happen in one SQL statement. Only a deployment lease with the same current worker owner can be released; status and phase remain unchanged. The transient contention attempt is restored so it does not consume the retry budget.
 - When `DeploymentLeaseActive` belongs to another worker, preserve that lease and defer the Operation until the mirrored lease expiry. Restore the claim attempt. Both `claimNext` and exhausted-operation finalization skip deployment operations while any live mirrored lease remains, so waiting does not consume attempts or prematurely fail the Operation.
+- An active deployment whose recovery has already released its owner and whose lease expiry is null or in the past can be retried without waiting for the Operation lease to expire. Runtime/lease contention refunds even the final allowed claim; ordinary retryable failures retain the bounded attempt policy. Retry events report the persisted retry deadline.
 - A stale/expired Operation owner cannot release either lease. Do not manually clear a foreign owner or null-expiry lease; verify worker/runtime state and use the supported recovery procedure.
 
 ## Regression evidence and replay
@@ -34,3 +35,6 @@ Full API regression: 2016 passed, one skipped, zero failures; 301 files passed a
 
 ## P1 follow-up validation (2026-11-30)
 The mirrored lease retry fix was built on VM108, then executed against the isolated PostgreSQL database `rp539v4` using the compiled OperationsRepository. Result: PASS. The integration verified matching-lease release, attempt restoration for `DeploymentRuntimeBusy`, deferral without clearing another worker lease for `DeploymentLeaseActive`, claim/exhaustion suppression while the foreign lease remains live, and stale-owner denial. The focused API regression set passed 92/92 tests; all 18 API TypeScript files changed in the original PR plus the two follow-up files passed targeted ESLint. The complete API build passed. Full API lint remains too large for the 2 GiB local Workspace limit; CI must validate it on the runner.
+
+## P2 follow-up validation (2026-11-30)
+The focused regression suite passed 98/98 tests and targeted ESLint passed. A compiled API build on VM108 and an isolated PostgreSQL integration (rp539v5) confirmed unowned recovery retry, foreign owner preservation, final-claim contention refund and a successful subsequent claim. No production changes.
