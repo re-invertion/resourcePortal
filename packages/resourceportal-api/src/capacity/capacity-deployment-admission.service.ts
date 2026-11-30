@@ -31,12 +31,10 @@ export class CapacityDeploymentAdmissionService {
       }
 
       const next = await tx.appGroupDeployment.update({
-        where: { id: deployment.id },
+        where: { id: deployment.id, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: new Date() }, status: DeploymentStatus.Deploying, phase: DeploymentPhase.Validating },
         data: {
           phase: DeploymentPhase.PreparingArtifacts,
           status: DeploymentStatus.Deploying,
-          leaseOwner: deployment.leaseOwner,
-          leaseExpiresAt: deployment.leaseExpiresAt,
           heartbeatAt: new Date(),
         },
       });

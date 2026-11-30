@@ -432,8 +432,86 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       renderedStack: artifact.renderedStack,
       artifactSha256: artifact.sha256,
       appGroupId: "app-group-1",
+      beforeApply: expect.any(Function) as unknown,
     });
     expect(reconciled?.status).toBe(DeploymentStatus.RolledBack);
   });
 
+});
+
+describe("#539 orphan rollback reconciliation", () => {
+  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean } = {}) {
+    const groupId = "app-group-1";
+    const tenantId = "tenant-1";
+    const targetConfig = JSON.stringify({
+      appGroup: { id: groupId, tenantId, runtimeState: "Running" },
+      singleApps: [{
+        id: "single-app-1", name: "api", image: "registry.example.test/api@sha256:" + "a".repeat(64),
+        desiredReplicas: 1, runtimeState: "Running", resources: { cpu: "0.1", memoryBytes: "33554432", gpu: 0 },
+      }],
+    });
+    const target = deployment({ id: "deployment-1", version: 1, status: DeploymentStatus.Succeeded, phase: DeploymentPhase.Completed, stackConfig: targetConfig });
+    const failed = deployment({ status: DeploymentStatus.RollingBack, phase: DeploymentPhase.RollingBack, rollbackTargetVersion: 1, stackConfig: targetConfig });
+    const input = {
+      deploymentId: failed.id, appGroupId: groupId, correlationId: failed.correlationId, version: failed.version,
+      rollbackReconciliation: { key: "recover-1", requestedBy: "actor-1", targetId: target.id, targetVersion: 1 },
+    };
+    const operation = { id: failed.id, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment", resourceId: failed.id, tenantId,
+      status: "Running", leaseOwner: failed.leaseOwner, leaseExpiresAt: failed.leaseExpiresAt, attempt: 2, input };
+    const observed = [{ name: "rp_app_group_1_api", image: "registry.example.test/api@sha256:" + "a".repeat(64), desiredReplicas: 1, runningReplicas: 1 }];
+    const complete = { ...failed, status: DeploymentStatus.RolledBack, phase: DeploymentPhase.Completed };
+    const updateDeployment = vi.fn().mockResolvedValue(complete);
+    const updateOperation = vi.fn().mockResolvedValue({});
+    const audit = vi.fn().mockResolvedValue({});
+    const census = vi.fn().mockResolvedValue(options.census === false ? { success: false, reason: "NodeNotReady" } : { success: true });
+    const verifyOwnership = vi.fn().mockResolvedValue(true);
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ locked: options.lock !== false }]),
+      operation: { findFirst: vi.fn().mockResolvedValueOnce(operation).mockResolvedValue(options.leaseLost ? null : operation), update: updateOperation },
+      appGroupDeployment: {
+        findFirst: vi.fn().mockResolvedValue(failed),
+        findUniqueOrThrow: vi.fn().mockResolvedValue(failed),
+        findUnique: vi.fn().mockResolvedValue(target),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        update: updateDeployment,
+      },
+      appGroup: { findFirst: vi.fn().mockResolvedValue({ id: groupId, name: "example", status: "Ready", currentDeploymentVersion: 1,
+        tenant: { name: "fixture" }, singleApps: [{ id: "single-app-1", name: "api" }] }), update: vi.fn().mockResolvedValue({}) },
+      deploymentEvent: { create: vi.fn().mockResolvedValue({}) },
+      operationEvent: { create: vi.fn().mockResolvedValue({}) },
+      auditLogEntry: { create: audit },
+    };
+    const prisma = {
+      $transaction: vi.fn((fn: (value: typeof tx) => Promise<unknown>) => fn(tx)),
+      appGroupDeployment: { findFirst: vi.fn().mockResolvedValue(target) },
+    };
+    const apply = vi.fn();
+    const recovery = recoveryService(prisma, { verifyRollbackArtifactOwnership: verifyOwnership, applyDeploymentArtifactWithRegistryAuth: apply },
+      { verifyStackTaskCensus: census }, { inspectStackServices: vi.fn().mockResolvedValue(observed) });
+    return { recovery, operation: operation as unknown as import("../operations/operation.types").OperationRecord,
+      updateDeployment, updateOperation, audit, census, apply, tx };
+  }
+
+  it("finalizes both records only after repeated census and ownership proof, never applies the stack", async () => {
+    const f = fixture();
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).resolves.toMatchObject({ status: "RolledBack" });
+    expect(f.census).toHaveBeenCalledTimes(2);
+    expect(f.updateDeployment).toHaveBeenCalledOnce();
+    expect(f.updateOperation).toHaveBeenCalledOnce();
+    expect(f.audit).toHaveBeenCalledOnce();
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ census: false }, "NodeNotReady"],
+    [{ lock: false }, "DeploymentRuntimeBusy"],
+    [{ leaseLost: true }, "RollbackReconciliationLeaseLost"],
+  ] as const)("fails closed without terminal writes for %j", async (options, reason) => {
+    const f = fixture(options);
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toThrow(reason);
+    expect(f.updateDeployment).not.toHaveBeenCalled();
+    expect(f.updateOperation).not.toHaveBeenCalled();
+    expect(f.audit).not.toHaveBeenCalled();
+    expect(f.apply).not.toHaveBeenCalled();
+  });
 });

@@ -47,10 +47,18 @@ export class DeploymentOperationExecutor implements OperationExecutor {
     }
     const leaseSeconds = this.leaseSeconds(operation);
 
+    if (operation.input && typeof operation.input === "object" &&
+        "rollbackReconciliation" in operation.input) {
+      // This path is inspection-only; never enter a generic deployment phase.
+      const reconciled = await this.recovery.reconcileOrphanedRollback(operation, leaseSeconds);
+      await this.audit.recordOutcome(deploymentId).catch(() => undefined);
+      return { ...this.terminalResult(operation, reconciled), alreadyFinalized: true };
+    }
+
     let deployment = (await this.recovery.claimDeploymentById(deploymentId, {
       workerId,
       leaseSeconds,
-    })) as DeploymentExecution;
+    }, operation)) as DeploymentExecution;
 
     if (this.isTerminal(deployment.status)) {
       return this.terminalResult(operation, deployment);

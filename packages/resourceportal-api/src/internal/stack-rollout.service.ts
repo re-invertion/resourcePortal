@@ -5,6 +5,13 @@ import { spawn } from "node:child_process";
 type ExpectedService = {
   name: string;
   desiredReplicas: number;
+  image?: string;
+  resources?: {
+    cpuNano: number;
+    memoryBytes: number;
+    gpuUuid: string | null;
+    gpuNodeId: string | null;
+  };
 };
 
 type RolloutResult = {
@@ -58,8 +65,9 @@ export class StackRolloutService {
 
       // Service replica summaries omit tasks still shutting down. Keep the
       // reservation until every reachable node confirms the exact live census.
-      const tasksReady = status.success && await this.verifyStackTaskCensus(params.stackName, params.expectedServices, deadline);
-      if (status.success && !tasksReady) lastDetails += "\nPrevious stack tasks or node census not yet verified";
+      const census = status.success ? await this.verifyStackTaskCensus(params.stackName, params.expectedServices, deadline) : null;
+      const tasksReady = census?.success === true;
+      if (census && !census.success) lastDetails += "\nPrevious stack tasks or node census not yet verified: " + census.reason;
       consecutiveReady = tasksReady ? consecutiveReady + 1 : 0;
       if (consecutiveReady >= stabilityChecks) {
         return {
@@ -79,36 +87,126 @@ export class StackRolloutService {
     };
   }
 
-  private async verifyStackTaskCensus(stackName: string, expected: ExpectedService[], deadline: number): Promise<boolean> {
-    if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return false;
+  async verifyStackTaskCensus(stackName: string, expected: ExpectedService[], deadline: number): Promise<{ success: true } | { success: false; reason: string }> {
+    const fail = (reason: string) => ({ success: false as const, reason });
+    if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return fail("InvalidStackName");
+    if (expected.length !== new Set(expected.map(service => service.name)).size ||
+        expected.some(service => !/^[a-z0-9_-]{1,256}$/.test(service.name) ||
+          !service.name.startsWith(stackName + "_") ||
+          !Number.isSafeInteger(service.desiredReplicas) || service.desiredReplicas < 0)) return fail("InvalidExpectedServices");
     const context = this.config.get<string>("DOCKER_CONTEXT");
     const prefix = context ? ["--context", context] : [];
-    const nodes = await this.runDocker([...prefix, "node", "ls", "--format", "{{.ID}}|{{.Status}}"]);
-    if (nodes.exitCode !== 0 || !nodes.stdout.trim()) return false;
-    const ids = new Set<string>();
-    for (const line of nodes.stdout.split("\n")) {
-      const [rawId, status] = line.split("|");
-      const id = rawId?.trim().replace(/\s+\*$/, "");
-      if (!id || !/^[a-z0-9]{20,40}$/.test(id) || status !== "Ready" || ids.has(id)) return false;
-      ids.add(id);
+    const readNodes = async () => {
+      const nodes = await this.runDocker([...prefix, "node", "ls", "--format", "{{.ID}}|{{.Status}}"]);
+      if (nodes.exitCode !== 0 || !nodes.stdout.trim()) return fail("NodeListUnavailable");
+      const ids = new Set<string>();
+      for (const line of nodes.stdout.split("\n")) {
+        const [rawId, status, extra] = line.split("|");
+        const id = rawId?.trim().replace(/\s+\*$/, "");
+        if (!id || !/^[a-z0-9]{20,40}$/.test(id) || extra !== undefined || ids.has(id)) return fail("InvalidNodeCensus");
+        if (status !== "Ready") return fail("NodeNotReady:" + id);
+        ids.add(id);
+      }
+      if (!ids.size || ids.size > 128) return fail("InvalidNodeCount");
+      return { success: true as const, ids };
+    };
+    const initial = await readNodes();
+    if (!initial.success) return initial;
+    const serviceIds = new Map<string, string>();
+    const verifySpec = (template: unknown, service: ExpectedService) => {
+      const expectedResources = service.resources;
+      if (!expectedResources) return true;
+      if (!template || typeof template !== "object") return false;
+      const task = template as {
+        ContainerSpec?: { Image?: string; Env?: unknown };
+        Resources?: { Limits?: { NanoCPUs?: number; MemoryBytes?: number }; Reservations?: { GenericResources?: unknown } };
+        Placement?: { Constraints?: unknown };
+      };
+      if (task.ContainerSpec?.Image !== service.image ||
+          task.Resources?.Limits?.NanoCPUs !== expectedResources.cpuNano ||
+          task.Resources?.Limits?.MemoryBytes !== expectedResources.memoryBytes ||
+          !Array.isArray(task.ContainerSpec?.Env) ||
+          !task.ContainerSpec.Env.every((entry: unknown) => typeof entry === "string")) return false;
+      const env = task.ContainerSpec.Env.filter((entry: unknown): entry is string => typeof entry === "string" && entry.startsWith("NVIDIA_VISIBLE_DEVICES="));
+      if (env.length !== 1 || env[0] !== "NVIDIA_VISIBLE_DEVICES=" + (expectedResources.gpuUuid ?? "void")) return false;
+      const generic = task.Resources?.Reservations?.GenericResources;
+      if (!expectedResources.gpuUuid) return generic === undefined || (Array.isArray(generic) && generic.length === 0);
+      if (!Array.isArray(generic) || generic.length !== 1) return false;
+      const entry: unknown = generic[0];
+      if (!entry || typeof entry !== "object") return false;
+      const discrete = (entry as { DiscreteResourceSpec?: unknown }).DiscreteResourceSpec;
+      if (!discrete || typeof discrete !== "object") return false;
+      const spec = discrete as { Kind?: unknown; Value?: unknown };
+      if (spec.Kind !== "NVIDIA-GPU" || spec.Value !== 1) return false;
+      return Array.isArray(task.Placement?.Constraints) &&
+        task.Placement.Constraints.some((entry: unknown) => typeof entry === "string" &&
+          entry.replace(/\s/g, "") === "node.id==" + expectedResources.gpuNodeId);
+    };
+    for (const service of expected) {
+      if (!service.resources) continue;
+      if (Date.now() >= deadline) return fail("CensusDeadlineExceeded");
+      const inspected = await this.runDocker([...prefix, "service", "inspect", service.name, "--format", "{{json .}}"]);
+      if (inspected.exitCode !== 0) return fail("ServiceSpecUnavailable:" + service.name);
+      try {
+        const row = JSON.parse(inspected.stdout) as { ID?: string; Spec?: { Name?: string; Labels?: Record<string, string>; TaskTemplate?: unknown; Mode?: { Replicated?: { Replicas?: number } } } };
+        if (!row.ID || !/^[a-z0-9]{20,40}$/.test(row.ID) || row.Spec?.Name !== service.name ||
+            row.Spec.Labels?.["com.docker.stack.namespace"] !== stackName ||
+            row.Spec.Mode?.Replicated?.Replicas !== service.desiredReplicas ||
+            !verifySpec(row.Spec.TaskTemplate, service)) return fail("ServiceResourceMismatch:" + service.name);
+        serviceIds.set(service.name, row.ID);
+      } catch {
+        return fail("InvalidServiceSpec:" + service.name);
+      }
     }
-    if (ids.size > 128) return false;
     const counts = new Map(expected.map(service => [service.name, 0]));
-    for (const id of ids) {
-      if (Date.now() >= deadline) return false;
-      const tasks = await this.runDocker([...prefix, "node", "ps", id, "--no-trunc", "--format", "{{.Name}}|{{.DesiredState}}|{{.CurrentState}}"]);
-      if (tasks.exitCode !== 0) return false;
+    const images = new Map(expected.map(service => [service.name, service.image]));
+    const verifyImages = expected.some(service => service.image !== undefined);
+    const taskIds = new Set<string>();
+    for (const id of initial.ids) {
+      if (Date.now() >= deadline) return fail("CensusDeadlineExceeded");
+      const format = verifyImages ? "{{.Name}}|{{.DesiredState}}|{{.CurrentState}}|{{.Image}}|{{.ID}}" : "{{.Name}}|{{.DesiredState}}|{{.CurrentState}}";
+      const tasks = await this.runDocker([...prefix, "node", "ps", id, "--no-trunc", "--format", format]);
+      if (tasks.exitCode !== 0) return fail("NodeTasksUnavailable:" + id);
       for (const line of tasks.stdout.split("\n").filter(Boolean)) {
-        const [name, desired, state] = line.split("|");
+        const [name, desired, state, image, taskId] = line.split("|");
         if (!name?.startsWith(stackName + "_")) continue;
-        if (!state || !desired) return false;
+        if (!state || !desired) return fail("InvalidTaskCensus:" + id);
         if (/^(?:Shutdown|Complete|Failed|Rejected)\b/i.test(state)) continue;
         const service = name.split(".")[0];
-        if (!counts.has(service) || desired !== "Running" || !/^Running\b/.test(state)) return false;
+        if (!counts.has(service)) return fail("UnexpectedLiveService:" + id);
+        if (desired !== "Running" || !/^Running\b/.test(state)) return fail("PreviousOrNonRunningTask:" + id);
+        if (verifyImages) {
+          if (!images.get(service) || image !== images.get(service)) return fail("TaskImageMismatch:" + id);
+          if (!taskId || !/^[a-z0-9]{20,40}$/.test(taskId) || taskIds.has(taskId)) return fail("InvalidOrDuplicateTaskId:" + id);
+          taskIds.add(taskId);
+          const expectedService = expected.find(candidate => candidate.name === service);
+          if (expectedService?.resources) {
+            if (expectedService.resources.gpuNodeId && expectedService.resources.gpuNodeId !== id) return fail("GpuTaskNodeMismatch:" + id);
+            if (Date.now() >= deadline) return fail("CensusDeadlineExceeded");
+            const inspected = await this.runDocker([...prefix, "inspect", "--type", "task", taskId, "--format", "{{json .}}"]);
+            if (inspected.exitCode !== 0) return fail("TaskSpecUnavailable:" + id);
+            try {
+              const row = JSON.parse(inspected.stdout) as { ID?: string; NodeID?: string; ServiceID?: string; DesiredState?: string; Status?: { State?: string }; Spec?: unknown };
+              if (row.ID !== taskId || row.NodeID !== id || row.ServiceID !== serviceIds.get(service) ||
+                  row.DesiredState !== "running" || row.Status?.State !== "running" ||
+                  !verifySpec(row.Spec, expectedService)) return fail("TaskResourceMismatch:" + id);
+            } catch {
+              return fail("InvalidTaskSpec:" + id);
+            }
+          }
+        }
         counts.set(service, (counts.get(service) ?? 0) + 1);
       }
     }
-    return Date.now() <= deadline && expected.every(service => counts.get(service.name) === service.desiredReplicas);
+    if (Date.now() >= deadline) return fail("CensusDeadlineExceeded");
+    const final = await readNodes();
+    if (!final.success) return final;
+    if (final.ids.size !== initial.ids.size || [...initial.ids].some(id => !final.ids.has(id))) return fail("NodeMembershipChanged");
+    if (Date.now() > deadline) return fail("CensusDeadlineExceeded");
+    for (const service of expected) {
+      if (counts.get(service.name) !== service.desiredReplicas) return fail("TaskCountMismatch:" + service.name);
+    }
+    return { success: true };
   }
 
   /**

@@ -1,12 +1,15 @@
 import {
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
   ParseUUIDPipe,
   Post,
 } from "@nestjs/common";
+import { CurrentUser } from "../auth/current-user.decorator";
+import { AuthenticatedUser } from "../auth/types";
 import { RequirePermissions } from "../auth/require-permissions.decorator";
 import { OperationsService } from "./operations.service";
 
@@ -36,6 +39,18 @@ export class OperationsController {
     @Param("operationId", ParseUUIDPipe) operationId: string,
   ) {
     return this.operations.get(tenantId, operationId);
+  }
+
+  @RequirePermissions("operation.retry", "appgroup.deploy")
+  @Post(":operationId/reconcile-rollback")
+  @HttpCode(HttpStatus.ACCEPTED)
+  reconcileRollback(
+    @Param("tenantId", ParseUUIDPipe) tenantId: string,
+    @Param("operationId", ParseUUIDPipe) operationId: string,
+    @Headers("idempotency-key") key: string | undefined,
+    @CurrentUser() actor: AuthenticatedUser,
+  ) {
+    return this.operations.reconcileRollback(tenantId, operationId, key, actor);
   }
 
   @RequirePermissions("operation.retry")

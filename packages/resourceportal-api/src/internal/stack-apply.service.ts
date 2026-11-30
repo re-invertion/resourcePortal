@@ -42,6 +42,7 @@ export class StackApplyService {
     artifactSha256: string;
     appGroupId: string;
     dockerConfigPath?: string;
+    beforeMutation?: () => Promise<void>;
   }): Promise<ApplyResult> {
     if (
       !deploymentArtifactMatches(params.renderedStack, params.artifactSha256)
@@ -96,6 +97,7 @@ export class StackApplyService {
     }
 
     for (const network of tenantNetworks) {
+      await params.beforeMutation?.();
       const result = await this.runtime.reconcileTenantNetwork({
         networkName: network.swarmNetworkName,
         subnet: network.overlayCidr,
@@ -116,6 +118,7 @@ export class StackApplyService {
       }
     }
 
+    await params.beforeMutation?.();
     const prepared =
       topology.mode === "single"
         ? await this.runtime.reconcileAppGroupNetwork({
@@ -166,6 +169,7 @@ export class StackApplyService {
           this.config.get<string>("DOCKER_CONTEXT"),
         );
       }
+      await params.beforeMutation?.();
       const result = await this.run(
         "docker",
         args,
@@ -173,6 +177,7 @@ export class StackApplyService {
         params.dockerConfigPath ?? ownedConfigPath!,
       );
       if (result.exitCode === 0 && topology.mode === "single") {
+        await params.beforeMutation?.();
         await this.runtime
           .reconcileLegacyIngressNetwork({
             networkName: legacyIngressNetwork,

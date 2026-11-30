@@ -1,6 +1,7 @@
 import { ConflictException, Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
+import type { AuthenticatedUser } from "../auth/types";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   AppendOperationEventInput,
@@ -170,7 +171,8 @@ export class OperationsRepository {
       SET
         "status" = 'Running'::"OperationStatus",
         "attempt" = operation."attempt" + 1,
-        "leaseOwner" = ${workerId},
+        "leaseOwner" = CASE WHEN operation."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          THEN ${workerId + ":" + randomUUID()} ELSE ${workerId} END,
         "leaseExpiresAt" = NOW() + (${safeLeaseSeconds} * INTERVAL '1 second'),
         "heartbeatAt" = NOW(),
         "startedAt" = COALESCE(operation."startedAt", NOW()),
@@ -195,14 +197,24 @@ export class OperationsRepository {
   async heartbeat(operationId: string, workerId: string, leaseSeconds: number) {
     const safeLeaseSeconds = Math.max(15, Math.floor(leaseSeconds));
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
-      SET
-        "heartbeatAt" = NOW(),
-        "leaseExpiresAt" = NOW() + (${safeLeaseSeconds} * INTERVAL '1 second')
-      WHERE "id" = ${operationId}::uuid
-        AND "status" = 'Running'::"OperationStatus"
-        AND "leaseOwner" = ${workerId}
-      RETURNING *
+      WITH renewed AS (
+        UPDATE "Operation" SET "heartbeatAt" = NOW(),
+          "leaseExpiresAt" = NOW() + (${safeLeaseSeconds} * INTERVAL '1 second')
+        WHERE "id" = ${operationId}::uuid AND "status" = 'Running'::"OperationStatus"
+          AND "leaseOwner" = ${workerId} AND "leaseExpiresAt" > NOW()
+        RETURNING *
+      ), deployment AS (
+        UPDATE "AppGroupDeployment" d SET "heartbeatAt" = renewed."heartbeatAt",
+          "leaseExpiresAt" = renewed."leaseExpiresAt"
+        FROM renewed
+        WHERE renewed."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND renewed."resourceType" = 'AppGroupDeployment'
+          AND renewed.id = d.id AND renewed."resourceId" = d.id
+          AND d."leaseOwner" = renewed."leaseOwner" AND d."leaseExpiresAt" > NOW()
+          AND d.status IN ('Deploying','RollingBack')
+        RETURNING d.id
+      )
+      SELECT * FROM renewed
     `);
     return rows[0] ?? null;
   }
@@ -230,6 +242,7 @@ export class OperationsRepository {
       WHERE "id" = ${operationId}::uuid
         AND "status" = 'Running'::"OperationStatus"
         AND "leaseOwner" = ${workerId}
+        AND "leaseExpiresAt" > NOW()
       RETURNING *
     `);
     return rows[0] ?? null;
@@ -253,7 +266,9 @@ export class OperationsRepository {
         "heartbeatAt" = NOW(),
         "completedAt" = NOW()
       WHERE "id" = ${operationId}::uuid
+        AND "status" = 'Running'::"OperationStatus"
         AND "leaseOwner" = ${workerId}
+        AND "leaseExpiresAt" > NOW()
       RETURNING *
     `);
     return rows[0] ?? null;
@@ -278,10 +293,89 @@ export class OperationsRepository {
         "heartbeatAt" = NOW(),
         "completedAt" = NULL
       WHERE "id" = ${operationId}::uuid
+        AND "status" = 'Running'::"OperationStatus"
         AND "leaseOwner" = ${workerId}
+        AND "leaseExpiresAt" > NOW()
       RETURNING *
     `);
     return rows[0] ?? null;
+  }
+
+  /** Exact-ID, inspection-only recovery. The normal deployment retry remains forbidden. */
+  async requestRollbackReconciliation(tenantId: string, operationId: string, key: string, actor: AuthenticatedUser) {
+    return this.prisma.$transaction(async tx => {
+      // Serialize all requests with claim/finalization of this exact Operation.
+      const rows = await tx.$queryRaw<OperationRecord[]>(Prisma.sql`
+        SELECT * FROM "Operation" WHERE "id" = ${operationId}::uuid
+          AND "tenantId" = ${tenantId}::uuid FOR UPDATE
+      `);
+      const operation = rows[0];
+      if (!operation || !["APP_GROUP_DEPLOY", "APP_GROUP_ROLLBACK"].includes(operation.type) ||
+          operation.resourceType !== "AppGroupDeployment" || operation.resourceId !== operationId) return null;
+      await tx.$queryRaw(Prisma.sql`
+        SELECT d.id FROM "AppGroupDeployment" d JOIN "AppGroup" g ON g.id = d."appGroupId"
+        WHERE d.id = ${operationId}::uuid AND g."tenantId" = ${tenantId}::uuid FOR UPDATE OF d
+      `);
+      const deployment = await tx.appGroupDeployment.findFirst({
+        where: { id: operationId, appGroup: { tenantId } },
+        include: { appGroup: { include: { tenant: true } } },
+      });
+      if (!deployment) return null;
+      const input = operation.input as Record<string, unknown> | null;
+      if (!input || input.deploymentId !== deployment.id || input.appGroupId !== deployment.appGroupId ||
+          input.correlationId !== deployment.correlationId || input.version !== deployment.version ||
+          deployment.appGroup.tenant.status !== "Active") throw new ConflictException("DeploymentCorrelationUnverified");
+      // Reusing a prior idempotency key cannot create another attempt, even after failure.
+      const previous = await tx.operationEvent.findFirst({
+        where: { operationId, event: "RollbackReconciliationRequested", details: { path: ["key"], equals: key } },
+      });
+      if (previous || (operation.status === "RolledBack" && deployment.status === "RolledBack")) {
+        return { operation, queued: false };
+      }
+      const now = new Date();
+      const activeLease = (owner: string | null, expiry: Date | null) =>
+        (expiry !== null && expiry > now) || (owner !== null && expiry === null);
+      if (activeLease(operation.leaseOwner, operation.leaseExpiresAt) ||
+          activeLease(deployment.leaseOwner, deployment.leaseExpiresAt)) throw new ConflictException("DeploymentLeaseActive");
+      if (!["Failed", "RollbackFailed"].includes(operation.status) || deployment.status !== "RollingBack" ||
+          deployment.phase !== "RollingBack" || deployment.rollbackTargetVersion === null ||
+          operation.attempt >= 2147483647) throw new ConflictException("RollbackReconciliationNotEligible");
+      const target = await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, version: deployment.rollbackTargetVersion, status: "Succeeded", stackConfig: { not: null } },
+        select: { id: true },
+      });
+      if (!target || deployment.rollbackTargetVersion >= deployment.version) throw new ConflictException("RollbackTargetUnverified");
+      const marker = { key, requestedBy: actor.id, targetId: target.id, targetVersion: deployment.rollbackTargetVersion };
+      const updated = await tx.operation.update({
+        where: { id: operationId },
+        data: {
+          status: "Pending", phase: "RollingBack", input: { ...(input as Prisma.InputJsonObject), rollbackReconciliation: marker },
+          maxAttempts: operation.attempt + 1, nextAttemptAt: now,
+          leaseOwner: null, leaseExpiresAt: null, completedAt: null,
+        },
+      });
+      await tx.appGroupDeployment.update({
+        where: { id: deployment.id },
+        data: { leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null },
+      });
+      await tx.operationEvent.create({
+        data: {
+          operationId, phase: "RollingBack", level: "Info", event: "RollbackReconciliationRequested",
+          message: "Authorized inspection-only rollback reconciliation requested",
+          details: { ...marker, correlationId: deployment.correlationId, previousStatus: operation.status,
+            previousErrorCode: operation.errorCode, previousErrorMessage: operation.errorMessage,
+            previousAttempt: operation.attempt, previousMaxAttempts: operation.maxAttempts },
+        },
+      });
+      await tx.auditLogEntry.create({ data: {
+        tenantId, tenantName: deployment.appGroup.tenant.name,
+        actor: actor.id, actorName: actor.displayName, action: "appgroup.rollback.reconciliation.requested",
+        resourceType: "AppGroup", resourceId: deployment.appGroupId, resourceName: deployment.appGroup.name,
+        result: "Success", correlationId: deployment.correlationId,
+        changes: { deploymentId: deployment.id, ...marker },
+      } });
+      return { operation: updated as unknown as OperationRecord, queued: true };
+    });
   }
 
   async retryFailedOperation(tenantId: string, operationId: string) {

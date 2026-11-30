@@ -121,3 +121,16 @@ describe("Stage 16 OperationsService", () => {
     );
   });
 });
+
+describe("#539 operator recovery request", () => {
+  it("rejects absent or malformed idempotency keys before repository access", async () => {
+    const { OperationsService } = await import("./operations.service");
+    const request = vi.fn();
+    const service = Reflect.construct(OperationsService, [{ requestRollbackReconciliation: request }]) as import("./operations.service").OperationsService;
+    const actor = { id: "operator", email: "fixture@example.test", displayName: "Operator", status: "Active" as const };
+    for (const key of [undefined, "", "bad key", "a".repeat(129)]) {
+      await expect(service.reconcileRollback("tenant", "operation", key, actor)).rejects.toThrow("Idempotency-Key");
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+});

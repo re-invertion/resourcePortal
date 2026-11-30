@@ -91,13 +91,17 @@ export class OperationsWorkerService {
       workerId,
     });
 
+    // Deployment claims carry a unique per-attempt lease token, not just a
+    // process name that another container or restarted Worker may reuse.
+    const executionOwner = operation.leaseOwner;
+    if (!executionOwner) throw new Error("Claimed Operation has no lease owner");
     const heartbeatIntervalMs = Math.max(
       1_000,
       Math.floor((leaseSeconds * 1_000) / 3),
     );
     const heartbeat = setInterval(() => {
       void this.repository
-        .heartbeat(operation.id, workerId, leaseSeconds)
+        .heartbeat(operation.id, executionOwner, leaseSeconds)
         .catch(() => undefined);
     }, heartbeatIntervalMs);
 
@@ -107,7 +111,14 @@ export class OperationsWorkerService {
         const executor = this.registry.resolve(operation.type);
         execution = await executor.execute(operation);
       } catch (error: unknown) {
-        return await this.handleExecutionError(operation, workerId, error);
+        return await this.handleExecutionError(operation, executionOwner, error);
+      }
+
+      if (execution.alreadyFinalized) {
+        const terminal = await this.repository.getOperationById(operation.id);
+        if (!terminal || terminal.status !== "RolledBack") return null;
+        await this.safePublish(terminal, "RolledBack", "RollbackReconciliationCompleted", terminal.result);
+        return terminal;
       }
 
       // This compare-and-set is the authority boundary. A null result means the
@@ -115,7 +126,7 @@ export class OperationsWorkerService {
       // Never emit a terminal event from the stale execution in that case.
       const completed = await this.repository.markSucceeded(
         operation.id,
-        workerId,
+        executionOwner,
         execution.result ?? null,
         execution.resourceId,
         execution.terminalStatus ?? "Succeeded",

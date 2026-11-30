@@ -1,3 +1,13 @@
+import "reflect-metadata";
+import { ExecutionContext } from "@nestjs/common";
+import { APP_GUARD, Reflector } from "@nestjs/core";
+import { FastifyAdapter, NestFastifyApplication } from "@nestjs/platform-fastify";
+import { Test } from "@nestjs/testing";
+import { UserStatus } from "@prisma/client";
+import type { FastifyRequest } from "fastify";
+import { PermissionsGuard } from "../auth/permissions.guard";
+import { OperationsController } from "./operations.controller";
+import { OperationsService } from "./operations.service";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -27,5 +37,43 @@ describe("Stage 16 OperationsController", () => {
     expect(list).toHaveBeenCalledWith("tenant-1");
     expect(events).toHaveBeenCalledWith("tenant-1", "op-1");
     expect(retry).toHaveBeenCalledWith("tenant-1", "op-1");
+  });
+});
+
+describe("#539 reconciliation HTTP permission boundary", () => {
+  it("requires both tenant permissions and forwards authenticated actor and explicit key", async () => {
+    const actor = { id: "11111111-1111-4111-8111-111111111111", displayName: "Operator", email: "fixture@example.test", status: UserStatus.Active };
+    const tenantId = "22222222-2222-4222-8222-222222222222";
+    const operationId = "33333333-3333-4333-8333-333333333333";
+    let permissions: string[] = [];
+    const reconcile = vi.fn().mockResolvedValue({ status: "Pending" });
+    // Vitest does not emit constructor metadata; production Nest compilation does.
+    Reflect.defineMetadata("design:paramtypes", [OperationsService], OperationsController);
+    const moduleRef = await Test.createTestingModule({
+      controllers: [OperationsController],
+      providers: [
+        { provide: OperationsService, useValue: { reconcileRollback: reconcile } },
+        { provide: APP_GUARD, useValue: { canActivate: (context: ExecutionContext) => {
+          const request = context.switchToHttp().getRequest<FastifyRequest>();
+          request.user = actor;
+          request.tenantContext = { tenantId, permissions };
+          return true;
+        } } },
+        { provide: APP_GUARD, useValue: new PermissionsGuard(new Reflector()) },
+      ],
+    }).compile();
+    const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+    try {
+      await app.init();
+      const request = { method: "POST" as const, url: `/tenants/${tenantId}/operations/${operationId}/reconcile-rollback`, headers: { "idempotency-key": "test-key" } };
+      for (const granted of [[], ["operation.retry"], ["appgroup.deploy"]]) {
+        permissions = granted;
+        expect((await app.inject(request)).statusCode).toBe(403);
+      }
+      expect(reconcile).not.toHaveBeenCalled();
+      permissions = ["operation.retry", "appgroup.deploy"];
+      expect((await app.inject(request)).statusCode).toBe(202);
+      expect(reconcile).toHaveBeenCalledExactlyOnceWith(tenantId, operationId, "test-key", actor);
+    } finally { await app.close(); }
   });
 });

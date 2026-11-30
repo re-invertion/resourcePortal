@@ -53,7 +53,8 @@ const commands = {
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/billing"],
   ],
   "recovery-safety": [
-    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-smoke.cjs"],
+    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts", "src/internal/stage6-worker-recovery.spec.ts"],
   ],
   "cross-node-storage": [
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/storage-backends", "src/internal/stack-volume-provisioner.service.spec.ts"],
@@ -473,6 +474,10 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/billing\/(?:billing-preflight\.guard(?:\.spec)?|billing-worker\.service|deployed-compute-allocation(?:\.spec)?)\.ts$/, ["billing-correctness"]],
   [/^packages\/resourceportal-api\/src\/disaster-recovery\/.*\.ts$/, ["recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/internal\/(deployment-recovery\.service|stage6-worker-recovery\.spec)\.ts$/, ["recovery-safety", "registry-auth"]],
+  // #539: tenant/RBAC recovery and dual-lease fencing are release-critical.
+  [/^test\/deployment-recovery-swarm\/vm108-smoke\.cjs$/, ["recovery-safety", "deployment-rollout", "worker"]],
+  [/^packages\/resourceportal-api\/src\/operations\/(?:operations\.(?:controller|service)(?:\.spec)?|executors\/deployment-operation\.executor)\.ts$/, ["operations", "security", "worker", "recovery-safety"]],
+  [/^packages\/resourceportal-api\/src\/capacity\/capacity-deployment-admission\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "worker", "quota-security"]],
   [/^packages\/resourceportal-api\/src\/internal\/runtime-drift-reconciler\.pagination\.spec\.ts$/, ["recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/internal\/runtime-drift-reconciler\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "gpu-security", "worker"]],
   // Deployment placement labels drive SingleApp-to-Gate routing isolation.

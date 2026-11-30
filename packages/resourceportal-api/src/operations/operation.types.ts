@@ -100,6 +100,8 @@ export type AppendOperationEventInput = {
 };
 
 export type OperationExecutionResult = {
+  /** Executor finalized its exact Operation atomically with the deployment. */
+  alreadyFinalized?: boolean;
   resourceId?: string | null;
   result?: unknown;
   terminalStatus?: Extract<OperationStatus, "Succeeded" | "RolledBack">;

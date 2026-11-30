@@ -349,3 +349,18 @@ describe("StackApplyService does not inherit worker Docker credentials (#218)", 
     expect(opts.env.DOCKER_CONFIG).toBe("/tmp/auth-for-one-deployment");
   });
 });
+
+describe("#539 runtime mutation fencing", () => {
+  it("rechecks the lease immediately before spawning Docker, after network preparation", async () => {
+    spawnMock.mockReset();
+    const { service, runtime } = fixture();
+    const renderedStack = privateStack();
+    const beforeMutation = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("lease lost"));
+    await expect(service.applyStack({
+      stackName: "rp_test", renderedStack, artifactSha256: deploymentArtifactSha256(renderedStack),
+      appGroupId, dockerConfigPath: "/tmp/fixture-docker-config", beforeMutation,
+    })).rejects.toThrow("lease lost");
+    expect(runtime.reconcileAppGroupNetwork).toHaveBeenCalledOnce();
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+});
