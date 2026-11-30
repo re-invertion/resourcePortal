@@ -144,6 +144,16 @@ export class OperationsRepository {
             AND "leaseExpiresAt" <= NOW()
           )
         )
+        AND (
+          "type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          OR NOT EXISTS (
+            SELECT 1 FROM "AppGroupDeployment" deployment
+            WHERE deployment.id = "Operation"."resourceId"
+              AND deployment.status IN ('Deploying','RollingBack')
+              AND deployment."leaseOwner" IS NOT NULL
+              AND (deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" > NOW())
+          )
+        )
       RETURNING *
     `);
   }
@@ -153,17 +163,27 @@ export class OperationsRepository {
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
       WITH candidate AS (
         SELECT "id"
-        FROM "Operation"
-        WHERE "attempt" < "maxAttempts"
+        FROM "Operation" operation
+        WHERE operation."attempt" < operation."maxAttempts"
           AND (
-            ("status" = 'Pending'::"OperationStatus" AND "nextAttemptAt" <= NOW())
+            (operation."status" = 'Pending'::"OperationStatus" AND operation."nextAttemptAt" <= NOW())
             OR (
-              "status" = 'Running'::"OperationStatus"
-              AND "leaseExpiresAt" IS NOT NULL
-              AND "leaseExpiresAt" <= NOW()
+              operation."status" = 'Running'::"OperationStatus"
+              AND operation."leaseExpiresAt" IS NOT NULL
+              AND operation."leaseExpiresAt" <= NOW()
             )
           )
-        ORDER BY "nextAttemptAt" ASC, "createdAt" ASC
+          AND (
+            operation."type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+            OR NOT EXISTS (
+              SELECT 1 FROM "AppGroupDeployment" deployment
+              WHERE deployment.id = operation."resourceId"
+                AND deployment.status IN ('Deploying','RollingBack')
+                AND deployment."leaseOwner" IS NOT NULL
+                AND (deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" > NOW())
+            )
+          )
+        ORDER BY operation."nextAttemptAt" ASC, operation."createdAt" ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
       )
@@ -281,22 +301,94 @@ export class OperationsRepository {
     errorCode: string,
     errorMessage: string,
   ) {
+    // Relinquish a matching mirrored deployment lease atomically with the
+    // Operation lease. A different live owner is never cleared: instead defer
+    // until its lease expires and restore the attempt consumed by claimNext.
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
-      SET
-        "status" = 'Pending'::"OperationStatus",
-        "nextAttemptAt" = ${nextAttemptAt},
-        "errorCode" = ${errorCode},
-        "errorMessage" = ${errorMessage},
-        "leaseOwner" = NULL,
-        "leaseExpiresAt" = NULL,
-        "heartbeatAt" = NOW(),
-        "completedAt" = NULL
-      WHERE "id" = ${operationId}::uuid
-        AND "status" = 'Running'::"OperationStatus"
-        AND "leaseOwner" = ${workerId}
-        AND "leaseExpiresAt" > NOW()
-      RETURNING *
+      WITH current_operation AS MATERIALIZED (
+        SELECT *
+        FROM "Operation"
+        WHERE "id" = ${operationId}::uuid
+          AND "status" = 'Running'::"OperationStatus"
+          AND "leaseOwner" = ${workerId}
+          AND "leaseExpiresAt" > NOW()
+        FOR UPDATE
+      ), deployment_state AS MATERIALIZED (
+        SELECT deployment.id, deployment."leaseOwner", deployment."leaseExpiresAt"
+        FROM "AppGroupDeployment" deployment
+        JOIN current_operation current
+          ON current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND current."resourceType" = 'AppGroupDeployment'
+          AND current."resourceId" = deployment.id
+        FOR UPDATE OF deployment
+      ), released_deployment AS (
+        UPDATE "AppGroupDeployment" deployment
+        SET "leaseOwner" = NULL, "leaseExpiresAt" = NULL, "heartbeatAt" = NULL
+        FROM current_operation current
+        WHERE current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND current."resourceType" = 'AppGroupDeployment'
+          AND current."resourceId" = current."id"
+          AND deployment.id = current."resourceId"
+          AND deployment."leaseOwner" = current."leaseOwner"
+          AND deployment.status IN ('Deploying','RollingBack')
+        RETURNING deployment.id
+      ), scheduled AS (
+        UPDATE "Operation" operation
+        SET
+          "status" = 'Pending'::"OperationStatus",
+          "nextAttemptAt" = CASE
+            WHEN ${errorCode} = 'DeploymentLeaseActive'
+              AND EXISTS (
+                SELECT 1 FROM deployment_state state
+                WHERE state."leaseOwner" IS NOT NULL
+                  AND state."leaseOwner" <> current."leaseOwner"
+                  AND (state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > NOW())
+              )
+            THEN GREATEST(
+              ${nextAttemptAt},
+              COALESCE(
+                (SELECT state."leaseExpiresAt" FROM deployment_state state
+                 WHERE state."leaseOwner" IS NOT NULL
+                   AND state."leaseOwner" <> current."leaseOwner"
+                   AND state."leaseExpiresAt" > NOW()
+                 LIMIT 1),
+                NOW() + INTERVAL '5 minutes'
+              )
+            )
+            ELSE ${nextAttemptAt}
+          END,
+          "attempt" = CASE
+            WHEN ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive')
+              THEN GREATEST(operation."attempt" - 1, 0)
+            ELSE operation."attempt"
+          END,
+          "errorCode" = ${errorCode},
+          "errorMessage" = ${errorMessage},
+          "leaseOwner" = NULL,
+          "leaseExpiresAt" = NULL,
+          "heartbeatAt" = NOW(),
+          "completedAt" = NULL
+        FROM current_operation current
+        WHERE operation."id" = current."id"
+          AND operation."status" = 'Running'::"OperationStatus"
+          AND operation."leaseOwner" = ${workerId}
+          AND operation."leaseExpiresAt" > NOW()
+          AND (
+            current."type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+            OR EXISTS (SELECT 1 FROM released_deployment)
+            OR (
+              ${errorCode} = 'DeploymentLeaseActive'
+              AND EXISTS (
+                SELECT 1 FROM deployment_state state
+                WHERE state."leaseOwner" IS NOT NULL
+                  AND state."leaseOwner" <> current."leaseOwner"
+                  AND (state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > NOW())
+              )
+            )
+          )
+        RETURNING operation.*
+      )
+      SELECT * FROM scheduled
     `);
     return rows[0] ?? null;
   }

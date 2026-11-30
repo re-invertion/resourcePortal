@@ -18,6 +18,11 @@ Success requires both rows RolledBack/Completed, the original successful target 
 ## Incident evidence
 For #539, the affected operation/deployment UUID is 7d7cfe50-2441-4877-bfe8-e4a962d483e9 and the reported target is v145. These identifiers are incident references, not defaults. Confirm tenant and runtime evidence through supported read-only tools before attempting any action. The original cause of the census timeout remains unconfirmed.
 
+## Retry lease handling
+- When a retryable deployment failure is caused by `DeploymentRuntimeBusy`, scheduling the Operation retry and releasing its matching `AppGroupDeployment` lease happen in one SQL statement. Only a deployment lease with the same current worker owner can be released; status and phase remain unchanged. The transient contention attempt is restored so it does not consume the retry budget.
+- When `DeploymentLeaseActive` belongs to another worker, preserve that lease and defer the Operation until the mirrored lease expiry. Restore the claim attempt. Both `claimNext` and exhausted-operation finalization skip deployment operations while any live mirrored lease remains, so waiting does not consume attempts or prematurely fail the Operation.
+- A stale/expired Operation owner cannot release either lease. Do not manually clear a foreign owner or null-expiry lease; verify worker/runtime state and use the supported recovery procedure.
+
 ## Regression evidence and replay
 The manual VM108 smoke fixture is `test/deployment-recovery-swarm/vm108-smoke.cjs`. It is intentionally restricted to the isolated rp-sandbox single-node Swarm and a separate empty rp539vN database on the rp539-db-live test container. It requires the API compiled at /work, the sandbox Docker CLI/socket and explicit RP539_SANDBOX_FIXTURE=isolated-vm108. Provision the fixture stack rp_53900000_0000_4000_8000_000000000010 with a single alpine:3.20 web service, sleep command, NVIDIA_VISIBLE_DEVICES=void, 0.1 CPU and 16 MiB memory before running. Never run this fixture against existing application data or an actual incident. Clean up only the fixture stack and fixture database/container.
 
@@ -25,3 +30,7 @@ VM108 evidence on 2026-11-30: exhausted mirrored Operation, active lease denial,
 
 ## Candidate validation (2026-11-30)
 Full API regression: 2016 passed, one skipped, zero failures; 301 files passed and one skipped. Focused fencing and rollback tests: 57/57. Operations HTTP/service tests: 6/6. Fastfix planner: 100/100; test catalog and matrix validation, fixture syntax, diff whitespace and VM108 API build passed. Full local monorepo lint hit the Workspace memory limit (exit 134), and the remaining local pipeline was cancelled after the API regression to avoid further resource exhaustion. Full CI lint/test/build, installer and CLI checks, independent security review and the required isolated automatic release rollback gate remain mandatory before Merge Queue. This candidate is not a production deployment authorization.
+
+
+## P1 follow-up validation (2026-11-30)
+The mirrored lease retry fix was built on VM108, then executed against the isolated PostgreSQL database `rp539v4` using the compiled OperationsRepository. Result: PASS. The integration verified matching-lease release, attempt restoration for `DeploymentRuntimeBusy`, deferral without clearing another worker lease for `DeploymentLeaseActive`, claim/exhaustion suppression while the foreign lease remains live, and stale-owner denial. The focused API regression set passed 92/92 tests; all 18 API TypeScript files changed in the original PR plus the two follow-up files passed targeted ESLint. The complete API build passed. Full API lint remains too large for the 2 GiB local Workspace limit; CI must validate it on the runner.

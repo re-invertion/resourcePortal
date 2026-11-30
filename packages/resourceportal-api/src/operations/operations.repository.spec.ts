@@ -49,6 +49,7 @@ type RepositoryLike = {
   createOperation: (input: CreateInput) => Promise<OperationRow>;
   failExhaustedOperations: () => Promise<OperationRow[]>;
   claimNext: (workerId: string, leaseSeconds: number) => Promise<OperationRow | null>;
+  scheduleRetry: (operationId: string, workerId: string, nextAttemptAt: Date, errorCode: string, errorMessage: string) => Promise<OperationRow | null>;
 };
 
 type RepositoryModule = {
@@ -206,6 +207,60 @@ describe("Stage 16 OperationsRepository", () => {
     expect(text).toContain(`"status" = 'Pending'`);
   });
 
+  it("atomically releases only the matching deployment lease when scheduling a transient retry", async () => {
+    const { OperationsRepository } = await loadRepositoryModule();
+    const pending: OperationRow = {
+      ...operationRow,
+      type: "APP_GROUP_DEPLOY",
+      resourceType: "AppGroupDeployment",
+      resourceId: operationRow.id,
+      status: "Pending",
+      attempt: 0,
+      errorCode: "DeploymentRuntimeBusy",
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    };
+    const queryRaw = vi.fn().mockResolvedValue([pending]);
+    const repository = new OperationsRepository({ $queryRaw: queryRaw } as unknown as PrismaService);
+    const result = await repository.scheduleRetry(
+      operationRow.id, "worker-token", new Date("2026-08-31T12:01:00Z"),
+      "DeploymentRuntimeBusy", "runtime mutation is busy",
+    );
+    expect(result).toEqual(pending);
+    const sql = (queryRaw.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
+    expect(sql).toContain("WITH current_operation AS MATERIALIZED");
+    expect(sql).toContain('UPDATE "AppGroupDeployment" deployment');
+    expect(sql).toContain('current."resourceId" = deployment.id');
+    expect(sql).toContain('deployment.id = current."resourceId"');
+    expect(sql).toContain('deployment."leaseOwner" = current."leaseOwner"');
+    expect(sql).toContain("EXISTS (SELECT 1 FROM released_deployment)");
+    expect(sql).toContain('GREATEST(operation."attempt" - 1, 0)');
+    expect(sql).toContain("DeploymentRuntimeBusy");
+    expect(sql).toContain("DeploymentLeaseActive");
+    expect(sql).toContain('state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > NOW()');
+    expect(sql).toContain("NOW() + INTERVAL '5 minutes'");
+  });
+
+  it("defers deployment claims and exhaustion while another live mirrored lease exists", async () => {
+    const { OperationsRepository } = await loadRepositoryModule();
+    const queryRaw = vi.fn().mockResolvedValue([]);
+    const repository = new OperationsRepository({ $queryRaw: queryRaw } as unknown as PrismaService);
+    await repository.claimNext("worker-a", 300);
+    let sql = (queryRaw.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
+    expect(sql).toContain('FROM "AppGroupDeployment" deployment');
+    expect(sql).toContain('deployment.id = operation."resourceId"');
+    expect(sql).toContain('deployment."leaseExpiresAt" > NOW()');
+    expect(sql).toContain("NOT EXISTS");
+
+    const exhaustedQuery = vi.fn().mockResolvedValue([]);
+    const exhaustedRepository = new OperationsRepository({ $queryRaw: exhaustedQuery } as unknown as PrismaService);
+    await exhaustedRepository.failExhaustedOperations();
+    sql = (exhaustedQuery.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
+    expect(sql).toContain('FROM "AppGroupDeployment" deployment');
+    expect(sql).toContain('deployment."leaseOwner" IS NOT NULL');
+    expect(sql).toContain("NOT EXISTS");
+  });
+
   it("claim query refuses work whose execution-attempt budget is exhausted", async () => {
     const { OperationsRepository } = await loadRepositoryModule();
     const queryRaw = vi.fn().mockResolvedValue([]);
@@ -214,7 +269,7 @@ describe("Stage 16 OperationsRepository", () => {
     await repository.claimNext("worker-a", 300);
 
     const sql = queryRaw.mock.calls[0][0] as { strings?: readonly string[] };
-    expect(sql.strings?.join(" ")).toContain('"attempt" < "maxAttempts"');
+    expect(sql.strings?.join(" ")).toContain('operation."attempt" < operation."maxAttempts"');
   });
 
 });
