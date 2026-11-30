@@ -636,6 +636,78 @@ describe("#539 orphan rollback reconciliation", () => {
     expect(f.tx.operationEvent.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ event: "OrphanRestorationMutationBoundary" }) as unknown }));
     expect(f.updateOperation).not.toHaveBeenCalled();
   });
+  it("F02 waits for old tasks to settle after a single detached restore", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ restore: true });
+      f.census.mockResolvedValueOnce({ success: false, reason: "PreviousOrNonRunningTask:old-task" })
+        .mockResolvedValueOnce({ success: true })
+        .mockResolvedValueOnce({ success: false, reason: "TaskCountMismatch:rp_app_group_1_api" });
+      const result = f.recovery.reconcileOrphanedRollback(f.operation, 60);
+      const assertion = expect(result).resolves.toMatchObject({ status: "RolledBack" });
+      await vi.advanceTimersByTimeAsync(3_000);
+      await assertion;
+      expect(f.apply).toHaveBeenCalledOnce();
+      expect(f.census).toHaveBeenCalledTimes(6);
+      expect(f.updateDeployment).toHaveBeenCalledOnce();
+      expect(f.updateOperation).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("F02 bounds the wait and never replays a detached restore", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ restore: true });
+      f.census.mockResolvedValue({ success: false, reason: "PreviousOrNonRunningTask:old-task" });
+      const result = f.recovery.reconcileOrphanedRollback(f.operation, 4);
+      const assertion = expect(result).rejects.toMatchObject({ code: "OrphanRestorationOutcomeUnknown", retryable: false });
+      await vi.advanceTimersByTimeAsync(4_000);
+      await assertion;
+      expect(f.apply).toHaveBeenCalledOnce();
+      expect(f.census).toHaveBeenCalledTimes(3);
+      expect(f.updateDeployment).not.toHaveBeenCalled();
+      expect(f.updateOperation).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("F02 rejects loss of lease during convergence without another census", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ restore: true });
+      f.census.mockImplementationOnce(() => {
+        setTimeout(() => f.tx.operation.findFirst.mockResolvedValue(null), 500);
+        return Promise.resolve({ success: false, reason: "PreviousOrNonRunningTask:old-task" });
+      });
+      const result = f.recovery.reconcileOrphanedRollback(f.operation, 60);
+      const assertion = expect(result).rejects.toMatchObject({ code: "RollbackReconciliationLeaseLost", retryable: false });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await assertion;
+      expect(f.apply).toHaveBeenCalledOnce();
+      expect(f.census).toHaveBeenCalledOnce();
+      expect(f.updateDeployment).not.toHaveBeenCalled();
+      expect(f.updateOperation).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("F02 fails closed immediately for unavailable node evidence", async () => {
+    const f = fixture({ restore: true });
+    f.census.mockResolvedValueOnce({ success: false, reason: "NodeListUnavailable" });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toMatchObject({ code: "OrphanRestorationOutcomeUnknown", retryable: false });
+    expect(f.apply).toHaveBeenCalledOnce();
+    expect(f.census).toHaveBeenCalledOnce();
+    expect(f.updateDeployment).not.toHaveBeenCalled();
+    expect(f.updateOperation).not.toHaveBeenCalled();
+  });
+
+  it("F02 inspection-only does not wait or apply on a transient rollout", async () => {
+    const f = fixture();
+    f.census.mockResolvedValueOnce({ success: false, reason: "PreviousOrNonRunningTask:old-task" });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toThrow("PreviousOrNonRunningTask:old-task");
+    expect(f.apply).not.toHaveBeenCalled();
+    expect(f.census).toHaveBeenCalledOnce();
+    expect(f.updateDeployment).not.toHaveBeenCalled();
+  });
+
   it("never replays a restoration request with a durable mutation boundary", async () => {
     const f = fixture({ restore: true, priorMutation: true });
     await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toThrow("OrphanRestorationOutcomeUnknown");

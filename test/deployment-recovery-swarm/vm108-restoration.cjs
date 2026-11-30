@@ -59,7 +59,7 @@ const execution=new DeploymentExecutionService(prisma,undefined,
  }},undefined,{withScopedLogin:async(_targets,fn)=>{const applied=await fn('/tmp/fixture-unused');if(afterApply)await afterApply();return {auth:{success:true},result:applied}}},
  undefined,undefined,undefined,undefined,undefined);
 const rollout={verifyStackTaskCensus:async (_stack,expected)=>{
- if(censusHook)await censusHook();
+ if(censusHook){const observation=await censusHook();if(observation)return observation;}
  return live.length===expected.length&&expected.every(e=>live.some(row=>row.name===e.name&&row.image===e.image))?{success:true}:{success:false,reason:'SimulatedTaskMismatch'};
 }};
 const recovery=new DeploymentRecoveryService(prisma,execution,rollout,runtime);
@@ -119,7 +119,12 @@ async function requestRestore(f,key,intent){
  assert.match((await worker.processNext('worker',60)).errorCode,/RollbackRuntime/);
  assert.equal(applyCalls,0);
  await requestRestore(later,'restore-prior');
- const restored=await worker.processNext('worker',60);
+ let convergenceChecks=0;
+ censusHook=async()=>++convergenceChecks<=2?{success:false,reason:'PreviousOrNonRunningTask:old-task'}:undefined;
+ let restored;
+ try{restored=await worker.processNext('worker',60)}finally{censusHook=null}
+ assert.equal(convergenceChecks,5);
+ console.log('PASS F02 guarded convergence: two transient old-task censuses, three strict successful censuses, one apply');
  assert.equal(restored.status,'RolledBack');assert.equal(restored.result.restorationAuthorized,true);
  assert.equal(applyCalls,1);assert.equal(live[0].image,historical);
  assert.equal((await state(later))[2].currentDeploymentVersion,1);

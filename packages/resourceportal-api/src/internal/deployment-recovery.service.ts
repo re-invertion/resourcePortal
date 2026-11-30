@@ -419,8 +419,10 @@ export class DeploymentRecoveryService {
       // service and task census, without promoting runtime evidence to authority.
       const inspect = async () => {
         const observed = await this.stackRuntime.inspectStackServices(stackName, { requireImmutableImage: true, deadline });
-        if (!observed || observed.length !== expected.length ||
-            deriveAppGroupDriftStatus(expected, observed) !== "InSync") return reject("RollbackRuntimeUnverified");
+        if (!observed) return reject("RollbackRuntimeUnverified");
+        if (observed.length !== expected.length ||
+            deriveAppGroupDriftStatus(expected, observed) !== "InSync")
+          return reject(restoration ? "RollbackRuntimeChanged" : "RollbackRuntimeUnverified");
         return expected.map(service => {
           const actual = observed.find(row => row.name === service.name);
           if (!actual || actual.runningReplicas !== service.desiredReplicas ||
@@ -435,13 +437,50 @@ export class DeploymentRecoveryService {
         const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS "locked"`;
         if (!rows[0]?.locked) return reject("DeploymentRuntimeBusy");
         await assertRuntimeQueueDrained(tx, deployment.appGroupId);
-        const before = await inspect();
-        const census = await this.stackRollout.verifyStackTaskCensus(stackName, before, deadline);
-        if (!census.success) return reject(census.reason);
-        const after = await inspect();
-        if (after.some((row, i) => row.image !== before[i].image)) return reject("RollbackRuntimeChanged");
-        const confirmed = await this.stackRollout.verifyStackTaskCensus(stackName, after, deadline);
-        if (!confirmed.success) return reject(confirmed.reason);
+        // Detached stack deploy may return while a previous task is still
+        // terminating. Wait only for observable rollout transitions, never
+        // repeat the apply. Keep the per-group fence, but do not hold capacity
+        // or lease row locks across Docker reads or the poll delay.
+        const assertObservationAuthority = async () => {
+          assertDeploymentExecutionNotAborted();
+          if (Date.now() >= deadline) return reject("OrphanRestorationConvergenceTimeout");
+          await tx.$queryRaw`SELECT 1`;
+          await assertRestoreAuthority(target);
+          await tx.$queryRaw`SELECT 1`;
+          assertDeploymentExecutionNotAborted();
+          if (Date.now() >= deadline) return reject("OrphanRestorationConvergenceTimeout");
+        };
+        const transient = (reason: string) =>
+          reason === "RollbackRuntimeChanged" || reason === "RollbackRuntimeImageOrReplicasMismatch" ||
+          /^(PreviousOrNonRunningTask|TaskCountMismatch|TaskImageMismatch|TaskResourceMismatch|UnexpectedLiveService):/.test(reason);
+        let consecutiveProofs = 0;
+        while (consecutiveProofs < 2) {
+          if (restoration) await assertObservationAuthority();
+          let reason: string | null = null;
+          try {
+            const observed = await inspect();
+            const census = await this.stackRollout.verifyStackTaskCensus(stackName, observed, deadline);
+            if (!census.success) reason = census.reason;
+          } catch (error) {
+            // Only our explicit observation-mismatch exceptions can be
+            // retried. DB, lease, malformed/unavailable observations and
+            // other exceptions still fail closed immediately.
+            if (!(error instanceof ConflictException) || !restoration ||
+                !("code" in error) || typeof error.code !== "string" ||
+                !transient(error.code)) throw error;
+            reason = error.code;
+          }
+          if (restoration) await assertObservationAuthority();
+          if (reason === null) {
+            consecutiveProofs++;
+            continue;
+          }
+          if (!restoration || !transient(reason)) return reject(reason);
+          consecutiveProofs = 0;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return reject("OrphanRestorationConvergenceTimeout");
+          await new Promise<void>(resolve => setTimeout(resolve, Math.min(1_000, remaining)));
+        }
         // Serialize accounting and dedicated GPU ownership changes with finalization.
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('resourceportal:capacity:swarm', 0)) IS NULL`;
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL`;
@@ -487,7 +526,7 @@ export class DeploymentRecoveryService {
         // intent; capacity then accounts the historical deployed replica count
         // even before the runtime observer refreshes its cached counts.
         const now = await databaseNow(tx);
-        if (!live.leaseExpiresAt || live.leaseExpiresAt <= now ||
+        if (Date.now() >= deadline || !live.leaseExpiresAt || live.leaseExpiresAt <= now ||
             !current.leaseExpiresAt || current.leaseExpiresAt <= now)
           return reject("RollbackReconciliationLeaseLost");
         const result = { deploymentId: id, version: deployment.version, deploymentStatus: "RolledBack",
@@ -525,7 +564,7 @@ export class DeploymentRecoveryService {
           correlationId: deployment.correlationId, changes: { ...result, requestedBy: marker.requestedBy! } } });
         const finishedAt = await databaseNow(tx);
         assertDeploymentExecutionNotAborted();
-        if (live.leaseExpiresAt <= finishedAt || current.leaseExpiresAt <= finishedAt)
+        if (Date.now() >= deadline || live.leaseExpiresAt <= finishedAt || current.leaseExpiresAt <= finishedAt)
           return reject("RollbackReconciliationLeaseLost");
         return mapAppGroupDeployment(next);
       }, { timeout: 240_000 });
