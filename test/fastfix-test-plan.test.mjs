@@ -1281,3 +1281,13 @@ test("SEC-04 Login V2 evidence is mandatory regardless of change classification"
     ["package-lock.json"],
   ]) assert.equal(selectProfiles(paths).loginV2Required, true, paths.join(","));
 });
+
+test("issue #539 atomic artifact generation regression is selected without weakening fail-closed classification", () => {
+  const path = "packages/resourceportal-api/src/internal/deployment-artifact-generation.spec.ts";
+  const plan = selectProfiles([path]);
+  assert.ok(plan.profiles.includes("recovery-safety"));
+  assert.ok(plan.profiles.includes("deployment-rollout"));
+  assert.ok(commandsForProfiles(plan.profiles).some(command =>
+    command.includes("src/internal/deployment-artifact-generation.spec.ts")));
+  assert.throws(() => selectProfiles(["packages/resourceportal-api/src/internal/deployment-artifact-generation-unreviewed.spec.ts"]), /unclassified changes/);
+});

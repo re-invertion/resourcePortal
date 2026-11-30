@@ -57,7 +57,7 @@ const commands = {
     ["node", "--check", "test/deployment-recovery-swarm/vm108-lease-expiry.cjs"],
     ["node", "--check", "test/deployment-recovery-swarm/vm108-protocol.cjs"],
     ["node", "--check", "test/deployment-recovery-swarm/vm108-dual-lease.cjs"],
-    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/internal/stack-artifact-fencing.spec.ts", "src/internal/explicit-rollback-completion.spec.ts"],
+    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/internal/stack-artifact-fencing.spec.ts", "src/internal/explicit-rollback-completion.spec.ts", "src/internal/deployment-artifact-generation.spec.ts"],
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts", "src/internal/stage6-worker-recovery.spec.ts"],
   ],
   "cross-node-storage": [
@@ -306,6 +306,7 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/internal\/nvidia-gpu-(?:rollout-cleanup|release-admission|rollback-ownership|detach-proof|release-transfer)\.spec\.ts$/, ["gpu-security", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-rollout\.service\.ts$/, ["gpu-security", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/explicit-rollback-completion\.spec\.ts$/, ["gpu-security", "deployment-rollout"]],
+  [/^packages\/resourceportal-api\/src\/internal\/deployment-artifact-generation\.spec\.ts$/, ["recovery-safety", "deployment-rollout"]],
 
   [/^packages\/resourceportal-api\/src\/platform-infrastructure\/(?:nvidia-gpu-|swarm-gpu-node-probe-router)/, ["gpu-security", "platform-release"]],
   // GPU recovery touches worker observation, admin authorization and the
