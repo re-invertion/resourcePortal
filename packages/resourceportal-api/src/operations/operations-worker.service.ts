@@ -101,14 +101,15 @@ export class OperationsWorkerService {
       Math.floor((leaseSeconds * 1_000) / 3),
     );
     const isDeployment = operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK";
+    const fencedRuntime = isDeployment || /^(APP_GROUP|SINGLE_APP)_(START|STOP|RESTART)$/.test(operation.type);
     const controller = new AbortController();
     let renewing = false;
     const heartbeat = setInterval(() => {
       if (renewing || controller.signal.aborted) return;
       renewing = true;
       void this.repository.heartbeat(operation.id, executionOwner, leaseSeconds)
-        .then(renewed => { if (isDeployment && !renewed) controller.abort(); })
-        .catch(() => { if (isDeployment) controller.abort(); })
+        .then(renewed => { if (fencedRuntime && !renewed) controller.abort(); })
+        .catch(() => { if (fencedRuntime) controller.abort(); })
         .finally(() => { renewing = false; });
     }, heartbeatIntervalMs);
 
@@ -116,11 +117,11 @@ export class OperationsWorkerService {
       let execution: OperationExecutionResult;
       try {
         const executor = this.registry.resolve(operation.type);
-        execution = isDeployment
+        execution = fencedRuntime
           ? await withDeploymentExecutionSignal(controller.signal, () => executor.execute(operation))
           : await executor.execute(operation);
       } catch (error: unknown) {
-        if (isDeployment && controller.signal.aborted) return null;
+        if (fencedRuntime && controller.signal.aborted) return null;
         return await this.handleExecutionError(operation, executionOwner, error);
       }
 
@@ -136,7 +137,7 @@ export class OperationsWorkerService {
         return terminal;
       }
 
-      if (isDeployment && controller.signal.aborted) return null;
+      if (fencedRuntime && controller.signal.aborted) return null;
       // This compare-and-set is the authority boundary. A null result means the
       // lease was lost and another Worker may already own/replay the Operation.
       // Never emit a terminal event from the stale execution in that case.
@@ -185,7 +186,7 @@ export class OperationsWorkerService {
     const errorCode = operationErrorCode(error);
     const errorMessage = operationErrorMessage(error);
     // A worker that lost either mirror cannot terminalize the other one.
-    if (errorCode === "DeploymentLeaseLost" || errorCode === "RollbackReconciliationLeaseLost")
+    if (errorCode === "DeploymentLeaseLost" || errorCode === "RollbackReconciliationLeaseLost" || errorCode === "RuntimeLeaseLost")
       return null;
     // A runtime fence or mirrored lease conflict does not execute deployment
     // work. The repository refunds that claim, even on the last budget slot.
@@ -196,7 +197,7 @@ export class OperationsWorkerService {
       (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive");
     const marker = (operation.input as Record<string, unknown> | null)?.rollbackReconciliation as
       { protocol?: string; requestedAt?: string } | undefined;
-    const contentionStart = marker?.protocol === "inspection-v1" && typeof marker.requestedAt === "string"
+    const contentionStart = (marker?.protocol === "inspection-v1" || marker?.protocol === "restore-v1") && typeof marker.requestedAt === "string"
       ? Date.parse(marker.requestedAt)
       : operation.startedAt?.getTime() ?? operation.createdAt.getTime();
     const withinContentionBudget = Number.isFinite(contentionStart) &&

@@ -13,7 +13,7 @@ const actor = { id: "00000000-0000-4000-8000-000000000004", email: "tester@examp
 
 function fixture(existing: string | null) {
   const app = { id: appId, name: "worker", runtimeState: RuntimeState.Running, desiredReplicas: 1, pendingDeletion: false, cpu: new Prisma.Decimal(1), memoryBytes: BigInt(128 * 1024 * 1024) };
-  const $queryRaw = vi.fn().mockResolvedValue(existing ? [{ id: existing }] : []);
+  const $queryRaw = vi.fn().mockResolvedValueOnce([{ locked: true }]).mockResolvedValue(existing ? [{ id: existing }] : []);
   const tx = {
     appGroup: { findFirst: vi.fn().mockResolvedValue({ id: groupId, tenantId, runtimeState: RuntimeState.Running, singleApps: [app] }) },
     appGroupDeployment: { findFirst: vi.fn().mockResolvedValue(null) },
@@ -38,7 +38,7 @@ describe("SingleApp restart idempotency (#365)", () => {
     const { service, createOperationInTransaction, $queryRaw } = fixture("already-queued");
     await expect(service.restartSingleApp(tenantId, groupId, appId, actor)).resolves
       .toMatchObject({ operationId: "already-queued", deduplicated: true });
-    expect($queryRaw).toHaveBeenCalledTimes(1);
+    expect($queryRaw).toHaveBeenCalledTimes(2);
     expect(createOperationInTransaction).not.toHaveBeenCalled();
   });
   it("enqueues a new restart once with no side-effecting automatic replay", async () => {

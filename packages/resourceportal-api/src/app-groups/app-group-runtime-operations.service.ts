@@ -1,3 +1,4 @@
+import { tryLockRuntimeEnqueue } from "../internal/deployment-execution-lease";
 import {
   ConflictException,
   Injectable,
@@ -51,6 +52,7 @@ export class AppGroupRuntimeOperationsService {
   ) {
     await this.assertExternalRuntimeUnblocked(tenantId, appGroupId);
     return this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
       await this.capacity.lockRuntimeMutation(tx);
       const appGroup = await tx.appGroup.findFirst({
         where: { id: appGroupId, tenantId },
@@ -143,6 +145,7 @@ export class AppGroupRuntimeOperationsService {
   ) {
     await this.assertExternalRuntimeUnblocked(tenantId, appGroupId);
     return this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
       await this.capacity.lockRuntimeMutation(tx);
       const appGroup = await tx.appGroup.findFirst({
         where: { id: appGroupId, tenantId },
@@ -223,6 +226,7 @@ export class AppGroupRuntimeOperationsService {
       await this.assertExternalRuntimeUnblocked(tenantId, appGroupId);
     }
     return this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
       await this.capacity.lockRuntimeMutation(tx);
       const appGroup = await tx.appGroup.findFirst({
         where: { id: appGroupId, tenantId },
@@ -296,6 +300,7 @@ export class AppGroupRuntimeOperationsService {
       await this.assertExternalRuntimeUnblocked(tenantId, appGroupId);
     }
     return this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
       await this.capacity.lockRuntimeMutation(tx);
       const appGroup = await tx.appGroup.findFirst({
         where: { id: appGroupId, tenantId },

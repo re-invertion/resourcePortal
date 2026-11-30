@@ -173,10 +173,12 @@ export class StackRuntimeService {
       serviceName: string;
       replicas: number;
     }>,
+    beforeMutation?: () => Promise<void>,
   ) {
     const results: RuntimeResult[] = [];
 
     for (const service of services) {
+      await beforeMutation?.();
       results.push(
         await this.runDocker([
           "service",
@@ -192,10 +194,12 @@ export class StackRuntimeService {
   async restartServices(
     services: Array<{ stackName: string; serviceName: string }>,
     waitForConvergence = false,
+    beforeMutation?: () => Promise<void>,
   ) {
     const results: RuntimeResult[] = [];
 
     for (const service of services) {
+      await beforeMutation?.();
       results.push(
         await this.runDocker([
           "service",
@@ -729,6 +733,65 @@ export class StackRuntimeService {
       normalized.includes("no such service") ||
       normalized.includes("service not found")
     );
+  }
+
+  /**
+   * Resolve a stack's complete service inventory to immutable service IDs.
+   * Only names in the exact authorized snapshots may be touched. Refuse
+   * ambiguous namespaces, unknown services and incomplete observations.
+   */
+  async inspectOwnedOrphanServices(stackName: string, allowedNames: ReadonlySet<string>) {
+    if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return null;
+    const listed = await this.runDocker(["service", "ls", "--no-trunc", "--format", "{{.ID}}|{{.Name}}"]);
+    const labelled = await this.runDocker(["service", "ls", "--no-trunc", "--filter",
+      "label=com.docker.stack.namespace=" + stackName, "--format", "{{.ID}}|{{.Name}}"]);
+    if (listed.exitCode !== 0 || labelled.exitCode !== 0) return null;
+    const parse = (output: string) => {
+      const rows = output.split("\n").filter(Boolean).map(line => {
+        const [id, name, extra] = line.split("|");
+        return { id, name, extra };
+      });
+      if (rows.some(row => !/^[a-z0-9]{20,40}$/.test(row.id) ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(row.name) || row.extra !== undefined) ||
+        new Set(rows.map(row => row.id)).size !== rows.length ||
+        new Set(rows.map(row => row.name)).size !== rows.length) return null;
+      return rows;
+    };
+    const all = parse(listed.stdout);
+    const owned = parse(labelled.stdout);
+    if (!all || !owned) return null;
+    const prefix = all.filter(row => row.name.startsWith(stackName + "_"));
+    if (prefix.length !== owned.length ||
+        owned.some(row => !allowedNames.has(row.name) ||
+          !prefix.some(match => match.id === row.id && match.name === row.name))) return null;
+    for (const row of owned) {
+      if (!await this.verifyOrphanServiceIdentity(row, stackName)) return null;
+    }
+    return owned.map(({ id, name }) => ({ id, name }));
+  }
+
+  private async verifyOrphanServiceIdentity(row: { id: string; name: string }, stackName: string) {
+    const inspected = await this.runDocker(["service", "inspect", row.id, "--format", "{{json .}}"]);
+    if (inspected.exitCode !== 0) return false;
+    try {
+      const spec = JSON.parse(inspected.stdout) as { ID?: unknown; Spec?: { Name?: unknown; Labels?: Record<string, unknown> } };
+      return spec.ID === row.id && spec.Spec?.Name === row.name &&
+        spec.Spec.Labels?.["com.docker.stack.namespace"] === stackName;
+    } catch { return false; }
+  }
+
+  /** Remove only exact proven service IDs, never a stack, network, volume,
+   * secret, config or unknown service. Caller holds the runtime fence. */
+  async removeOwnedOrphanServices(stackName: string, allowedNames: ReadonlySet<string>, beforeMutation: () => Promise<void>) {
+    const rows = await this.inspectOwnedOrphanServices(stackName, allowedNames);
+    if (!rows) return false;
+    for (const row of rows) {
+      if (!await this.verifyOrphanServiceIdentity(row, stackName)) return false;
+      await beforeMutation();
+      const removed = await this.runDocker(["service", "rm", row.id]);
+      if (removed.exitCode !== 0) return false;
+    }
+    return true;
   }
 
   /** Read-only absence proof. A failed stack-services lookup is NOT proof

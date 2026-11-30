@@ -101,3 +101,24 @@ export async function finalizeDeploymentMirror(
   } });
   await assertExecutionLeaseCurrent(tx, lease);
 }
+
+/** API enqueue takes the same fence as workers before any capacity lock.
+ * A queued command must not enter the group during inspection/finalization. */
+export async function tryLockRuntimeEnqueue(tx: Prisma.TransactionClient, appGroupId: string) {
+  const key = "resourceportal:deployment-runtime:" + appGroupId;
+  const [row] = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS "locked"`;
+  if (!row?.locked) throw new ConflictException({ code: "AppGroupBusy", message: "AppGroup runtime fence is busy" });
+}
+
+export async function findQueuedGroupRuntimeOperations(tx: Prisma.TransactionClient, appGroupId: string) {
+  return tx.operation.findMany({
+    where: {
+      type: { in: ["APP_GROUP_START", "APP_GROUP_STOP", "APP_GROUP_RESTART",
+        "SINGLE_APP_START", "SINGLE_APP_STOP", "SINGLE_APP_RESTART", "APP_GROUP_DELETE"] },
+      status: { in: ["Pending", "Running"] },
+      OR: [{ resourceType: "AppGroup", resourceId: appGroupId },
+        { input: { path: ["appGroupId"], equals: appGroupId } }],
+    },
+    select: { id: true }, take: 1,
+  });
+}

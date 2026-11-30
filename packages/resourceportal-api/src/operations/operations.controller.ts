@@ -53,6 +53,18 @@ export class OperationsController {
     return this.operations.reconcileRollback(tenantId, operationId, key, actor);
   }
 
+  @RequirePermissions("operation.retry", "appgroup.deploy", "appgroup.runtime.manage")
+  @Post(":operationId/restore-orphan-runtime")
+  @HttpCode(HttpStatus.ACCEPTED)
+  restoreOrphanRuntime(
+    @Param("tenantId", ParseUUIDPipe) tenantId: string,
+    @Param("operationId", ParseUUIDPipe) operationId: string,
+    @Headers("idempotency-key") key: string | undefined,
+    @CurrentUser() actor: AuthenticatedUser,
+  ) {
+    return this.operations.restoreOrphanRuntime(tenantId, operationId, key, actor);
+  }
+
   @RequirePermissions("operation.retry")
   @Post(":operationId/retry")
   @HttpCode(HttpStatus.ACCEPTED)

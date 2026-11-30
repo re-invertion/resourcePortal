@@ -47,6 +47,8 @@ const allowedRawSqlFiles = new Set([
   "operations/deployment-operation-adapter.service.ts",
   // Global GPU reservation lock: release only after every Swarm node is clean.
   "operations/executors/app-group-delete-operation.executor.ts",
+  // Shared per-group runtime advisory fence for queued start/stop/restart.
+  "operations/executors/runtime-operation.executor.ts",
   // SKIP LOCKED claim/lease CAS and idempotent Operation state transitions.
   "operations/operations.repository.ts",
   // BillingAccount FOR UPDATE protects ResourceBot reservation and settlement races.

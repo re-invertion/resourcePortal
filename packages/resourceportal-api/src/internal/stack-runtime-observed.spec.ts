@@ -201,3 +201,31 @@ describe("SEC-08 service absence evidence", () => {
     await expect(service().verifyStackServicesAbsent("rp_stack")).resolves.toBe(false);
   });
 });
+
+describe("SEC-08 scoped cleanup and SEC-09 runtime fencing", () => {
+  beforeEach(() => spawnMock.mockReset());
+  const id = "abcde12345abcde12345abcde";
+  const name = "rp_stack_web";
+  const inventory = id + "|" + name;
+  const spec = JSON.stringify({ ID: id, Spec: { Name: name, Labels: { "com.docker.stack.namespace": "rp_stack" } } });
+  it("rechecks authority after inspecting the exact service ID before cleanup", async () => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(spec))
+      .mockImplementationOnce(() => dockerProcess(spec));
+    const guard = vi.fn<() => Promise<void>>().mockRejectedValue(new Error("lease lost"));
+    await expect(service().removeOwnedOrphanServices("rp_stack", new Set([name]), guard)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledTimes(4);
+    expect(guard).toHaveBeenCalledOnce();
+  });
+  it("checks authority before every scale mutation, not just the first one", async () => {
+    spawnMock.mockImplementationOnce(() => dockerProcess());
+    const guard = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("lease lost"));
+    await expect(service().scaleServices([
+      { stackName: "rp_stack", serviceName: "web", replicas: 0 },
+      { stackName: "rp_stack", serviceName: "api", replicas: 0 },
+    ], guard)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledOnce();
+    expect(guard).toHaveBeenCalledTimes(2);
+  });
+});

@@ -47,12 +47,13 @@ describe("#539 reconciliation HTTP permission boundary", () => {
     const operationId = "33333333-3333-4333-8333-333333333333";
     let permissions: string[] = [];
     const reconcile = vi.fn().mockResolvedValue({ status: "Pending" });
+    const restore = vi.fn().mockResolvedValue({ status: "RollingBack" });
     // Vitest does not emit constructor metadata; production Nest compilation does.
     Reflect.defineMetadata("design:paramtypes", [OperationsService], OperationsController);
     const moduleRef = await Test.createTestingModule({
       controllers: [OperationsController],
       providers: [
-        { provide: OperationsService, useValue: { reconcileRollback: reconcile } },
+        { provide: OperationsService, useValue: { reconcileRollback: reconcile, restoreOrphanRuntime: restore } },
         { provide: APP_GUARD, useValue: { canActivate: (context: ExecutionContext) => {
           const request = context.switchToHttp().getRequest<FastifyRequest>();
           request.user = actor;
@@ -74,6 +75,16 @@ describe("#539 reconciliation HTTP permission boundary", () => {
       permissions = ["operation.retry", "appgroup.deploy"];
       expect((await app.inject(request)).statusCode).toBe(202);
       expect(reconcile).toHaveBeenCalledExactlyOnceWith(tenantId, operationId, "test-key", actor);
+      const restoreRequest = { ...request, url: `/tenants/${tenantId}/operations/${operationId}/restore-orphan-runtime` };
+      expect((await app.inject(restoreRequest)).statusCode).toBe(403);
+      for (const granted of [["operation.retry", "appgroup.runtime.manage"], ["appgroup.deploy", "appgroup.runtime.manage"]]) {
+        permissions = granted;
+        expect((await app.inject(restoreRequest)).statusCode).toBe(403);
+      }
+      expect(restore).not.toHaveBeenCalled();
+      permissions = ["operation.retry", "appgroup.deploy", "appgroup.runtime.manage"];
+      expect((await app.inject(restoreRequest)).statusCode).toBe(202);
+      expect(restore).toHaveBeenCalledExactlyOnceWith(tenantId, operationId, "test-key", actor);
     } finally { await app.close(); }
   });
 });

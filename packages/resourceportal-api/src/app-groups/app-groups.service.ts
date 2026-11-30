@@ -1,3 +1,4 @@
+import { findQueuedGroupRuntimeOperations, tryLockRuntimeEnqueue } from "../internal/deployment-execution-lease";
 import {
   BadRequestException,
   ConflictException,
@@ -403,6 +404,7 @@ export class AppGroupsService {
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
       await this.assertNoActiveDeployment(tx, appGroupId);
 
       await tx.singleApp.updateMany({
@@ -533,12 +535,11 @@ export class AppGroupsService {
   ) {
     const normalizedIdempotencyKey =
       this.normalizeIdempotencyKey(idempotencyKey);
-    const draft = await this.getDeployableDraft(tenantId, appGroupId);
-    this.assertDraftCanBeDeployed(draft, dto.force ?? false);
-
-    const stackConfig = this.buildStackConfigSnapshot(draft, dto.note);
-
     const deployment = await this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
+      const draft = await this.getDeployableDraft(tenantId, appGroupId, tx);
+      this.assertDraftCanBeDeployed(draft, dto.force ?? false);
+      const stackConfig = this.buildStackConfigSnapshot(draft, dto.note);
       const existingDeployment = await this.findIdempotentDeployment(
         tx,
         appGroupId,
@@ -549,6 +550,8 @@ export class AppGroupsService {
         return existingDeployment;
       }
 
+      if ((await findQueuedGroupRuntimeOperations(tx, appGroupId)).length)
+        throw new ConflictException("AppGroup has queued or running runtime operations");
       const activeDeployment = await this.findActiveDeployment(tx, appGroupId);
 
       if (activeDeployment) {
@@ -635,6 +638,7 @@ export class AppGroupsService {
     await this.ensureAppGroupBelongsToTenant(tenantId, appGroupId);
 
     const deployment = await this.prisma.$transaction(async (tx) => {
+      await tryLockRuntimeEnqueue(tx, appGroupId);
       const existingDeployment = await this.findIdempotentDeployment(
         tx,
         appGroupId,
@@ -661,6 +665,8 @@ export class AppGroupsService {
         throw new ConflictException("Deployment has no stack config");
       }
 
+      if ((await findQueuedGroupRuntimeOperations(tx, appGroupId)).length)
+        throw new ConflictException("AppGroup has queued or running runtime operations");
       const activeDeployment = await this.findActiveDeployment(tx, appGroupId);
 
       if (activeDeployment) {
@@ -2384,8 +2390,8 @@ export class AppGroupsService {
     return endpoint;
   }
 
-  private async getDeployableDraft(tenantId: string, appGroupId: string) {
-    const appGroup = await this.prisma.appGroup.findFirst({
+  private async getDeployableDraft(tenantId: string, appGroupId: string, client: Prisma.TransactionClient = this.prisma) {
+    const appGroup = await client.appGroup.findFirst({
       where: { id: appGroupId, tenantId },
       include: {
         singleApps: {

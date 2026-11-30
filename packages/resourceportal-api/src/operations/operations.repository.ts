@@ -145,7 +145,7 @@ export class OperationsRepository {
           )
           OR (
             "status" = 'RollingBack'::"OperationStatus"
-            AND "input"->'rollbackReconciliation'->>'protocol' = 'inspection-v1'
+            AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')
             AND "nextAttemptAt" <= NOW()
             AND (("leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL)
                  OR "leaseExpiresAt" <= NOW())
@@ -181,7 +181,7 @@ export class OperationsRepository {
             )
             OR (
               operation."status" = 'RollingBack'::"OperationStatus"
-              AND operation."input"->'rollbackReconciliation'->>'protocol' = 'inspection-v1'
+              AND operation."input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')
               AND operation."nextAttemptAt" <= NOW()
               AND ((operation."leaseOwner" IS NULL AND operation."leaseExpiresAt" IS NULL)
                    OR operation."leaseExpiresAt" <= NOW())
@@ -207,7 +207,7 @@ export class OperationsRepository {
         "status" = CASE WHEN operation."status" = 'RollingBack'::"OperationStatus"
           THEN 'RollingBack'::"OperationStatus" ELSE 'Running'::"OperationStatus" END,
         "attempt" = operation."attempt" + 1,
-        "leaseOwner" = CASE WHEN operation."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+        "leaseOwner" = CASE WHEN operation."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK','APP_GROUP_START','APP_GROUP_STOP','APP_GROUP_RESTART','SINGLE_APP_START','SINGLE_APP_STOP','SINGLE_APP_RESTART')
           THEN ${workerId + ":" + randomUUID()} ELSE ${workerId} END,
         "leaseExpiresAt" = NOW() + (${safeLeaseSeconds} * INTERVAL '1 second'),
         "heartbeatAt" = NOW(),
@@ -236,7 +236,7 @@ export class OperationsRepository {
       WITH locked_operation AS MATERIALIZED (
         SELECT * FROM "Operation"
         WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
-          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' = 'inspection-v1'))
+          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
       ), locked_deployment AS MATERIALIZED (
@@ -326,7 +326,7 @@ export class OperationsRepository {
       WITH locked_operation AS MATERIALIZED (
         SELECT id, "leaseExpiresAt" FROM "Operation"
         WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
-          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' = 'inspection-v1'))
+          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
       ), checked AS MATERIALIZED (
@@ -364,7 +364,7 @@ export class OperationsRepository {
         FROM "Operation"
         WHERE "id" = ${operationId}::uuid
           AND ("status" = 'Running'::"OperationStatus" OR
-               ("status" = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' = 'inspection-v1'))
+               ("status" = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
       ), deployment_state AS MATERIALIZED (
@@ -467,7 +467,7 @@ export class OperationsRepository {
   }
 
   /** Exact-ID, inspection-only recovery. The normal deployment retry remains forbidden. */
-  async requestRollbackReconciliation(tenantId: string, operationId: string, key: string, actor: AuthenticatedUser) {
+  async requestRollbackReconciliation(tenantId: string, operationId: string, key: string, actor: AuthenticatedUser, restore = false) {
     return this.prisma.$transaction(async tx => {
       // Serialize all requests with claim/finalization of this exact Operation.
       const rows = await tx.$queryRaw<OperationRecord[]>(Prisma.sql`
@@ -494,9 +494,15 @@ export class OperationsRepository {
       const previous = await tx.operationEvent.findFirst({
         where: { operationId, event: "RollbackReconciliationRequested", details: { path: ["key"], equals: key } },
       });
-      if (previous || (operation.status === "RolledBack" && deployment.status === "RolledBack")) {
+      if (previous) {
+        const previousProtocol = (previous.details as Record<string, unknown> | null)?.protocol;
+        if ((previousProtocol === "restore-v1") !== restore) throw new ConflictException("ReconciliationIdempotencyModeMismatch");
         return { operation, queued: false };
       }
+      if ((operation.status === "RolledBack" && deployment.status === "RolledBack") ||
+          (operation.status === "Failed" && deployment.status === "Failed" &&
+           operation.errorCode === "OrphanRuntimeAbsentVerified" && deployment.errorCode === "OrphanRuntimeAbsentVerified"))
+        return { operation, queued: false };
       const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS "now"`;
       const now = clock.now;
       const activeLease = (owner: string | null, expiry: Date | null) =>
@@ -532,7 +538,7 @@ export class OperationsRepository {
         select: { id: true },
       })) throw new ConflictException("RollbackTargetUnverified");
       const marker = {
-        protocol: "inspection-v1", requestedAt: now.toISOString(), key, requestedBy: actor.id,
+        protocol: restore ? "restore-v1" : "inspection-v1", requestedAt: now.toISOString(), key, requestedBy: actor.id,
         targetId: target?.id ?? null, targetVersion, mode: target ? "previous-version" : "runtime-absent",
         sourceStatus: deployment.status, sourcePhase: deployment.phase,
         previousRollbackTargetVersion: deployment.rollbackTargetVersion,
@@ -555,7 +561,7 @@ export class OperationsRepository {
       await tx.operationEvent.create({
         data: {
           operationId, phase: "RollingBack", level: "Info", event: "RollbackReconciliationRequested",
-          message: "Authorized inspection-only orphan deployment reconciliation requested",
+          message: restore ? "Authorized scoped orphan runtime restoration requested" : "Authorized inspection-only orphan deployment reconciliation requested",
           details: { ...marker, correlationId: deployment.correlationId, previousStatus: operation.status,
             previousErrorCode: operation.errorCode, previousErrorMessage: operation.errorMessage,
             previousAttempt: operation.attempt, previousMaxAttempts: operation.maxAttempts },
@@ -563,7 +569,7 @@ export class OperationsRepository {
       });
       await tx.auditLogEntry.create({ data: {
         tenantId, tenantName: deployment.appGroup.tenant.name,
-        actor: actor.id, actorName: actor.displayName, action: "appgroup.rollback.reconciliation.requested",
+        actor: actor.id, actorName: actor.displayName, action: restore ? "appgroup.orphan.restoration.requested" : "appgroup.rollback.reconciliation.requested",
         resourceType: "AppGroup", resourceId: deployment.appGroupId, resourceName: deployment.appGroup.name,
         result: "Success", correlationId: deployment.correlationId,
         changes: { deploymentId: deployment.id, ...marker },
