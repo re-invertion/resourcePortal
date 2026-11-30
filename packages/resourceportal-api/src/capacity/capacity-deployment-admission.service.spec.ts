@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import { DeploymentPhase, DeploymentStatus, Prisma } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "../prisma/prisma.service";
@@ -39,6 +40,7 @@ describe("Stage 15 deployment admission boundary", () => {
     });
     const createEvent = vi.fn().mockResolvedValue({ id: "event-1" });
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-1"),
       appGroupDeployment: { update },
       deploymentEvent: { create: createEvent },
     } as unknown as Prisma.TransactionClient;
@@ -66,7 +68,8 @@ describe("Stage 15 deployment admission boundary", () => {
     expect(transaction).toHaveBeenCalledTimes(1);
     expect(admitDeployment).toHaveBeenCalledWith(tx, snapshot);
     expect(update).toHaveBeenCalledTimes(1);
-    expect(updateArgs?.where).toEqual({ id: deployment.id });
+    expect(updateArgs?.where).toMatchObject({ id: deployment.id, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: expect.any(Date) as unknown }, status: DeploymentStatus.Deploying, phase: DeploymentPhase.Validating });
+    expect(updateArgs?.data.leaseExpiresAt).toBeUndefined();
     expect(updateArgs?.data.phase).toBe(DeploymentPhase.PreparingArtifacts);
     expect(updateArgs?.data.status).toBe(DeploymentStatus.Deploying);
     expect(createEvent).toHaveBeenCalledTimes(1);

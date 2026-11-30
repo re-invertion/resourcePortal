@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import { DeploymentPhase, DeploymentStatus } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { DeploymentExecutionService } from "./deployment-execution.service";
@@ -30,7 +31,7 @@ function scenario(options: {
   };
   const updateMany = vi.fn().mockResolvedValue({ count: 1 });
   const tx = {
-    $queryRaw: vi.fn().mockResolvedValue([]),
+    ...liveDeploymentLeaseFixture("worker-526"),
     singleApp: { findMany: vi.fn().mockResolvedValue([]), deleteMany: vi.fn() },
     gpuDevice: { updateMany },
     appGroup: {

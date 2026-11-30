@@ -1,6 +1,7 @@
 import { ConflictException, Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
+import type { AuthenticatedUser } from "../auth/types";
 import { PrismaService } from "../prisma/prisma.service";
 import {
   AppendOperationEventInput,
@@ -142,6 +143,23 @@ export class OperationsRepository {
             AND "leaseExpiresAt" IS NOT NULL
             AND "leaseExpiresAt" <= NOW()
           )
+          OR (
+            "status" = 'RollingBack'::"OperationStatus"
+            AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')
+            AND "nextAttemptAt" <= NOW()
+            AND (("leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL)
+                 OR "leaseExpiresAt" <= NOW())
+          )
+        )
+        AND (
+          "type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          OR NOT EXISTS (
+            SELECT 1 FROM "AppGroupDeployment" deployment
+            WHERE deployment.id = "Operation"."resourceId"
+              AND deployment.status IN ('Deploying','RollingBack')
+              AND deployment."leaseOwner" IS NOT NULL
+              AND (deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" > NOW())
+          )
         )
       RETURNING *
     `);
@@ -152,25 +170,45 @@ export class OperationsRepository {
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
       WITH candidate AS (
         SELECT "id"
-        FROM "Operation"
-        WHERE "attempt" < "maxAttempts"
+        FROM "Operation" operation
+        WHERE operation."attempt" < operation."maxAttempts"
           AND (
-            ("status" = 'Pending'::"OperationStatus" AND "nextAttemptAt" <= NOW())
+            (operation."status" = 'Pending'::"OperationStatus" AND operation."nextAttemptAt" <= NOW())
             OR (
-              "status" = 'Running'::"OperationStatus"
-              AND "leaseExpiresAt" IS NOT NULL
-              AND "leaseExpiresAt" <= NOW()
+              operation."status" = 'Running'::"OperationStatus"
+              AND operation."leaseExpiresAt" IS NOT NULL
+              AND operation."leaseExpiresAt" <= NOW()
+            )
+            OR (
+              operation."status" = 'RollingBack'::"OperationStatus"
+              AND operation."input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')
+              AND operation."nextAttemptAt" <= NOW()
+              AND ((operation."leaseOwner" IS NULL AND operation."leaseExpiresAt" IS NULL)
+                   OR operation."leaseExpiresAt" <= NOW())
             )
           )
-        ORDER BY "nextAttemptAt" ASC, "createdAt" ASC
+          AND (
+            operation."type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+            OR NOT EXISTS (
+              SELECT 1 FROM "AppGroupDeployment" deployment
+              WHERE deployment.id = operation."resourceId"
+                AND deployment.status IN ('Deploying','RollingBack')
+                AND deployment."leaseOwner" IS NOT NULL
+                AND (deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" > NOW())
+            )
+          )
+        ORDER BY operation."nextAttemptAt" ASC, operation."createdAt" ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
       )
       UPDATE "Operation" AS operation
       SET
-        "status" = 'Running'::"OperationStatus",
+        -- Never expose inspection-only work as Pending/Running to legacy workers.
+        "status" = CASE WHEN operation."status" = 'RollingBack'::"OperationStatus"
+          THEN 'RollingBack'::"OperationStatus" ELSE 'Running'::"OperationStatus" END,
         "attempt" = operation."attempt" + 1,
-        "leaseOwner" = ${workerId},
+        "leaseOwner" = CASE WHEN operation."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK','APP_GROUP_START','APP_GROUP_STOP','APP_GROUP_RESTART','SINGLE_APP_START','SINGLE_APP_STOP','SINGLE_APP_RESTART')
+          THEN ${workerId + ":" + randomUUID()} ELSE ${workerId} END,
         "leaseExpiresAt" = NOW() + (${safeLeaseSeconds} * INTERVAL '1 second'),
         "heartbeatAt" = NOW(),
         "startedAt" = COALESCE(operation."startedAt", NOW()),
@@ -195,14 +233,49 @@ export class OperationsRepository {
   async heartbeat(operationId: string, workerId: string, leaseSeconds: number) {
     const safeLeaseSeconds = Math.max(15, Math.floor(leaseSeconds));
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
-      SET
-        "heartbeatAt" = NOW(),
-        "leaseExpiresAt" = NOW() + (${safeLeaseSeconds} * INTERVAL '1 second')
-      WHERE "id" = ${operationId}::uuid
-        AND "status" = 'Running'::"OperationStatus"
-        AND "leaseOwner" = ${workerId}
-      RETURNING *
+      WITH locked_operation AS MATERIALIZED (
+        SELECT * FROM "Operation"
+        WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
+          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
+          AND "leaseOwner" = ${workerId}
+        FOR UPDATE
+      ), locked_deployment AS MATERIALIZED (
+        SELECT d.id, d.status, d."leaseOwner", d."leaseExpiresAt"
+        FROM "AppGroupDeployment" d JOIN locked_operation o
+          ON o."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND o."resourceType" = 'AppGroupDeployment' AND o.id = d.id AND o."resourceId" = d.id
+        FOR UPDATE OF d
+      ), checked AS MATERIALIZED (
+        SELECT o.*, clock_timestamp() AS checked_at
+        FROM locked_operation o CROSS JOIN (SELECT count(*) FROM locked_deployment) locked
+      ), eligible AS MATERIALIZED (
+        SELECT * FROM checked o WHERE o."leaseExpiresAt" > o.checked_at
+          AND (
+            o."type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+            OR EXISTS (
+              SELECT 1 FROM locked_deployment d
+              WHERE d.status NOT IN ('Deploying','RollingBack')
+                OR (d."leaseOwner" IS NULL AND (d."leaseExpiresAt" IS NULL OR d."leaseExpiresAt" <= o.checked_at))
+                OR (d."leaseOwner" = o."leaseOwner" AND d."leaseExpiresAt" > o.checked_at)
+            )
+          )
+      ), renewed AS (
+        UPDATE "Operation" o SET "heartbeatAt" = e.checked_at,
+          "leaseExpiresAt" = e.checked_at + (${safeLeaseSeconds} * INTERVAL '1 second')
+        FROM eligible e WHERE o.id = e.id
+        RETURNING o.*
+      ), deployment AS (
+        UPDATE "AppGroupDeployment" d SET "heartbeatAt" = renewed."heartbeatAt",
+          "leaseExpiresAt" = renewed."leaseExpiresAt"
+        FROM renewed, eligible e
+        WHERE renewed."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND renewed."resourceType" = 'AppGroupDeployment'
+          AND renewed.id = d.id AND renewed."resourceId" = d.id AND e.id = d.id
+          AND d."leaseOwner" = renewed."leaseOwner" AND d."leaseExpiresAt" > e.checked_at
+          AND d.status IN ('Deploying','RollingBack')
+        RETURNING d.id
+      )
+      SELECT * FROM renewed
     `);
     return rows[0] ?? null;
   }
@@ -216,21 +289,28 @@ export class OperationsRepository {
   ) {
     const serializedResult = result === undefined ? null : JSON.stringify(result);
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
+      WITH locked_operation AS MATERIALIZED (
+        SELECT id, "leaseExpiresAt" FROM "Operation"
+        WHERE id = ${operationId}::uuid AND status = 'Running'::"OperationStatus"
+          AND "leaseOwner" = ${workerId}
+        FOR UPDATE
+      ), checked AS MATERIALIZED (
+        SELECT *, clock_timestamp() AS checked_at FROM locked_operation
+      )
+      UPDATE "Operation" operation
       SET
         "status" = ${status}::"OperationStatus",
         "result" = ${serializedResult}::jsonb,
-        "resourceId" = COALESCE(${resourceId ?? null}::uuid, "resourceId"),
+        "resourceId" = COALESCE(${resourceId ?? null}::uuid, operation."resourceId"),
         "errorCode" = NULL,
         "errorMessage" = NULL,
         "leaseOwner" = NULL,
         "leaseExpiresAt" = NULL,
-        "heartbeatAt" = NOW(),
-        "completedAt" = NOW()
-      WHERE "id" = ${operationId}::uuid
-        AND "status" = 'Running'::"OperationStatus"
-        AND "leaseOwner" = ${workerId}
-      RETURNING *
+        "heartbeatAt" = checked.checked_at,
+        "completedAt" = checked.checked_at
+      FROM checked
+      WHERE operation.id = checked.id AND checked."leaseExpiresAt" > checked.checked_at
+      RETURNING operation.*
     `);
     return rows[0] ?? null;
   }
@@ -243,18 +323,27 @@ export class OperationsRepository {
     status: Extract<OperationStatus, "Failed" | "RollbackFailed"> = "Failed",
   ) {
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
+      WITH locked_operation AS MATERIALIZED (
+        SELECT id, "leaseExpiresAt" FROM "Operation"
+        WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
+          (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
+          AND "leaseOwner" = ${workerId}
+        FOR UPDATE
+      ), checked AS MATERIALIZED (
+        SELECT *, clock_timestamp() AS checked_at FROM locked_operation
+      )
+      UPDATE "Operation" operation
       SET
         "status" = ${status}::"OperationStatus",
         "errorCode" = ${errorCode},
         "errorMessage" = ${errorMessage},
         "leaseOwner" = NULL,
         "leaseExpiresAt" = NULL,
-        "heartbeatAt" = NOW(),
-        "completedAt" = NOW()
-      WHERE "id" = ${operationId}::uuid
-        AND "leaseOwner" = ${workerId}
-      RETURNING *
+        "heartbeatAt" = checked.checked_at,
+        "completedAt" = checked.checked_at
+      FROM checked
+      WHERE operation.id = checked.id AND checked."leaseExpiresAt" > checked.checked_at
+      RETURNING operation.*
     `);
     return rows[0] ?? null;
   }
@@ -266,22 +355,239 @@ export class OperationsRepository {
     errorCode: string,
     errorMessage: string,
   ) {
+    // Relinquish a matching mirrored deployment lease atomically with the
+    // Operation lease. A different live owner is never cleared: instead defer
+    // until its lease expires and restore the attempt consumed by claimNext.
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
-      SET
-        "status" = 'Pending'::"OperationStatus",
-        "nextAttemptAt" = ${nextAttemptAt},
-        "errorCode" = ${errorCode},
-        "errorMessage" = ${errorMessage},
-        "leaseOwner" = NULL,
-        "leaseExpiresAt" = NULL,
-        "heartbeatAt" = NOW(),
-        "completedAt" = NULL
-      WHERE "id" = ${operationId}::uuid
-        AND "leaseOwner" = ${workerId}
-      RETURNING *
+      WITH locked_operation AS MATERIALIZED (
+        SELECT *
+        FROM "Operation"
+        WHERE "id" = ${operationId}::uuid
+          AND ("status" = 'Running'::"OperationStatus" OR
+               ("status" = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
+          AND "leaseOwner" = ${workerId}
+        FOR UPDATE
+      ), deployment_state AS MATERIALIZED (
+        SELECT deployment.id, deployment.status, deployment."leaseOwner", deployment."leaseExpiresAt"
+        FROM "AppGroupDeployment" deployment
+        JOIN locked_operation current
+          ON current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND current."resourceType" = 'AppGroupDeployment'
+          AND current."resourceId" = current."id"
+          AND current."resourceId" = deployment.id
+        FOR UPDATE OF deployment
+      ), checked AS MATERIALIZED (
+        SELECT current.*, clock_timestamp() AS checked_at
+        FROM locked_operation current CROSS JOIN (SELECT count(*) FROM deployment_state) locked
+      ), current_operation AS MATERIALIZED (
+        SELECT * FROM checked current WHERE "leaseExpiresAt" > checked_at
+          AND NOT EXISTS (
+            SELECT 1 FROM "OperationEvent" event
+            WHERE event."operationId" = current.id
+              AND event.event = 'OrphanRestorationMutationBoundary'
+              AND event.details->>'key' = current."input"->'rollbackReconciliation'->>'key'
+          )
+      ), released_deployment AS (
+        UPDATE "AppGroupDeployment" deployment
+        SET "leaseOwner" = NULL, "leaseExpiresAt" = NULL, "heartbeatAt" = NULL
+        FROM current_operation current
+        WHERE current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND current."resourceType" = 'AppGroupDeployment'
+          AND current."resourceId" = current."id"
+          AND deployment.id = current."resourceId"
+          AND deployment."leaseOwner" = current."leaseOwner"
+          AND deployment."leaseExpiresAt" > current.checked_at
+          AND deployment.status IN ('Deploying','RollingBack')
+        RETURNING deployment.id
+      ), scheduled AS (
+        UPDATE "Operation" operation
+        SET
+          "status" = CASE WHEN current."status" = 'RollingBack'::"OperationStatus"
+            THEN 'RollingBack'::"OperationStatus" ELSE 'Pending'::"OperationStatus" END,
+          "nextAttemptAt" = CASE
+            WHEN ${errorCode} = 'DeploymentLeaseActive'
+              AND EXISTS (
+                SELECT 1 FROM deployment_state state
+                WHERE state."leaseOwner" IS NOT NULL
+                  AND state."leaseOwner" <> current."leaseOwner"
+                  AND (state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > current.checked_at)
+              )
+            THEN GREATEST(
+              ${nextAttemptAt},
+              COALESCE(
+                (SELECT state."leaseExpiresAt" FROM deployment_state state
+                 WHERE state."leaseOwner" IS NOT NULL
+                   AND state."leaseOwner" <> current."leaseOwner"
+                   AND state."leaseExpiresAt" > current.checked_at
+                 LIMIT 1),
+                current.checked_at + INTERVAL '5 minutes'
+              )
+            )
+            ELSE ${nextAttemptAt}
+          END,
+          "attempt" = CASE
+            WHEN current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+              AND current."resourceType" = 'AppGroupDeployment'
+              AND current."resourceId" = current."id"
+              AND ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive')
+              THEN GREATEST(operation."attempt" - 1, 0)
+            WHEN current."type" IN ('APP_GROUP_START','APP_GROUP_STOP','APP_GROUP_RESTART',
+              'SINGLE_APP_START','SINGLE_APP_STOP','SINGLE_APP_RESTART')
+              AND ${errorCode} = 'RuntimeGroupBusy'
+              THEN GREATEST(operation."attempt" - 1, 0)
+            ELSE operation."attempt"
+          END,
+          "errorCode" = ${errorCode},
+          "errorMessage" = ${errorMessage},
+          "leaseOwner" = NULL,
+          "leaseExpiresAt" = NULL,
+          "heartbeatAt" = current.checked_at,
+          "completedAt" = NULL
+        FROM current_operation current
+        WHERE operation."id" = current."id"
+          AND operation."status" = current."status"
+          AND operation."leaseOwner" = ${workerId}
+          AND operation."leaseExpiresAt" > current.checked_at
+          AND (
+            current."type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+            OR EXISTS (SELECT 1 FROM released_deployment)
+            -- Recovery may already have relinquished its lease. Require an
+            -- exact, locked active deployment with no owner or live expiry.
+            OR EXISTS (
+              SELECT 1 FROM deployment_state state
+              WHERE state.status IN ('Deploying','RollingBack')
+                AND state."leaseOwner" IS NULL
+                AND (state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" <= current.checked_at)
+            )
+            OR (
+              ${errorCode} = 'DeploymentLeaseActive'
+              AND EXISTS (
+                SELECT 1 FROM deployment_state state
+                WHERE state."leaseOwner" IS NOT NULL
+                  AND state."leaseOwner" <> current."leaseOwner"
+                  AND (state."leaseExpiresAt" IS NULL OR state."leaseExpiresAt" > current.checked_at)
+              )
+            )
+          )
+        RETURNING operation.*
+      )
+      SELECT * FROM scheduled
     `);
     return rows[0] ?? null;
+  }
+
+  /** Exact-ID, inspection-only recovery. The normal deployment retry remains forbidden. */
+  async requestRollbackReconciliation(tenantId: string, operationId: string, key: string, actor: AuthenticatedUser, restore = false, restoreHistoricalRuntimeIntent = false) {
+    return this.prisma.$transaction(async tx => {
+      // Serialize all requests with claim/finalization of this exact Operation.
+      const rows = await tx.$queryRaw<OperationRecord[]>(Prisma.sql`
+        SELECT * FROM "Operation" WHERE "id" = ${operationId}::uuid
+          AND "tenantId" = ${tenantId}::uuid FOR UPDATE
+      `);
+      const operation = rows[0];
+      if (!operation || !["APP_GROUP_DEPLOY", "APP_GROUP_ROLLBACK"].includes(operation.type) ||
+          operation.resourceType !== "AppGroupDeployment" || operation.resourceId !== operationId) return null;
+      await tx.$queryRaw(Prisma.sql`
+        SELECT d.id FROM "AppGroupDeployment" d JOIN "AppGroup" g ON g.id = d."appGroupId"
+        WHERE d.id = ${operationId}::uuid AND g."tenantId" = ${tenantId}::uuid FOR UPDATE OF d
+      `);
+      const deployment = await tx.appGroupDeployment.findFirst({
+        where: { id: operationId, appGroup: { tenantId } },
+        include: { appGroup: { include: { tenant: true } } },
+      });
+      if (!deployment) return null;
+      const input = operation.input as Record<string, unknown> | null;
+      if (!input || input.deploymentId !== deployment.id || input.appGroupId !== deployment.appGroupId ||
+          input.correlationId !== deployment.correlationId || input.version !== deployment.version ||
+          deployment.appGroup.tenant.status !== "Active") throw new ConflictException("DeploymentCorrelationUnverified");
+      // Reusing a prior idempotency key cannot create another attempt, even after failure.
+      const previous = await tx.operationEvent.findFirst({
+        where: { operationId, event: "RollbackReconciliationRequested", details: { path: ["key"], equals: key } },
+      });
+      if (previous) {
+        const previousProtocol = (previous.details as Record<string, unknown> | null)?.protocol;
+        const previousIntent = (previous.details as Record<string, unknown> | null)?.restoreHistoricalRuntimeIntent === true;
+        if ((previousProtocol === "restore-v1" || previousProtocol === "restore-v2") !== restore ||
+            previousIntent !== restoreHistoricalRuntimeIntent) throw new ConflictException("ReconciliationIdempotencyModeMismatch");
+        return { operation, queued: false };
+      }
+      if ((operation.status === "RolledBack" && deployment.status === "RolledBack") ||
+          (operation.status === "Failed" && deployment.status === "Failed" &&
+           operation.errorCode === "OrphanRuntimeAbsentVerified" && deployment.errorCode === "OrphanRuntimeAbsentVerified"))
+        return { operation, queued: false };
+      const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS "now"`;
+      const now = clock.now;
+      const activeLease = (owner: string | null, expiry: Date | null) =>
+        (expiry !== null && expiry > now) || (owner !== null && expiry === null);
+      if (activeLease(operation.leaseOwner, operation.leaseExpiresAt) ||
+          activeLease(deployment.leaseOwner, deployment.leaseExpiresAt)) throw new ConflictException("DeploymentLeaseActive");
+      if (!["Failed", "RollbackFailed"].includes(operation.status) ||
+          !["Pending", "Deploying", "RollingBack"].includes(deployment.status) ||
+          !["Ready", "Error"].includes(deployment.appGroup.status) ||
+          operation.attempt >= 2147483647) throw new ConflictException("RollbackReconciliationNotEligible");
+      // Restore only the last committed version, not an arbitrary requested
+      // rollback target or the failed deployment itself. Preserve prior
+      // phase/status in the durable request event.
+      const latest = await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId }, orderBy: { version: "desc" },
+        select: { id: true },
+      });
+      const otherActive = await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, id: { not: deployment.id },
+          status: { in: ["Pending", "Deploying", "RollingBack"] } },
+        select: { id: true },
+      });
+      if (latest?.id !== deployment.id || otherActive) throw new ConflictException("RollbackReservationBoundaryUnverified");
+      const targetVersion = deployment.appGroup.currentDeploymentVersion;
+      const target = targetVersion === null ? null : await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, version: targetVersion, status: "Succeeded", stackConfig: { not: null } },
+        select: { id: true },
+      });
+      if (targetVersion !== null && (!target || targetVersion >= deployment.version))
+        throw new ConflictException("RollbackTargetUnverified");
+      if (targetVersion === null && await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, status: { in: ["Succeeded", "RolledBack"] } },
+        select: { id: true },
+      })) throw new ConflictException("RollbackTargetUnverified");
+      const marker = {
+        protocol: restore ? "restore-v2" : "inspection-v1", restoreHistoricalRuntimeIntent, requestedAt: now.toISOString(), key, requestedBy: actor.id,
+        targetId: target?.id ?? null, targetVersion, mode: target ? "previous-version" : "runtime-absent",
+        sourceStatus: deployment.status, sourcePhase: deployment.phase,
+        previousRollbackTargetVersion: deployment.rollbackTargetVersion,
+      };
+      const updated = await tx.operation.update({
+        where: { id: operationId },
+        data: {
+          // Legacy workers only claim Pending/Running; keep this protocol
+          // in RollingBack during queueing, execution, retry and lease expiry.
+          status: "RollingBack", phase: "RollingBack", input: { ...(input as Prisma.InputJsonObject), rollbackReconciliation: marker },
+          maxAttempts: operation.attempt + 1, nextAttemptAt: now,
+          leaseOwner: null, leaseExpiresAt: null, completedAt: null,
+        },
+      });
+      await tx.appGroupDeployment.update({
+        where: { id: deployment.id },
+        data: { status: "RollingBack", phase: "RollingBack", rollbackTargetVersion: targetVersion,
+          leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null },
+      });
+      await tx.operationEvent.create({
+        data: {
+          operationId, phase: "RollingBack", level: "Info", event: "RollbackReconciliationRequested",
+          message: restore ? "Authorized scoped orphan runtime restoration requested" : "Authorized inspection-only orphan deployment reconciliation requested",
+          details: { ...marker, correlationId: deployment.correlationId, previousStatus: operation.status,
+            previousErrorCode: operation.errorCode, previousErrorMessage: operation.errorMessage,
+            previousAttempt: operation.attempt, previousMaxAttempts: operation.maxAttempts },
+        },
+      });
+      await tx.auditLogEntry.create({ data: {
+        tenantId, tenantName: deployment.appGroup.tenant.name,
+        actor: actor.id, actorName: actor.displayName, action: restore ? "appgroup.orphan.restoration.requested" : "appgroup.rollback.reconciliation.requested",
+        resourceType: "AppGroup", resourceId: deployment.appGroupId, resourceName: deployment.appGroup.name,
+        result: "Success", correlationId: deployment.correlationId,
+        changes: { deploymentId: deployment.id, ...marker },
+      } });
+      return { operation: updated as unknown as OperationRecord, queued: true };
+    });
   }
 
   async retryFailedOperation(tenantId: string, operationId: string) {

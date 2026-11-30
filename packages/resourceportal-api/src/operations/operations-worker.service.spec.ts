@@ -177,6 +177,99 @@ describe("v0.2 OperationsWorkerService", () => {
     expect(repo.markFailed).not.toHaveBeenCalled();
   });
 
+  it.each(["DeploymentRuntimeBusy", "DeploymentLeaseActive"])("refunds the final deployment claim on %s", async (code) => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = {
+      ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",
+      resourceId: operation.id, attempt: 5, maxAttempts: 5, leaseOwner: "claim-token", startedAt: new Date(),
+    };
+    const pending: OperationRecord = {
+      ...claimed, status: "Pending", attempt: 4, leaseOwner: null,
+      nextAttemptAt: new Date("2099-01-01T00:00:00Z"),
+    };
+    const repo = repository({
+      claimNext: vi.fn().mockResolvedValue(claimed),
+      scheduleRetry: vi.fn().mockResolvedValue(pending),
+    });
+    const executor: Executor = {
+      types: ["APP_GROUP_DEPLOY"],
+      execute: vi.fn().mockRejectedValue({ code, message: "contention", retryable: true }),
+    };
+    const worker = new OperationsWorkerService(repo, { resolve: () => executor });
+    expect(await worker.processNext("worker-a", 300)).toEqual(pending);
+    expect(repo.scheduleRetry).toHaveBeenCalledWith(claimed.id, "claim-token", expect.any(Date), code, "contention");
+    expect(repo.markFailed).not.toHaveBeenCalled();
+    expect(repo.appendEvent).toHaveBeenCalledWith(claimed.id, expect.objectContaining({
+      event: "RetryScheduled",
+      details: expect.objectContaining({ nextAttemptAt: pending.nextAttemptAt.toISOString() }) as unknown,
+    }));
+  });
+
+  it.each(["SINGLE_APP_RESTART", "APP_GROUP_STOP"] as const)("refunds pre-mutation runtime contention on the final %s claim", async type => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = { ...operation, type, resourceType: type.startsWith("SINGLE") ? "SingleApp" : "AppGroup",
+      attempt: 1, maxAttempts: 1, startedAt: new Date(), leaseOwner: "unique-claim" };
+    const pending: OperationRecord = { ...claimed, status: "Pending", attempt: 0, leaseOwner: null };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed), scheduleRetry: vi.fn().mockResolvedValue(pending) });
+    const worker = new OperationsWorkerService(repo, { resolve: () => ({ types: [type],
+      execute: vi.fn().mockRejectedValue({ code: "RuntimeGroupBusy", message: "contention", retryable: true }) }) });
+    expect(await worker.processNext("worker", 60)).toEqual(pending);
+    expect(repo.scheduleRetry).toHaveBeenCalledOnce();
+    expect(repo.markFailed).not.toHaveBeenCalled();
+  });
+
+  it("never refunds an uncertain restoration after a possible mutation", async () => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = { ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",
+      resourceId: operation.id, status: "RollingBack", attempt: 2, maxAttempts: 2, startedAt: new Date() };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed) });
+    const worker = new OperationsWorkerService(repo, { resolve: () => ({ types: ["APP_GROUP_DEPLOY"],
+      execute: vi.fn().mockRejectedValue({ code: "OrphanRestorationOutcomeUnknown", message: "unknown", retryable: false }) }) });
+    expect((await worker.processNext("worker", 60))?.status).toBe("Failed");
+    expect(repo.scheduleRetry).not.toHaveBeenCalled();
+  });
+
+  it("does not refund a protected recovery after its elapsed contention budget", async () => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = {
+      ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",
+      resourceId: operation.id, status: "RollingBack", attempt: 2, maxAttempts: 2,
+      leaseOwner: "claim-token", input: { rollbackReconciliation: {
+        protocol: "inspection-v1", requestedAt: new Date(Date.now() - 31 * 60 * 1000).toISOString(),
+      } },
+    };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed) });
+    const executor: Executor = {
+      types: ["APP_GROUP_DEPLOY"],
+      execute: vi.fn().mockRejectedValue({ code: "DeploymentRuntimeBusy", message: "contention", retryable: true }),
+    };
+    const worker = new OperationsWorkerService(repo, { resolve: () => executor });
+    expect((await worker.processNext("worker-a", 300))?.status).toBe("Failed");
+    expect(repo.scheduleRetry).not.toHaveBeenCalled();
+    expect(repo.markFailed).toHaveBeenCalledWith(claimed.id, "claim-token", "DeploymentRuntimeBusy", "contention");
+  });
+
+  it.each([
+    { type: "DOMAIN_VERIFY" as const, code: "DeploymentRuntimeBusy", retryable: true },
+    { type: "APP_GROUP_DEPLOY" as const, code: "DeploymentRuntimeBusy", retryable: false },
+    { type: "APP_GROUP_DEPLOY" as const, code: "DeploymentRecoveryDeferred", retryable: true },
+  ])("retains the ordinary final-attempt limit for $type / $code / retryable=$retryable", async ({ type, code, retryable }) => {
+    const { OperationsWorkerService } = await loadWorkerModule();
+    const claimed: OperationRecord = {
+      ...operation, type, resourceType: type === "APP_GROUP_DEPLOY" ? "AppGroupDeployment" : "Domain",
+      resourceId: type === "APP_GROUP_DEPLOY" ? operation.id : operation.resourceId,
+      attempt: 5, maxAttempts: 5,
+    };
+    const repo = repository({ claimNext: vi.fn().mockResolvedValue(claimed) });
+    const executor: Executor = {
+      types: [type], execute: vi.fn().mockRejectedValue({ code, message: "failure", retryable }),
+    };
+    const worker = new OperationsWorkerService(repo, { resolve: () => executor });
+    expect((await worker.processNext("worker-a", 300))?.status).toBe("Failed");
+    expect(repo.scheduleRetry).not.toHaveBeenCalled();
+    expect(repo.markFailed).toHaveBeenCalledWith(claimed.id, "worker-a", code, "failure");
+  });
+
   it("does not emit a false success when the lease was lost before commit", async () => {
     const { OperationsWorkerService } = await loadWorkerModule();
     const repo = repository({ markSucceeded: vi.fn().mockResolvedValue(null) });

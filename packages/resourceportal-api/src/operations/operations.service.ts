@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -75,6 +76,27 @@ export class OperationsService {
   async eventsPlatform(operationId: string) {
     await this.getPlatform(operationId);
     return this.repository.listEvents(operationId);
+  }
+
+  async reconcileRollback(tenantId: string, operationId: string, key: string | undefined, actor: AuthenticatedUser) {
+    if (!key || !/^[A-Za-z0-9._:-]{1,128}$/.test(key)) {
+      throw new BadRequestException("A valid Idempotency-Key is required");
+    }
+    const result = await this.repository.requestRollbackReconciliation(tenantId, operationId, key, actor);
+    if (!result) throw new NotFoundException("Deployment Operation not found");
+    if (result.queued) await this.publish(result.operation, "RollbackReconciliationRequested");
+    return result.operation;
+  }
+
+  async restoreOrphanRuntime(tenantId: string, operationId: string, key: string | undefined, actor: AuthenticatedUser, historicalIntent?: string) {
+    if (!key || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
+      throw new BadRequestException("A valid Idempotency-Key is required");
+    if (historicalIntent !== undefined && historicalIntent !== "true" && historicalIntent !== "false")
+      throw new BadRequestException("Restore-Historical-Runtime-Intent must be true or false");
+    const result = await this.repository.requestRollbackReconciliation(tenantId, operationId, key, actor, true, historicalIntent === "true");
+    if (!result) throw new NotFoundException("Deployment Operation not found");
+    if (result.queued) await this.publish(result.operation, "OrphanRestorationRequested");
+    return result.operation;
   }
 
   async retry(tenantId: string, operationId: string) {

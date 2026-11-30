@@ -24,7 +24,7 @@ type ProvisionResult = {
 export class StackSecretProvisionerService {
   constructor(private readonly config: ConfigService) {}
 
-  async provisionSecrets(secrets: ProvisionSecret[]): Promise<ProvisionResult> {
+  async provisionSecrets(secrets: ProvisionSecret[], beforeMutation?: () => Promise<void>): Promise<ProvisionResult> {
     const uniqueSecrets = this.uniqueSecrets(secrets);
     const details: string[] = [];
 
@@ -40,6 +40,7 @@ export class StackSecretProvisionerService {
         continue;
       }
 
+      await beforeMutation?.();
       const create = await this.runDocker(
         ["secret", "create", secret.dockerSecretName, "-"],
         secret.value,

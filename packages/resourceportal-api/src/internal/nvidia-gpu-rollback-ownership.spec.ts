@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import { describe, expect, it, vi } from "vitest";
 import { DeploymentExecutionService } from "./deployment-execution.service";
 
@@ -132,6 +133,7 @@ describe("historical GPU deployment artifact ownership (#378)", () => {
       gpuDevice: { findMany: ctx.findMany },
       appGroupDeployment: { findFirst: vi.fn().mockResolvedValue(previous) },
       $transaction: (fn: (tx: unknown) => Promise<unknown>) => fn({
+        ...liveDeploymentLeaseFixture("worker"),
         appGroupDeployment: { update }, deploymentEvent: { create: recordEvent },
       }),
     };
@@ -152,7 +154,7 @@ describe("historical GPU deployment artifact ownership (#378)", () => {
       status: "RollbackFailed",
     });
     expect(markFailed).toHaveBeenCalledWith(
-      "deployment-2", 1, expect.stringContaining("GpuRollbackOwnershipNotVerified"),
+      "deployment-2", 1, "worker", expect.stringContaining("GpuRollbackOwnershipNotVerified"),
     );
     expect(ctx.applyStack).not.toHaveBeenCalled();
   });

@@ -42,6 +42,7 @@ export class StackApplyService {
     artifactSha256: string;
     appGroupId: string;
     dockerConfigPath?: string;
+    beforeMutation?: () => Promise<void>;
   }): Promise<ApplyResult> {
     if (
       !deploymentArtifactMatches(params.renderedStack, params.artifactSha256)
@@ -96,12 +97,13 @@ export class StackApplyService {
     }
 
     for (const network of tenantNetworks) {
+      await params.beforeMutation?.();
       const result = await this.runtime.reconcileTenantNetwork({
         networkName: network.swarmNetworkName,
         subnet: network.overlayCidr,
         networkId: network.id,
         tenantId: network.tenantId,
-      });
+      }, ...(params.beforeMutation ? [params.beforeMutation] : []));
       if (!result.success) {
         return {
           command: `prepare tenant network ${network.swarmNetworkName}`,
@@ -116,16 +118,17 @@ export class StackApplyService {
       }
     }
 
+    await params.beforeMutation?.();
     const prepared =
       topology.mode === "single"
         ? await this.runtime.reconcileAppGroupNetwork({
             networkName: appGroupNetwork,
             traefikRequired: topology.traefikRequired,
-          })
+          }, ...(params.beforeMutation ? [params.beforeMutation] : []))
         : await this.runtime.reconcileLegacyIngressNetwork({
             networkName: legacyIngressNetwork,
             required: topology.traefikRequired,
-          });
+          }, ...(params.beforeMutation ? [params.beforeMutation] : []));
     if (!prepared.success) {
       return {
         command: `prepare ${topology.mode} App Group network`,
@@ -166,6 +169,7 @@ export class StackApplyService {
           this.config.get<string>("DOCKER_CONTEXT"),
         );
       }
+      await params.beforeMutation?.();
       const result = await this.run(
         "docker",
         args,
@@ -173,12 +177,15 @@ export class StackApplyService {
         params.dockerConfigPath ?? ownedConfigPath!,
       );
       if (result.exitCode === 0 && topology.mode === "single") {
+        await params.beforeMutation?.();
         await this.runtime
           .reconcileLegacyIngressNetwork({
             networkName: legacyIngressNetwork,
             required: false,
-          })
-          .catch(() => undefined);
+          }, ...(params.beforeMutation ? [params.beforeMutation] : []))
+          .catch((error: unknown) => {
+            if (params.beforeMutation) throw error;
+          });
       }
       return { ...result, stackName: params.stackName };
     } finally {

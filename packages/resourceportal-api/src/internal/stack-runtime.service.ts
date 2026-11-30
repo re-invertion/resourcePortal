@@ -23,7 +23,7 @@ export class StackRuntimeService {
     subnet: string;
     networkId: string;
     tenantId: string;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     const network = await this.inspectNetwork(input.networkName);
     if (network.success) {
       return { success: true, changed: false };
@@ -31,6 +31,8 @@ export class StackRuntimeService {
     if (!network.missing) {
       return { success: false, changed: false, error: network.error };
     }
+
+    await beforeMutation?.();
 
     const create = await this.runDocker([
       "network",
@@ -171,10 +173,12 @@ export class StackRuntimeService {
       serviceName: string;
       replicas: number;
     }>,
+    beforeMutation?: () => Promise<void>,
   ) {
     const results: RuntimeResult[] = [];
 
     for (const service of services) {
+      await beforeMutation?.();
       results.push(
         await this.runDocker([
           "service",
@@ -190,10 +194,12 @@ export class StackRuntimeService {
   async restartServices(
     services: Array<{ stackName: string; serviceName: string }>,
     waitForConvergence = false,
+    beforeMutation?: () => Promise<void>,
   ) {
     const results: RuntimeResult[] = [];
 
     for (const service of services) {
+      await beforeMutation?.();
       results.push(
         await this.runDocker([
           "service",
@@ -295,14 +301,15 @@ export class StackRuntimeService {
   async reconcileAppGroupNetwork(input: {
     networkName: string;
     traefikRequired: boolean;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     this.assertManagedAppGroupNetwork(input.networkName);
-    const ensured = await this.ensureAppGroupNetwork(input.networkName);
+    const ensured = await this.ensureAppGroupNetwork(input.networkName, beforeMutation);
     if (!ensured.success) return ensured;
 
     const membership = await this.reconcileTraefikNetworkMembership(
       input.networkName,
       input.traefikRequired,
+      beforeMutation,
     );
     if (!membership.success) {
       return {
@@ -320,18 +327,18 @@ export class StackRuntimeService {
   async reconcileLegacyIngressNetwork(input: {
     networkName: string;
     required: boolean;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     this.assertManagedLegacyIngressNetwork(input.networkName);
     return input.required
-      ? this.ensureLegacyIngressNetwork(input.networkName)
-      : this.removeLegacyIngressNetwork(input.networkName);
+      ? this.ensureLegacyIngressNetwork(input.networkName, beforeMutation)
+      : this.removeLegacyIngressNetwork(input.networkName, beforeMutation);
   }
 
   async reconcileServiceNetwork(input: {
     serviceName: string;
     networkName: string;
     required: boolean;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     this.assertManagedTenantNetwork(input.networkName);
     const network = await this.inspectNetwork(input.networkName);
     if (!network.success) {
@@ -355,6 +362,8 @@ export class StackRuntimeService {
       return { success: true, changed: false };
     }
 
+    await beforeMutation?.();
+
     const update = await this.runDocker([
       "service",
       "update",
@@ -374,7 +383,7 @@ export class StackRuntimeService {
         };
   }
 
-  async detachServiceFromPreV020SharedIngress(input: { serviceName: string }) {
+  async detachServiceFromPreV020SharedIngress(input: { serviceName: string }, beforeMutation?: () => Promise<void>) {
     const networkName = this.preV020SharedIngressNetworkName();
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
@@ -397,6 +406,8 @@ export class StackRuntimeService {
       return { success: true, changed: false };
     }
 
+    await beforeMutation?.();
+
     const update = await this.runDocker([
       "service",
       "update",
@@ -416,7 +427,7 @@ export class StackRuntimeService {
         };
   }
 
-  private async removeAppGroupNetwork(networkName: string) {
+  private async removeAppGroupNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     this.assertManagedAppGroupNetwork(networkName);
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
@@ -428,8 +439,11 @@ export class StackRuntimeService {
     const membership = await this.reconcileTraefikNetworkMembership(
       networkName,
       false,
+      beforeMutation,
     );
     if (!membership.success) return membership;
+
+    await beforeMutation?.();
 
     const remove = await this.runDocker(["network", "rm", networkName]);
     if (remove.exitCode !== 0 && !this.isMissingNetwork(remove.stderr)) {
@@ -445,7 +459,7 @@ export class StackRuntimeService {
     return { success: true, changed: true };
   }
 
-  private async ensureAppGroupNetwork(networkName: string) {
+  private async ensureAppGroupNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     const network = await this.inspectNetwork(networkName);
     if (network.success) {
       return { success: true, changed: false };
@@ -453,6 +467,8 @@ export class StackRuntimeService {
     if (!network.missing) {
       return { success: false, changed: false, error: network.error };
     }
+
+    await beforeMutation?.();
 
     const create = await this.runDocker([
       "network",
@@ -477,13 +493,14 @@ export class StackRuntimeService {
         };
   }
 
-  private async ensureLegacyIngressNetwork(networkName: string) {
+  private async ensureLegacyIngressNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     let changed = false;
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
       if (!network.missing) {
         return { success: false, changed: false, error: network.error };
       }
+      await beforeMutation?.();
       const create = await this.runDocker([
         "network",
         "create",
@@ -511,6 +528,7 @@ export class StackRuntimeService {
     const membership = await this.reconcileTraefikNetworkMembership(
       networkName,
       true,
+      beforeMutation,
     );
     if (!membership.success) {
       return {
@@ -525,7 +543,7 @@ export class StackRuntimeService {
     };
   }
 
-  private async removeLegacyIngressNetwork(networkName: string) {
+  private async removeLegacyIngressNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
       return network.missing
@@ -536,8 +554,11 @@ export class StackRuntimeService {
     const membership = await this.reconcileTraefikNetworkMembership(
       networkName,
       false,
+      beforeMutation,
     );
     if (!membership.success) return membership;
+
+    await beforeMutation?.();
 
     const remove = await this.runDocker(["network", "rm", networkName]);
     if (remove.exitCode !== 0 && !this.isMissingNetwork(remove.stderr)) {
@@ -556,6 +577,7 @@ export class StackRuntimeService {
   private async reconcileTraefikNetworkMembership(
     networkName: string,
     required: boolean,
+    beforeMutation?: () => Promise<void>,
   ) {
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
@@ -575,6 +597,8 @@ export class StackRuntimeService {
     if (attached === required) {
       return { success: true, changed: false };
     }
+
+    await beforeMutation?.();
 
     const update = await this.runDocker([
       "service",
@@ -711,9 +735,96 @@ export class StackRuntimeService {
     );
   }
 
+  /**
+   * Resolve a stack's complete service inventory to immutable service IDs.
+   * Only names in the exact authorized snapshots may be touched. Refuse
+   * ambiguous namespaces, unknown services and incomplete observations.
+   */
+  async inspectOwnedOrphanServices(stackName: string, allowedNames: ReadonlySet<string>) {
+    if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return null;
+    // Docker service ls has no --no-trunc option (including Docker 29).
+    // Treat its usually 12-character IDs only as discovery references.
+    const listed = await this.runDocker(["service", "ls", "--format", "{{.ID}}|{{.Name}}"]);
+    const labelled = await this.runDocker(["service", "ls", "--filter",
+      "label=com.docker.stack.namespace=" + stackName, "--format", "{{.ID}}|{{.Name}}"]);
+    if (listed.exitCode !== 0 || labelled.exitCode !== 0) return null;
+    const parse = (output: string) => {
+      const rows = output.split("\n").filter(Boolean).map(line => {
+        const [id, name, extra] = line.split("|");
+        return { id, name, extra };
+      });
+      if (rows.some(row => !/^(?:[a-z0-9]{12}|[a-z0-9]{20,40})$/.test(row.id) ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(row.name) || row.extra !== undefined) ||
+        // Also reject prefix collisions between full and abbreviated IDs.
+        new Set(rows.map(row => row.id.slice(0, 12))).size !== rows.length ||
+        new Set(rows.map(row => row.name)).size !== rows.length) return null;
+      return rows;
+    };
+    const all = parse(listed.stdout);
+    const owned = parse(labelled.stdout);
+    if (!all || !owned) return null;
+    const prefix = all.filter(row => row.name.startsWith(stackName + "_"));
+    if (prefix.length !== owned.length ||
+        owned.some(row => !allowedNames.has(row.name) ||
+          !prefix.some(match => match.id === row.id && match.name === row.name))) return null;
+    const resolved: Array<{ id: string; name: string }> = [];
+    for (const row of owned) {
+      // Inspect by the listed reference, then verify the exact returned
+      // name, namespace and full immutable ID against the list entry.
+      const id = await this.resolveOrphanServiceIdentity(row, stackName);
+      if (!id || resolved.some(service => service.id === id)) return null;
+      resolved.push({ id, name: row.name });
+    }
+    return resolved;
+  }
+
+  private async resolveOrphanServiceIdentity(row: { id: string; name: string }, stackName: string): Promise<string | null> {
+    const inspected = await this.runDocker(["service", "inspect", row.id, "--format", "{{json .}}"]);
+    if (inspected.exitCode !== 0) return null;
+    try {
+      const spec = JSON.parse(inspected.stdout) as { ID?: unknown; Spec?: { Name?: unknown; Labels?: Record<string, unknown> } } | null;
+      const id = spec?.ID;
+      if (typeof id !== "string" || !/^[a-z0-9]{20,40}$/.test(id) ||
+          (row.id.length === 12 ? !id.startsWith(row.id) : id !== row.id) ||
+          spec?.Spec?.Name !== row.name ||
+          spec.Spec.Labels?.["com.docker.stack.namespace"] !== stackName) return null;
+      return id;
+    } catch { return null; }
+  }
+
+  /** Remove only exact proven service IDs, never a stack, network, volume,
+   * secret, config or unknown service. Caller holds the runtime fence. */
+  async removeOwnedOrphanServices(stackName: string, allowedNames: ReadonlySet<string>, beforeMutation: () => Promise<void>) {
+    const rows = await this.inspectOwnedOrphanServices(stackName, allowedNames);
+    if (!rows) return false;
+    for (const row of rows) {
+      if (await this.resolveOrphanServiceIdentity(row, stackName) !== row.id) return false;
+      await beforeMutation();
+      const removed = await this.runDocker(["service", "rm", row.id]);
+      if (removed.exitCode !== 0) return false;
+    }
+    return true;
+  }
+
+  /** Read-only absence proof. A failed stack-services lookup is NOT proof
+   * of absence. Check both the namespace label and all service names. */
+  async verifyStackServicesAbsent(stackName: string): Promise<boolean> {
+    if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return false;
+    const labelled = await this.runDocker([
+      "service", "ls", "--filter", "label=com.docker.stack.namespace=" + stackName, "--format", "{{.ID}}",
+    ]);
+    if (labelled.exitCode !== 0 || labelled.stdout.trim()) return false;
+    const services = await this.runDocker(["service", "ls", "--format", "{{.Name}}"]);
+    if (services.exitCode !== 0) return false;
+    return services.stdout.split("\n").filter(Boolean).every(name =>
+      /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name) && !name.startsWith(stackName + "_"));
+  }
+
   async inspectStackServices(
     stackName: string,
+    options: { requireImmutableImage?: boolean; deadline?: number } = {},
   ): Promise<ObservedRuntimeService[] | null> {
+    if (options.requireImmutableImage && !/^[a-z0-9_-]{1,128}$/.test(stackName)) return null;
     const result = await this.runDocker([
       "stack",
       "services",
@@ -731,7 +842,7 @@ export class StackRuntimeService {
     }
 
     try {
-      return result.stdout.split("\n").map((line) => {
+      const services = result.stdout.split("\n").map((line) => {
         const service = JSON.parse(line) as {
           Name?: unknown;
           Image?: unknown;
@@ -746,6 +857,7 @@ export class StackRuntimeService {
           throw new Error("Unexpected docker stack services output");
         }
 
+        if (options.requireImmutableImage && !/^\d+\/\d+$/.test(service.Replicas)) throw new Error("Unverified replica summary");
         const replicas = this.parseReplicas(service.Replicas);
 
         if (replicas === null) {
@@ -759,6 +871,35 @@ export class StackRuntimeService {
           desiredReplicas: replicas.desired,
         };
       });
+      if (!options.requireImmutableImage) return services;
+      // stack services omits the digest even for a pinned ServiceSpec.
+      // Never use its display image as immutable identity evidence.
+      if (new Set(services.map(service => service.name)).size !== services.length) return null;
+      const verified: ObservedRuntimeService[] = [];
+      for (const service of services) {
+        if (!/^[a-z0-9_-]{1,256}$/.test(service.name) || !service.name.startsWith(stackName + "_") ||
+            (options.deadline !== undefined && Date.now() >= options.deadline)) return null;
+        const inspected = await this.runDocker(["service", "inspect", service.name, "--format", "{{json .}}"]);
+        if (inspected.exitCode !== 0) return null;
+        const spec = JSON.parse(inspected.stdout) as {
+          ID?: unknown;
+          Spec?: {
+            Name?: unknown;
+            Labels?: Record<string, unknown>;
+            Mode?: { Replicated?: { Replicas?: unknown } };
+            TaskTemplate?: { ContainerSpec?: { Image?: unknown } };
+          };
+        };
+        const image = spec.Spec?.TaskTemplate?.ContainerSpec?.Image;
+        if (typeof spec.ID !== "string" || !/^[a-z0-9]{20,40}$/.test(spec.ID) ||
+            spec.Spec?.Name !== service.name ||
+            spec.Spec.Labels?.["com.docker.stack.namespace"] !== stackName ||
+            spec.Spec.Mode?.Replicated?.Replicas !== service.desiredReplicas ||
+            typeof image !== "string" || !/^[^@]+@sha256:[a-f0-9]{64}$/.test(image)) return null;
+        verified.push({ ...service, image });
+      }
+      if (options.deadline !== undefined && Date.now() >= options.deadline) return null;
+      return verified;
     } catch {
       return null;
     }

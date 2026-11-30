@@ -29,6 +29,7 @@ import {
   deploymentArtifactSha256,
 } from "./deployment-artifact";
 import { StackApplyService } from "./stack-apply.service";
+import { assertExecutionLeaseCurrent, databaseClock, finalizeDeploymentMirror, lockDeploymentExecution } from "./deployment-execution-lease";
 import { StackConfigProvisionerService } from "./stack-config-provisioner.service";
 import { StackRegistryAuthService, type RegistryLogin } from "./stack-registry-auth.service";
 import { StackRolloutService } from "./stack-rollout.service";
@@ -195,22 +196,22 @@ export class DeploymentExecutionService {
   ) {}
 
   async heartbeatDeployment(deploymentId: string, dto: HeartbeatDeploymentDto) {
-    const deployment = await this.findWorkerDeploymentOrThrow(
-      deploymentId,
-      dto.workerId,
-    );
-
-    this.assertDeploymentIsActive(deployment.status);
-
-    const updated = await this.prisma.appGroupDeployment.update({
-      where: { id: deploymentId },
-      data: {
-        heartbeatAt: new Date(),
-        leaseExpiresAt: this.calculateLeaseExpiration(dto.leaseSeconds),
-      },
+    return this.prisma.$transaction(async tx => {
+      const lease = await lockDeploymentExecution(tx, deploymentId, dto.workerId);
+      const now = await databaseClock(tx);
+      await assertExecutionLeaseCurrent(tx, lease);
+      const expiry = new Date(now.getTime() + Math.max(15, dto.leaseSeconds ?? DEFAULT_LEASE_SECONDS) * 1000);
+      await tx.operation.update({
+        where: { id: deploymentId, leaseOwner: dto.workerId, status: "Running" },
+        data: { heartbeatAt: now, leaseExpiresAt: expiry },
+      });
+      const updated = await tx.appGroupDeployment.update({
+        where: { id: deploymentId, leaseOwner: dto.workerId },
+        data: { heartbeatAt: now, leaseExpiresAt: expiry },
+      });
+      await assertExecutionLeaseCurrent(tx, lease);
+      return mapAppGroupDeployment(updated);
     });
-
-    return mapAppGroupDeployment(updated);
   }
 
   async advanceDeployment(deploymentId: string, dto: AdvanceDeploymentDto) {
@@ -226,7 +227,7 @@ export class DeploymentExecutionService {
       const validation = await this.validateDeploymentSnapshot(deployment);
 
       if (!validation.success) {
-        return this.failDeploymentWithPhase(deployment.id, {
+        return this.failDeploymentWithPhase(deployment.id, dto.workerId, {
           phase: DeploymentPhase.Validating,
           errorCode: validation.errorCode,
           errorMessage: validation.message,
@@ -241,7 +242,7 @@ export class DeploymentExecutionService {
       );
 
       if (!admission.success) {
-        return this.failDeploymentWithPhase(deployment.id, {
+        return this.failDeploymentWithPhase(deployment.id, dto.workerId, {
           phase: DeploymentPhase.Validating,
           errorCode: admission.errorCode,
           errorMessage: admission.message,
@@ -264,8 +265,9 @@ export class DeploymentExecutionService {
       ? deploymentArtifactSha256(renderedStack)
       : undefined;
     const updated = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, dto.workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: dto.workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status, phase: deployment.phase },
         data: {
           phase: dto.phase,
           renderedStack,
@@ -275,8 +277,8 @@ export class DeploymentExecutionService {
             ? DeploymentStatus.Succeeded
             : DeploymentStatus.Deploying,
           completedAt: completed ? new Date() : undefined,
-          leaseOwner: completed ? null : deployment.leaseOwner,
-          leaseExpiresAt: completed ? null : deployment.leaseExpiresAt,
+          leaseOwner: completed ? null : undefined,
+          leaseExpiresAt: completed ? null : undefined,
           heartbeatAt: completed ? null : new Date(),
         },
       });
@@ -287,6 +289,8 @@ export class DeploymentExecutionService {
         message: dto.message ?? `Deployment advanced to ${dto.phase}`,
       });
 
+      if (completed) await finalizeDeploymentMirror(tx, executionLease, next);
+      else await assertExecutionLeaseCurrent(tx, executionLease);
       return next;
     });
 
@@ -306,35 +310,58 @@ export class DeploymentExecutionService {
       deploymentId,
       workerId,
     );
+    return this.prisma.$transaction(async tx => {
+      const key = "resourceportal:deployment-runtime:" + deployment.appGroupId;
+      const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS "locked"`;
+      if (!rows[0]?.locked) throw Object.assign(new ConflictException("Deployment runtime mutation is busy"), { code: "DeploymentRuntimeBusy", retryable: true });
+      const guard = async () => {
+        await tx.$queryRaw`SELECT 1`;
+        await this.assertLiveExecutionLease(deploymentId, workerId);
+      };
+      await guard();
+      return this.provisionArtifactsWithFence(deployment, workerId, guard);
+    }, { timeout: 900_000 });
+  }
+
+  private async provisionArtifactsWithFence(
+    deployment: Awaited<ReturnType<DeploymentExecutionService["findWorkerDeploymentOrThrow"]>>,
+    workerId: string,
+    guard: () => Promise<void>,
+  ) {
+    const deploymentId = deployment.id;
     const snapshot = this.parseStackConfig(deployment.stackConfig);
 
+    await guard();
     const registryAuthResult = await this.provisionRegistryAuth(snapshot);
 
     if (!registryAuthResult.success) {
       return this.failProvisioning(
         deploymentId,
+        workerId,
         "RegistryAuthFailed",
         registryAuthResult.message,
         registryAuthResult.details,
       );
     }
 
-    const secretsResult = await this.provisionSecrets(snapshot);
+    const secretsResult = await this.provisionSecrets(snapshot, guard);
 
     if (!secretsResult.success) {
       return this.failProvisioning(
         deploymentId,
+        workerId,
         "SecretProvisioningFailed",
         secretsResult.message,
         secretsResult.details,
       );
     }
 
-    const configsResult = await this.provisionConfigs(snapshot);
+    const configsResult = await this.provisionConfigs(snapshot, guard);
 
     if (!configsResult.success) {
       return this.failProvisioning(
         deploymentId,
+        workerId,
         "ConfigProvisioningFailed",
         configsResult.message,
         configsResult.details,
@@ -348,9 +375,11 @@ export class DeploymentExecutionService {
       })),
     );
 
+    await guard();
     if (volumes.length === 0) {
       return this.recordProvisioningSuccess(
         deploymentId,
+        workerId,
         [
           registryAuthResult.message,
           registryAuthResult.details,
@@ -364,19 +393,22 @@ export class DeploymentExecutionService {
       );
     }
 
-    const result = await this.stackVolumeProvisioner.provisionVolumes(volumes);
+    const result = await this.stackVolumeProvisioner.provisionVolumes(volumes, guard);
 
     if (!result.success) {
       return this.failProvisioning(
         deploymentId,
+        workerId,
         "VolumeProvisioningFailed",
         result.message,
         result.details,
       );
     }
 
+    await guard();
     return this.recordProvisioningSuccess(
       deploymentId,
+        workerId,
       [
         secretsResult.message,
         secretsResult.details,
@@ -468,6 +500,7 @@ export class DeploymentExecutionService {
       renderedStack: string;
       artifactSha256: string;
       appGroupId: string;
+      beforeApply?: () => Promise<void>;
     },
   ) {
     return this.applyWithScopedRegistryAuth(
@@ -482,9 +515,14 @@ export class DeploymentExecutionService {
    * every GPU-backed stack apply, not only at initial deployment admission.
    * The release path refuses to run while a deployment/rollback is active.
    */
+  async verifyRollbackArtifactOwnership(stackConfig: string | null, appGroupId: string, tx: Prisma.TransactionClient) {
+    return this.verifyGpuArtifactOwnership(this.parseStackConfig(stackConfig), appGroupId, tx);
+  }
+
   private async verifyGpuArtifactOwnership(
     snapshot: StackConfigSnapshot,
     appGroupId: string,
+    client: Prisma.TransactionClient = this.prisma,
   ): Promise<boolean> {
     if (!Array.isArray(snapshot.singleApps)) return false;
     const gpuApps: StackConfigSingleApp[] = [];
@@ -505,7 +543,7 @@ export class DeploymentExecutionService {
       return false;
     }
     try {
-      const devices = await this.prisma.gpuDevice.findMany({
+      const devices = await client.gpuDevice.findMany({
         where: { uuid: { in: gpuApps.map((app) => app.resources.gpuUuid!) } },
         select: {
           uuid: true, allocatedSingleAppId: true, allocationState: true,
@@ -546,6 +584,7 @@ export class DeploymentExecutionService {
       renderedStack: string;
       artifactSha256: string;
       appGroupId: string;
+      beforeApply?: () => Promise<void>;
     },
   ) {
     if (!await this.verifyGpuArtifactOwnership(snapshot, params.appGroupId)) {
@@ -569,8 +608,25 @@ export class DeploymentExecutionService {
     }
     const { auth, result } = await this.stackRegistryAuth.withScopedLogin(
       resolved.loginTargets,
-      (dockerConfigPath) =>
-        this.stackApplyService.applyStack({ ...params, dockerConfigPath }),
+      async (dockerConfigPath) => {
+        const { beforeApply, ...applyParams } = params;
+        if (!beforeApply) return this.stackApplyService.applyStack({ ...applyParams, dockerConfigPath });
+        // Share the per-group fence with inspection-only orphan recovery. Do
+        // not wait on another in-flight apply or hold Operation rows during I/O.
+        return this.prisma.$transaction(async tx => {
+          const key = "resourceportal:deployment-runtime:" + params.appGroupId;
+          const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS "locked"`;
+          if (!rows[0]?.locked) throw Object.assign(new ConflictException("Deployment runtime mutation is busy"), { code: "DeploymentRuntimeBusy", retryable: true });
+          const guard = async () => {
+            // Confirm the transaction has not expired/disconnected before any
+            // new Docker mutation. The lease is checked again after auth.
+            await tx.$queryRaw`SELECT 1`;
+            await beforeApply();
+          };
+          await guard();
+          return this.stackApplyService.applyStack({ ...applyParams, dockerConfigPath, beforeMutation: guard });
+        }, { timeout: 900_000 });
+      },
     );
     if (!auth.success || !result) {
       return {
@@ -584,7 +640,7 @@ export class DeploymentExecutionService {
     return result;
   }
 
-  private async provisionSecrets(snapshot: StackConfigSnapshot) {
+  private async provisionSecrets(snapshot: StackConfigSnapshot, guard: () => Promise<void>) {
     const snapshotSecrets = snapshot.singleApps.flatMap((singleApp) =>
       singleApp.secrets.map((secret) => ({
         ...secret,
@@ -654,7 +710,7 @@ export class DeploymentExecutionService {
         }
 
         try {
-          const value = await this.resolveAppGroupSecretPayload(databaseSecret);
+          const value = await this.resolveAppGroupSecretPayload(databaseSecret, guard);
           resolvedSecrets.push({
             dockerSecretName: snapshotSecret.dockerSecretName,
             value,
@@ -693,7 +749,7 @@ export class DeploymentExecutionService {
       });
     }
 
-    return this.stackSecretProvisioner.provisionSecrets(resolvedSecrets);
+    return this.stackSecretProvisioner.provisionSecrets(resolvedSecrets, guard);
   }
 
   private async resolveAppGroupSecretPayload(secret: {
@@ -702,7 +758,7 @@ export class DeploymentExecutionService {
     valueCiphertext: string | null;
     keyVersion: number;
     valueVersion: number;
-  }) {
+  }, guard: () => Promise<void>) {
     if (secret.valueCiphertext) {
       if (secret.keyVersion !== 1) {
         throw new Error(`Unsupported Secret key version ${secret.keyVersion}`);
@@ -721,6 +777,7 @@ export class DeploymentExecutionService {
     // remain on disk; it is no longer a source of truth after this commit.
     const plaintext = await this.secretStorage.readLegacy(secret.storagePath);
     const valueCiphertext = this.secretStorage.seal(plaintext);
+    await guard();
     await this.prisma.secret.updateMany({
       where: {
         id: secret.id,
@@ -735,7 +792,7 @@ export class DeploymentExecutionService {
     return plaintext;
   }
 
-  private provisionConfigs(snapshot: StackConfigSnapshot) {
+  private provisionConfigs(snapshot: StackConfigSnapshot, guard: () => Promise<void>) {
     const configs = snapshot.singleApps.flatMap((singleApp) =>
       singleApp.configs.map((config) => ({
         dockerConfigName:
@@ -753,7 +810,7 @@ export class DeploymentExecutionService {
       };
     }
 
-    return this.stackConfigProvisioner.provisionConfigs(configs);
+    return this.stackConfigProvisioner.provisionConfigs(configs, guard);
   }
 
   private registryCredential(credentialData: Prisma.JsonValue) {
@@ -772,13 +829,15 @@ export class DeploymentExecutionService {
 
   private async failProvisioning(
     deploymentId: string,
+    workerId: string,
     errorCode: string,
     message: string,
     details: string,
   ) {
     const failed = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: workerId, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.Deploying },
         data: {
           status: DeploymentStatus.Failed,
           errorCode,
@@ -796,6 +855,7 @@ export class DeploymentExecutionService {
         message: this.truncate(`${message}\n${details}`, 2000),
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
@@ -804,11 +864,13 @@ export class DeploymentExecutionService {
 
   private async recordProvisioningSuccess(
     deploymentId: string,
+    workerId: string,
     message: string,
   ) {
     const provisioned = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: workerId, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.Deploying },
         data: {
           heartbeatAt: new Date(),
         },
@@ -823,6 +885,7 @@ export class DeploymentExecutionService {
         ),
       });
 
+      await assertExecutionLeaseCurrent(tx, executionLease);
       return next;
     });
 
@@ -838,8 +901,9 @@ export class DeploymentExecutionService {
     this.assertDeploymentIsActive(deployment.status);
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, dto.workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: dto.workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status, phase: deployment.phase },
         data: {
           status: DeploymentStatus.Failed,
           errorCode: dto.errorCode,
@@ -857,10 +921,17 @@ export class DeploymentExecutionService {
         message: dto.errorMessage ?? dto.errorCode,
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
     return mapAppGroupDeployment(updated);
+  }
+
+  async assertLiveExecutionLease(deploymentId: string, owner: string) {
+    await this.prisma.$transaction(async tx => {
+      await lockDeploymentExecution(tx, deploymentId, owner);
+    });
   }
 
   private async findWorkerDeploymentOrThrow(
@@ -877,10 +948,11 @@ export class DeploymentExecutionService {
 
     this.assertDeploymentIsActive(deployment.status);
 
-    if (deployment.leaseOwner !== workerId) {
+    if (deployment.leaseOwner !== workerId || !deployment.leaseExpiresAt || deployment.leaseExpiresAt <= new Date()) {
       throw new ConflictException("Deployment is leased by another worker");
     }
 
+    await this.assertLiveExecutionLease(deploymentId, workerId);
     return deployment;
   }
 
@@ -1401,6 +1473,7 @@ export class DeploymentExecutionService {
 
   private async failDeploymentWithPhase(
     deploymentId: string,
+    workerId: string,
     failure: {
       phase: DeploymentPhase;
       errorCode: string;
@@ -1408,8 +1481,9 @@ export class DeploymentExecutionService {
     },
   ) {
     const failed = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: workerId, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.Deploying },
         data: {
           status: DeploymentStatus.Failed,
           errorCode: failure.errorCode,
@@ -1427,6 +1501,7 @@ export class DeploymentExecutionService {
         message: failure.errorMessage,
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
@@ -1452,12 +1527,18 @@ export class DeploymentExecutionService {
     }
   }
 
-  private calculateLeaseExpiration(leaseSeconds = DEFAULT_LEASE_SECONDS) {
-    return new Date(Date.now() + leaseSeconds * 1000);
+  async ensureDeploymentArtifact(deploymentId: string, authority?: { deploymentId: string; owner: string }) {
+    if (!authority) return this.materializeDeploymentArtifact(this.prisma, deploymentId);
+    return this.prisma.$transaction(async tx => {
+      const lease = await lockDeploymentExecution(tx, authority.deploymentId, authority.owner);
+      const artifact = await this.materializeDeploymentArtifact(tx, deploymentId);
+      await assertExecutionLeaseCurrent(tx, lease);
+      return artifact;
+    });
   }
 
-  async ensureDeploymentArtifact(deploymentId: string) {
-    const current = await this.prisma.appGroupDeployment.findUnique({
+  private async materializeDeploymentArtifact(client: Prisma.TransactionClient, deploymentId: string) {
+    const current = await client.appGroupDeployment.findUnique({
       where: { id: deploymentId },
       select: {
         id: true,
@@ -1476,7 +1557,7 @@ export class DeploymentExecutionService {
       hasProtectedSensitiveEnvironment(current.stackConfig)
     ) {
       if (current.renderedStack) {
-        await this.prisma.appGroupDeployment.update({
+        await client.appGroupDeployment.update({
           where: { id: deploymentId },
           data: {
             renderedStack: null,
@@ -1504,7 +1585,7 @@ export class DeploymentExecutionService {
       }
 
       if (!current.renderedStackSha256) {
-        await this.prisma.appGroupDeployment.updateMany({
+        await client.appGroupDeployment.updateMany({
           where: {
             id: deploymentId,
             renderedStack: current.renderedStack,
@@ -1517,7 +1598,7 @@ export class DeploymentExecutionService {
         });
       }
 
-      const artifact = await this.prisma.appGroupDeployment.findUniqueOrThrow({
+      const artifact = await client.appGroupDeployment.findUniqueOrThrow({
         where: { id: deploymentId },
         select: { renderedStack: true, renderedStackSha256: true },
       });
@@ -1550,7 +1631,7 @@ export class DeploymentExecutionService {
     // deploy/recovery/rollback reuses this immutable artifact.
     const renderedStack = this.renderStack(current.stackConfig);
     const sha256 = deploymentArtifactSha256(renderedStack);
-    await this.prisma.appGroupDeployment.updateMany({
+    await client.appGroupDeployment.updateMany({
       where: { id: deploymentId, renderedStack: null },
       data: {
         renderedStack,
@@ -1559,7 +1640,7 @@ export class DeploymentExecutionService {
       },
     });
 
-    const artifact = await this.prisma.appGroupDeployment.findUniqueOrThrow({
+    const artifact = await client.appGroupDeployment.findUniqueOrThrow({
       where: { id: deploymentId },
       select: { renderedStack: true, renderedStackSha256: true },
     });
@@ -1614,7 +1695,7 @@ export class DeploymentExecutionService {
       workerId,
     );
 
-    const artifact = await this.ensureDeploymentArtifact(deployment.id);
+    const artifact = await this.ensureDeploymentArtifact(deployment.id, { deploymentId: deployment.id, owner: workerId });
     const stackName = this.stackName(deployment.appGroupId);
     const result = await this.applyWithScopedRegistryAuth(
       this.parseStackConfig(deployment.stackConfig), {
@@ -1622,12 +1703,14 @@ export class DeploymentExecutionService {
       renderedStack: artifact.renderedStack,
       artifactSha256: artifact.sha256,
       appGroupId: deployment.appGroupId,
+      beforeApply: async () => { await this.assertLiveExecutionLease(deployment.id, workerId); },
     });
 
     if (result.exitCode !== 0) {
       const failed = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, workerId);
         const next = await tx.appGroupDeployment.update({
-          where: { id: deploymentId },
+          where: { id: deploymentId, leaseOwner: workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status },
           data: {
             status: DeploymentStatus.Failed,
             errorCode: "DockerStackDeployFailed",
@@ -1651,6 +1734,7 @@ export class DeploymentExecutionService {
           ),
         });
 
+        await finalizeDeploymentMirror(tx, executionLease, next);
         return next;
       });
 
@@ -1658,8 +1742,9 @@ export class DeploymentExecutionService {
     }
 
     const applied = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status },
         data: {
           heartbeatAt: new Date(),
         },
@@ -1674,6 +1759,7 @@ export class DeploymentExecutionService {
         ),
       });
 
+      await assertExecutionLeaseCurrent(tx, executionLease);
       return next;
     });
 
@@ -1768,6 +1854,9 @@ export class DeploymentExecutionService {
     }
 
     const completed = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('resourceportal:capacity:swarm', 0)) IS NULL`;
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, workerId);
       const deletedSingleApps = await tx.singleApp.findMany({
         where: {
           appGroupId: deployment.appGroupId,
@@ -1830,7 +1919,7 @@ export class DeploymentExecutionService {
       }
       const isExplicitRollback = deployment.rollbackTargetVersion !== null;
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner: workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status },
         data: {
           phase: DeploymentPhase.Completed,
           status: isExplicitRollback
@@ -1882,6 +1971,7 @@ export class DeploymentExecutionService {
         });
       }
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
@@ -1925,7 +2015,7 @@ export class DeploymentExecutionService {
     });
 
     if (!rollbackTarget?.stackConfig) {
-      return this.failDeploymentWithPhase(deployment.id, {
+      return this.failDeploymentWithPhase(deployment.id, deployment.leaseOwner!, {
         phase: DeploymentPhase.WaitingForRollout,
         errorCode: "RolloutFailed",
         errorMessage: this.truncate(`${message}\n${details}`, 2000),
@@ -1933,8 +2023,9 @@ export class DeploymentExecutionService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, deployment.leaseOwner);
       await tx.appGroupDeployment.update({
-        where: { id: deployment.id },
+        where: { id: deployment.id, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.Deploying },
         data: {
           status: DeploymentStatus.RollingBack,
           phase: DeploymentPhase.RollingBack,
@@ -1956,24 +2047,27 @@ export class DeploymentExecutionService {
         level: "Info",
         message: `Rolling back to deployment v${rollbackTarget.version}`,
       });
+      await assertExecutionLeaseCurrent(tx, executionLease);
     });
 
     const rollbackSnapshot = this.parseStackConfig(rollbackTarget.stackConfig);
     const stackName = this.stackName(deployment.appGroupId);
     const rollbackArtifact = await this.ensureDeploymentArtifact(
-      rollbackTarget.id,
+      rollbackTarget.id, { deploymentId: deployment.id, owner: deployment.leaseOwner! },
     );
     const applyResult = await this.applyWithScopedRegistryAuth(rollbackSnapshot, {
       stackName,
       renderedStack: rollbackArtifact.renderedStack,
       artifactSha256: rollbackArtifact.sha256,
       appGroupId: deployment.appGroupId,
+      beforeApply: async () => { await this.assertLiveExecutionLease(deployment.id, deployment.leaseOwner!); },
     });
 
     if (applyResult.exitCode !== 0) {
       return this.markRollbackFailed(
         deployment.id,
         rollbackTarget.version,
+        deployment.leaseOwner,
         `Rollback stack deploy failed\n${applyResult.command}\n${
           applyResult.stderr ||
           applyResult.stdout ||
@@ -1994,13 +2088,15 @@ export class DeploymentExecutionService {
       return this.markRollbackFailed(
         deployment.id,
         rollbackTarget.version,
+        deployment.leaseOwner,
         `${rolloutResult.message}\n${rolloutResult.details}`,
       );
     }
 
     const rolledBack = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, deployment.leaseOwner);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deployment.id },
+        where: { id: deployment.id, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.RollingBack },
         data: {
           status: DeploymentStatus.RolledBack,
           phase: DeploymentPhase.Completed,
@@ -2025,6 +2121,7 @@ export class DeploymentExecutionService {
         message: `Rolled back to deployment v${rollbackTarget.version}`,
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
@@ -2034,11 +2131,13 @@ export class DeploymentExecutionService {
   private async markRollbackFailed(
     deploymentId: string,
     rollbackTargetVersion: number,
+    leaseOwner: string | null,
     message: string,
   ) {
     const failed = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, leaseOwner);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId },
+        where: { id: deploymentId, leaseOwner, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.RollingBack },
         data: {
           status: DeploymentStatus.RollbackFailed,
           phase: DeploymentPhase.Completed,
@@ -2066,6 +2165,7 @@ export class DeploymentExecutionService {
         ),
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 

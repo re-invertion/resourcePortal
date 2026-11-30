@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import { DeploymentPhase, DeploymentStatus } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import type { PrismaService } from "../prisma/prisma.service";
@@ -72,7 +73,8 @@ describe("new deployment artifact generation", () => {
     const update = vi.fn((args: DeploymentUpdateArgs) =>
       Promise.resolve({ ...deployment, ...args.data }),
     );
-    const tx: FakeTransaction = {
+    const tx = {
+      ...liveDeploymentLeaseFixture("worker-a"),
       appGroupDeployment: { update },
       deploymentEvent: { create: vi.fn().mockResolvedValue({}) },
     };

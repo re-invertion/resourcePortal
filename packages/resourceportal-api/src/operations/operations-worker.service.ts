@@ -1,4 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
+import { withDeploymentExecutionSignal } from "../internal/deployment-execution-lease";
 import {
   operationCorrelationId,
   structuredLog,
@@ -86,36 +87,63 @@ export class OperationsWorkerService {
       message: `Operation execution started by worker ${workerId}`,
       details: { attempt: operation.attempt, workerId },
     });
-    await this.safePublish(operation, "Running", "ExecutionStarted", {
+    await this.safePublish(operation, operation.status, "ExecutionStarted", {
       attempt: operation.attempt,
       workerId,
     });
 
+    // Deployment claims carry a unique per-attempt lease token, not just a
+    // process name that another container or restarted Worker may reuse.
+    const executionOwner = operation.leaseOwner;
+    if (!executionOwner) throw new Error("Claimed Operation has no lease owner");
     const heartbeatIntervalMs = Math.max(
       1_000,
       Math.floor((leaseSeconds * 1_000) / 3),
     );
+    const isDeployment = operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK";
+    const fencedRuntime = isDeployment || /^(APP_GROUP|SINGLE_APP)_(START|STOP|RESTART)$/.test(operation.type);
+    const controller = new AbortController();
+    let renewing = false;
     const heartbeat = setInterval(() => {
-      void this.repository
-        .heartbeat(operation.id, workerId, leaseSeconds)
-        .catch(() => undefined);
+      if (renewing || controller.signal.aborted) return;
+      renewing = true;
+      void this.repository.heartbeat(operation.id, executionOwner, leaseSeconds)
+        .then(renewed => { if (fencedRuntime && !renewed) controller.abort(); })
+        .catch(() => { if (fencedRuntime) controller.abort(); })
+        .finally(() => { renewing = false; });
     }, heartbeatIntervalMs);
 
     try {
       let execution: OperationExecutionResult;
       try {
         const executor = this.registry.resolve(operation.type);
-        execution = await executor.execute(operation);
+        execution = fencedRuntime
+          ? await withDeploymentExecutionSignal(controller.signal, () => executor.execute(operation))
+          : await executor.execute(operation);
       } catch (error: unknown) {
-        return await this.handleExecutionError(operation, workerId, error);
+        if (fencedRuntime && controller.signal.aborted) return null;
+        return await this.handleExecutionError(operation, executionOwner, error);
       }
 
+      if (execution.alreadyFinalized) {
+        const terminal = await this.repository.getOperationById(operation.id);
+        if (!terminal || !["Succeeded", "RolledBack", "Failed", "RollbackFailed"].includes(terminal.status) ||
+            terminal.attempt !== operation.attempt) return null;
+        const success = terminal.status === "Succeeded" || terminal.status === "RolledBack";
+        const protectedRecovery = (terminal.input as Record<string, unknown> | null)?.rollbackReconciliation;
+        await this.safePublish(terminal, terminal.status,
+          protectedRecovery && success ? "RollbackReconciliationCompleted" : success ? "ExecutionSucceeded" : "ExecutionFailed",
+          terminal.result);
+        return terminal;
+      }
+
+      if (fencedRuntime && controller.signal.aborted) return null;
       // This compare-and-set is the authority boundary. A null result means the
       // lease was lost and another Worker may already own/replay the Operation.
       // Never emit a terminal event from the stale execution in that case.
       const completed = await this.repository.markSucceeded(
         operation.id,
-        workerId,
+        executionOwner,
         execution.result ?? null,
         execution.resourceId,
         execution.terminalStatus ?? "Succeeded",
@@ -157,9 +185,27 @@ export class OperationsWorkerService {
   ) {
     const errorCode = operationErrorCode(error);
     const errorMessage = operationErrorMessage(error);
+    // A worker that lost either mirror cannot terminalize the other one.
+    if (errorCode === "DeploymentLeaseLost" || errorCode === "RollbackReconciliationLeaseLost" || errorCode === "RuntimeLeaseLost")
+      return null;
+    // A runtime fence or mirrored lease conflict does not execute deployment
+    // work. The repository refunds that claim, even on the last budget slot.
+    const nonConsumingContention =
+      ((operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK") &&
+      operation.resourceType === "AppGroupDeployment" &&
+      operation.resourceId === operation.id &&
+      (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive")) ||
+      (/^(APP_GROUP|SINGLE_APP)_(START|STOP|RESTART)$/.test(operation.type) && errorCode === "RuntimeGroupBusy");
+    const marker = (operation.input as Record<string, unknown> | null)?.rollbackReconciliation as
+      { protocol?: string; requestedAt?: string } | undefined;
+    const contentionStart = (marker?.protocol === "inspection-v1" || marker?.protocol === "restore-v1" || marker?.protocol === "restore-v2") && typeof marker.requestedAt === "string"
+      ? Date.parse(marker.requestedAt)
+      : operation.startedAt?.getTime() ?? operation.createdAt.getTime();
+    const withinContentionBudget = Number.isFinite(contentionStart) &&
+      Date.now() >= contentionStart && Date.now() - contentionStart < 30 * 60 * 1000;
     const canRetry =
       isRetryableOperationError(error) &&
-      operation.attempt < operation.maxAttempts;
+      (nonConsumingContention ? withinContentionBudget : operation.attempt < operation.maxAttempts);
 
     if (canRetry) {
       const retryDelayMs = computeRetryDelayMs(operation.attempt);
@@ -179,22 +225,22 @@ export class OperationsWorkerService {
         attempt: operation.attempt,
         errorCode,
         errorMessage,
-        nextAttemptAt: nextAttemptAt.toISOString(),
+        nextAttemptAt: pending.nextAttemptAt.toISOString(),
       };
       await this.safeAppendEvent(operation.id, {
         phase: operation.phase,
         level: "Warn",
         event: "RetryScheduled",
-        message: `Operation retry scheduled after ${retryDelayMs}ms`,
+        message: `Operation retry scheduled for ${details.nextAttemptAt}`,
         details,
       });
-      await this.safePublish(operation, "Pending", "RetryScheduled", details);
+      await this.safePublish(operation, pending.status, "RetryScheduled", details);
       this.logOperation("warn", "worker.operation.retry_scheduled", operation, {
         workerId,
         attempt: operation.attempt,
         errorCode,
         errorMessage,
-        nextAttemptAt: nextAttemptAt.toISOString(),
+        nextAttemptAt: details.nextAttemptAt,
       });
       return pending;
     }

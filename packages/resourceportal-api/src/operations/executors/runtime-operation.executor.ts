@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
-import { DeploymentStatus, RuntimeState } from "@prisma/client";
+import { DeploymentStatus, RuntimeState, type Prisma } from "@prisma/client";
+import { assertDeploymentExecutionNotAborted, databaseClock } from "../../internal/deployment-execution-lease";
 import { StackRuntimeService } from "../../internal/stack-runtime.service";
 import { PrismaService } from "../../prisma/prisma.service";
 import type { OperationExecutor } from "../operation-executor";
@@ -35,21 +36,66 @@ export class RuntimeOperationExecutor implements OperationExecutor {
   ) {}
 
   async execute(operation: OperationRecord) {
-    if (operation.type.startsWith("APP_GROUP_")) {
-      return this.executeAppGroup(operation);
-    }
-    return this.executeSingleApp(operation);
+    const resourceId = this.requireResourceId(operation);
+    const isGroup = operation.type.startsWith("APP_GROUP_");
+    const appGroupId = isGroup ? resourceId : this.input(operation).appGroupId;
+    if (typeof appGroupId !== "string" || !operation.tenantId || !operation.leaseOwner ||
+        operation.resourceType !== (isGroup ? "AppGroup" : "SingleApp") ||
+        this.input(operation).appGroupId !== appGroupId ||
+        (!isGroup && this.input(operation).singleAppId !== resourceId))
+      throw this.error("OperationInputInvalid", "Runtime Operation identity unverified", false);
+    const tenantId = operation.tenantId;
+    return this.prisma.$transaction(async tx => {
+      const key = "resourceportal:deployment-runtime:" + appGroupId;
+      const [lock] = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS "locked"`;
+      if (!lock?.locked) throw this.error("RuntimeGroupBusy", "AppGroup runtime fence is busy", true);
+      const group = await tx.appGroup.findFirst({
+        where: { id: appGroupId, tenantId, status: { not: "Deleting" } },
+        select: { currentDeploymentVersion: true },
+      });
+      if (!group) throw this.error("AppGroupMissing", "App Group not found", false);
+      const guard = async () => {
+        assertDeploymentExecutionNotAborted();
+        // Keep the advisory lock transaction live; use fresh reads at
+        // READ COMMITTED and the database wall clock after the reads.
+        const live = await tx.operation.findFirst({
+          where: { id: operation.id, tenantId, resourceId,
+            resourceType: operation.resourceType, type: operation.type, status: "Running",
+            attempt: operation.attempt, leaseOwner: operation.leaseOwner },
+          select: { leaseExpiresAt: true },
+        });
+        const current = await tx.appGroup.findFirst({
+          where: { id: appGroupId, tenantId, status: { not: "Deleting" },
+            currentDeploymentVersion: group.currentDeploymentVersion,
+            ...(!isGroup ? { singleApps: { some: { id: resourceId } } } : {}) },
+          select: { id: true },
+        });
+        const active = await tx.appGroupDeployment.findFirst({
+          where: { appGroupId, status: { in: ["Pending", "Deploying", "RollingBack"] } },
+          select: { id: true },
+        });
+        const now = await databaseClock(tx);
+        assertDeploymentExecutionNotAborted();
+        if (!live?.leaseExpiresAt || live.leaseExpiresAt <= now)
+          throw this.error("RuntimeLeaseLost", "Runtime Operation lease lost", false);
+        if (!current || active) throw this.error("RuntimeDeploymentActive", "Runtime Operation superseded by deployment", false);
+      };
+      await guard();
+      const result = await (isGroup ? this.executeAppGroup(operation, tx, guard) : this.executeSingleApp(operation, tx, guard));
+      await guard();
+      return result;
+    }, { timeout: 900_000 });
   }
 
-  private async executeAppGroup(operation: OperationRecord) {
+  private async executeAppGroup(operation: OperationRecord, tx: Prisma.TransactionClient, guard: () => Promise<void>) {
     const appGroupId = this.requireResourceId(operation);
-    const appGroup = await this.prisma.appGroup.findUnique({
+    const appGroup = await tx.appGroup.findUnique({
       where: { id: appGroupId },
       include: { singleApps: { orderBy: { createdAt: "asc" } } },
     });
     if (!appGroup) throw this.error("AppGroupMissing", "App Group not found", false);
 
-    const names = await this.deployedServiceNames(appGroup.id, appGroup.currentDeploymentVersion);
+    const names = await this.deployedServiceNames(tx, appGroup.id, appGroup.currentDeploymentVersion);
     const stackName = this.stackName(appGroup.id);
 
     if (operation.type === "APP_GROUP_RESTART") {
@@ -69,7 +115,7 @@ export class RuntimeOperationExecutor implements OperationExecutor {
       if (targets.length === 0) {
         return { resourceId: appGroup.id, result: { restartedServices: 0 } };
       }
-      const results = await this.runtime.restartServices(targets);
+      const results = await this.runtime.restartServices(targets, false, guard);
       this.assertRuntimeResults(results);
       return { resourceId: appGroup.id, result: { restartedServices: targets.length } };
     }
@@ -93,21 +139,21 @@ export class RuntimeOperationExecutor implements OperationExecutor {
         },
       ];
     });
-    await this.applyScaleTargets(targets);
+    await this.applyScaleTargets(targets, guard);
     return {
       resourceId: appGroup.id,
       result: { scaledServices: targets.length, runtimeState: appGroup.runtimeState },
     };
   }
 
-  private async executeSingleApp(operation: OperationRecord) {
+  private async executeSingleApp(operation: OperationRecord, tx: Prisma.TransactionClient, guard: () => Promise<void>) {
     const singleAppId = this.requireResourceId(operation);
     const input = this.input(operation);
     const appGroupId = typeof input.appGroupId === "string" ? input.appGroupId : null;
     if (!appGroupId) {
       throw this.error("OperationInputInvalid", "SingleApp runtime operation requires appGroupId", false);
     }
-    const appGroup = await this.prisma.appGroup.findUnique({
+    const appGroup = await tx.appGroup.findUnique({
       where: { id: appGroupId },
       include: { singleApps: { orderBy: { createdAt: "asc" } } },
     });
@@ -115,7 +161,7 @@ export class RuntimeOperationExecutor implements OperationExecutor {
     const singleApp = appGroup.singleApps.find((item) => item.id === singleAppId);
     if (!singleApp) throw this.error("SingleAppMissing", "SingleApp not found", false);
 
-    const names = await this.deployedServiceNames(appGroup.id, appGroup.currentDeploymentVersion);
+    const names = await this.deployedServiceNames(tx, appGroup.id, appGroup.currentDeploymentVersion);
     const deployedService = names.get(singleApp.id);
     if (!deployedService) {
       if (operation.type === "SINGLE_APP_RESTART") {
@@ -137,7 +183,7 @@ export class RuntimeOperationExecutor implements OperationExecutor {
       ) {
         throw this.error("RestartPreconditionChanged", "SingleApp was stopped or deleted before its queued restart could execute", false);
       }
-      const results = await this.runtime.restartServices([target], true);
+      const results = await this.runtime.restartServices([target], true, guard);
       this.assertRuntimeResults(results, true);
       return { resourceId: singleApp.id, result: { restartedServices: 1 } };
     }
@@ -149,19 +195,19 @@ export class RuntimeOperationExecutor implements OperationExecutor {
       !singleApp.pendingDeletion
         ? this.deployedReplicaTarget(deployedService)
         : 0;
-    await this.applyScaleTargets([{ ...target, singleAppId, replicas }]);
+    await this.applyScaleTargets([{ ...target, singleAppId, replicas }], guard);
     return { resourceId: singleApp.id, result: { replicas } };
   }
 
-  private async applyScaleTargets(targets: ScaleTarget[]) {
+  private async applyScaleTargets(targets: ScaleTarget[], guard: () => Promise<void>) {
     if (targets.length === 0) return;
-    const results = await this.runtime.scaleServices(targets);
+    const results = await this.runtime.scaleServices(targets, guard);
     this.assertRuntimeResults(results);
   }
 
-  private async deployedServiceNames(appGroupId: string, currentVersion: number | null) {
+  private async deployedServiceNames(tx: Prisma.TransactionClient, appGroupId: string, currentVersion: number | null) {
     if (currentVersion === null) return new Map<string, DeployedService>();
-    const deployment = await this.prisma.appGroupDeployment.findFirst({
+    const deployment = await tx.appGroupDeployment.findFirst({
       where: {
         appGroupId,
         version: currentVersion,

@@ -29,6 +29,7 @@ describe("v0.2 runtime capacity boundary", () => {
     const tenantId = "00000000-0000-0000-0000-000000000201";
     const persistedUpdate = vi.fn();
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
       appGroup: {
         findFirst: vi.fn().mockResolvedValue({
           id: appGroupId,
@@ -93,6 +94,7 @@ describe("v0.2 runtime capacity boundary", () => {
     const tenantId = "00000000-0000-0000-0000-000000000202";
     const order: string[] = [];
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
       appGroup: {
         findFirst: vi.fn().mockImplementation(() => {
           order.push("read");
@@ -175,6 +177,7 @@ describe("v0.2 runtime capacity boundary", () => {
     const tenantId = "00000000-0000-0000-0000-000000000203";
     const order: string[] = [];
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
       appGroup: {
         findFirst: vi.fn().mockImplementation(() => {
           order.push("read");

@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { DeploymentPhase, DeploymentStatus } from "@prisma/client";
 import { PrismaService } from "../prisma/prisma.service";
+import { assertExecutionLeaseCurrent, lockDeploymentExecution } from "../internal/deployment-execution-lease";
 import {
   CapacityPreflightService,
   type CapacityDeploymentSnapshot,
@@ -30,13 +31,12 @@ export class CapacityDeploymentAdmissionService {
         return admission;
       }
 
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, deployment.leaseOwner);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deployment.id },
+        where: { id: deployment.id, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: executionLease.now }, status: DeploymentStatus.Deploying, phase: DeploymentPhase.Validating },
         data: {
           phase: DeploymentPhase.PreparingArtifacts,
           status: DeploymentStatus.Deploying,
-          leaseOwner: deployment.leaseOwner,
-          leaseExpiresAt: deployment.leaseExpiresAt,
           heartbeatAt: new Date(),
         },
       });
@@ -50,6 +50,7 @@ export class CapacityDeploymentAdmissionService {
         },
       });
 
+      await assertExecutionLeaseCurrent(tx, executionLease);
       return {
         success: true as const,
         deployment: next,

@@ -50,7 +50,7 @@ export function parseStorageNode(line: string): StorageNodeReadiness {
 export class StackVolumeProvisionerService {
   constructor(private readonly config: ConfigService) {}
 
-  async provisionVolumes(volumes: ProvisionVolume[]): Promise<ProvisionResult> {
+  async provisionVolumes(volumes: ProvisionVolume[], beforeMutation?: () => Promise<void>): Promise<ProvisionResult> {
     if (volumes.length === 0) {
       return {
         success: true,
@@ -115,7 +115,7 @@ export class StackVolumeProvisionerService {
         details: `${eligibleNodes.length} eligible storage nodes`,
       };
     }
-    const serviceName = `rp-volume-runtime-probe-${randomUUID().slice(0, 8)}`;
+    const serviceName = `rp-volume-runtime-probe-${randomUUID()}`;
     const probeNonce = randomUUID().replaceAll("-", "");
     const runtimeRoot = this.config.get<string>(
       "RESOURCE_VOLUME_RUNTIME_ROOT",
@@ -125,6 +125,7 @@ export class StackVolumeProvisionerService {
       "STORAGE_REMOTE_VALIDATION_IMAGE",
       "alpine:3.20",
     );
+    await beforeMutation?.();
     const create = await this.runDocker([
       "service",
       "create",
@@ -183,8 +184,19 @@ export class StackVolumeProvisionerService {
         details: `${runtimeRoot} is writable on eligible nodes`,
       };
     } finally {
-      await this.runDocker(["service", "rm", serviceName]).catch(() => undefined);
+      await this.removeOwnedProbe(create.stdout.trim(), beforeMutation);
     }
+  }
+
+  private async removeOwnedProbe(helperId: string, beforeMutation?: () => Promise<void>) {
+    // Cleanup is itself a mutation. A denied cleanup deliberately fails the
+    // provisioning result instead of reporting success from a stale worker.
+    await beforeMutation?.();
+    if (!/^[a-z0-9]{20,64}$/.test(helperId)) {
+      throw new Error("Volume probe service identity could not be verified");
+    }
+    const removed = await this.runDocker(["service", "rm", helperId]);
+    if (removed.exitCode !== 0) throw new Error("Volume probe cleanup failed");
   }
 
   private async waitForGlobalCompletion(serviceName: string, nodeCount: number) {

@@ -53,7 +53,14 @@ const commands = {
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/billing"],
   ],
   "recovery-safety": [
-    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-smoke.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-lease-expiry.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-protocol.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-dual-lease.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-ordinary-orphan.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-restoration.cjs"],
+    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/internal/stack-artifact-fencing.spec.ts", "src/internal/explicit-rollback-completion.spec.ts", "src/internal/deployment-artifact-generation.spec.ts"],
+    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts", "src/internal/stage6-worker-recovery.spec.ts"],
   ],
   "cross-node-storage": [
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/storage-backends", "src/internal/stack-volume-provisioner.service.spec.ts"],
@@ -301,6 +308,7 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/internal\/nvidia-gpu-(?:rollout-cleanup|release-admission|rollback-ownership|detach-proof|release-transfer)\.spec\.ts$/, ["gpu-security", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-rollout\.service\.ts$/, ["gpu-security", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/explicit-rollback-completion\.spec\.ts$/, ["gpu-security", "deployment-rollout"]],
+  [/^packages\/resourceportal-api\/src\/internal\/deployment-artifact-generation\.spec\.ts$/, ["recovery-safety", "deployment-rollout"]],
 
   [/^packages\/resourceportal-api\/src\/platform-infrastructure\/(?:nvidia-gpu-|swarm-gpu-node-probe-router)/, ["gpu-security", "platform-release"]],
   // GPU recovery touches worker observation, admin authorization and the
@@ -322,6 +330,7 @@ const classifiers = [
   [/^test\/installer\/test-gpu-readiness\.sh$/, ["gpu-security", "installer"]],
   [/^test\/installer\/test-gpu-swarm-gate-safety\.sh$/, ["gpu-security", "installer"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-runtime\.service\.ts$/, ["gpu-security", "deployment-rollout"]],
+  [/^packages\/resourceportal-api\/src\/internal\/stack-runtime-observed\.spec\.ts$/, ["recovery-safety", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/app-group-delete-operation\.executor(?:\.spec)?\.ts$/, ["gpu-security", "operations"]],
 
   // The HTTP entrypoint owns rate limiting and the global security/CSRF
@@ -335,7 +344,7 @@ const classifiers = [
   // SingleApp restart uses the app admission lock, leased worker operations and
   // Swarm runtime convergence. Register both implementation and regression files;
   // do not let Fast Fix skip the real operations and application suites.
-  [/^packages\/resourceportal-api\/src\/app-groups\/(?:app-group-runtime-operations\.service|single-app-restart-dedup\.spec)\.ts$/, ["applications", "operations", "worker"]],
+  [/^packages\/resourceportal-api\/src\/app-groups\/(?:app-group-runtime-operations\.service|single-app-restart-dedup\.spec|stage15-runtime-capacity\.spec)\.ts$/, ["applications", "operations", "worker"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/runtime-operation\.executor(?:\.spec)?\.ts$/, ["operations", "worker"]],
   [/^packages\/resourceportal-api\/src\/operations\/(?:operations-worker\.service(?:\.spec)?|operations\.service)\.ts$/, ["operations", "worker"]],
   // LAN Attachment retirements affect durable topology operations and the tenant
@@ -473,6 +482,10 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/billing\/(?:billing-preflight\.guard(?:\.spec)?|billing-worker\.service|deployed-compute-allocation(?:\.spec)?)\.ts$/, ["billing-correctness"]],
   [/^packages\/resourceportal-api\/src\/disaster-recovery\/.*\.ts$/, ["recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/internal\/(deployment-recovery\.service|stage6-worker-recovery\.spec)\.ts$/, ["recovery-safety", "registry-auth"]],
+  // #539: tenant/RBAC recovery and dual-lease fencing are release-critical.
+  [/^test\/deployment-recovery-swarm\/vm108-(?:smoke|lease-expiry|protocol|dual-lease|ordinary-orphan|restoration)\.cjs$/, ["recovery-safety", "deployment-rollout", "worker"]],
+  [/^packages\/resourceportal-api\/src\/operations\/(?:operations\.(?:controller|service)(?:\.spec)?|executors\/deployment-operation\.executor)\.ts$/, ["operations", "security", "worker", "recovery-safety"]],
+  [/^packages\/resourceportal-api\/src\/capacity\/capacity-deployment-admission\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "worker", "quota-security"]],
   [/^packages\/resourceportal-api\/src\/internal\/runtime-drift-reconciler\.pagination\.spec\.ts$/, ["recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/internal\/runtime-drift-reconciler\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "gpu-security", "worker"]],
   // Deployment placement labels drive SingleApp-to-Gate routing isolation.
@@ -481,6 +494,8 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/internal\/v020-placement-networking\.spec\.ts$/, ["networking", "platform-release"]],
   [/^packages\/resourceportal-api\/src\/internal\/(?:stack-rollout\.service(?:\.spec)?|deployment-mount-paths\.spec)\.ts$/, ["deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-apply\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "registry-auth"]],
+  [/^packages\/resourceportal-api\/src\/internal\/(?:deployment-execution-lease|stack-(?:secret|config)-provisioner\.service|stack-artifact-fencing\.spec)\.ts$/, ["recovery-safety", "deployment-rollout", "worker"]],
+  [/^packages\/resourceportal-api\/test\/fixtures\/deployment-execution-lease\.ts$/, ["recovery-safety", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-volume-provisioner\.service(?:\.spec)?\.ts$/, ["cross-node-storage"]],
   [/^packages\/resourceportal-api\/src\/storage-backends\/(?:nfs-remote-access-validator\.service(?:\.spec)?|shared-nfs-probe(?:\.spec)?|storage-backends\.service)\.ts$/, ["cross-node-storage"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/volume-operation\.executors(?:\.spec)?\.ts$/, ["volume-operations"]],
