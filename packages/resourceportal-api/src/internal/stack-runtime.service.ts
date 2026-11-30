@@ -742,8 +742,10 @@ export class StackRuntimeService {
    */
   async inspectOwnedOrphanServices(stackName: string, allowedNames: ReadonlySet<string>) {
     if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return null;
-    const listed = await this.runDocker(["service", "ls", "--no-trunc", "--format", "{{.ID}}|{{.Name}}"]);
-    const labelled = await this.runDocker(["service", "ls", "--no-trunc", "--filter",
+    // Docker service ls has no --no-trunc option (including Docker 29).
+    // Treat its usually 12-character IDs only as discovery references.
+    const listed = await this.runDocker(["service", "ls", "--format", "{{.ID}}|{{.Name}}"]);
+    const labelled = await this.runDocker(["service", "ls", "--filter",
       "label=com.docker.stack.namespace=" + stackName, "--format", "{{.ID}}|{{.Name}}"]);
     if (listed.exitCode !== 0 || labelled.exitCode !== 0) return null;
     const parse = (output: string) => {
@@ -751,9 +753,10 @@ export class StackRuntimeService {
         const [id, name, extra] = line.split("|");
         return { id, name, extra };
       });
-      if (rows.some(row => !/^[a-z0-9]{20,40}$/.test(row.id) ||
+      if (rows.some(row => !/^(?:[a-z0-9]{12}|[a-z0-9]{20,40})$/.test(row.id) ||
         !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(row.name) || row.extra !== undefined) ||
-        new Set(rows.map(row => row.id)).size !== rows.length ||
+        // Also reject prefix collisions between full and abbreviated IDs.
+        new Set(rows.map(row => row.id.slice(0, 12))).size !== rows.length ||
         new Set(rows.map(row => row.name)).size !== rows.length) return null;
       return rows;
     };
@@ -764,20 +767,29 @@ export class StackRuntimeService {
     if (prefix.length !== owned.length ||
         owned.some(row => !allowedNames.has(row.name) ||
           !prefix.some(match => match.id === row.id && match.name === row.name))) return null;
+    const resolved: Array<{ id: string; name: string }> = [];
     for (const row of owned) {
-      if (!await this.verifyOrphanServiceIdentity(row, stackName)) return null;
+      // Inspect by the listed reference, then verify the exact returned
+      // name, namespace and full immutable ID against the list entry.
+      const id = await this.resolveOrphanServiceIdentity(row, stackName);
+      if (!id || resolved.some(service => service.id === id)) return null;
+      resolved.push({ id, name: row.name });
     }
-    return owned.map(({ id, name }) => ({ id, name }));
+    return resolved;
   }
 
-  private async verifyOrphanServiceIdentity(row: { id: string; name: string }, stackName: string) {
+  private async resolveOrphanServiceIdentity(row: { id: string; name: string }, stackName: string): Promise<string | null> {
     const inspected = await this.runDocker(["service", "inspect", row.id, "--format", "{{json .}}"]);
-    if (inspected.exitCode !== 0) return false;
+    if (inspected.exitCode !== 0) return null;
     try {
-      const spec = JSON.parse(inspected.stdout) as { ID?: unknown; Spec?: { Name?: unknown; Labels?: Record<string, unknown> } };
-      return spec.ID === row.id && spec.Spec?.Name === row.name &&
-        spec.Spec.Labels?.["com.docker.stack.namespace"] === stackName;
-    } catch { return false; }
+      const spec = JSON.parse(inspected.stdout) as { ID?: unknown; Spec?: { Name?: unknown; Labels?: Record<string, unknown> } } | null;
+      const id = spec?.ID;
+      if (typeof id !== "string" || !/^[a-z0-9]{20,40}$/.test(id) ||
+          (row.id.length === 12 ? !id.startsWith(row.id) : id !== row.id) ||
+          spec?.Spec?.Name !== row.name ||
+          spec.Spec.Labels?.["com.docker.stack.namespace"] !== stackName) return null;
+      return id;
+    } catch { return null; }
   }
 
   /** Remove only exact proven service IDs, never a stack, network, volume,
@@ -786,7 +798,7 @@ export class StackRuntimeService {
     const rows = await this.inspectOwnedOrphanServices(stackName, allowedNames);
     if (!rows) return false;
     for (const row of rows) {
-      if (!await this.verifyOrphanServiceIdentity(row, stackName)) return false;
+      if (await this.resolveOrphanServiceIdentity(row, stackName) !== row.id) return false;
       await beforeMutation();
       const removed = await this.runDocker(["service", "rm", row.id]);
       if (removed.exitCode !== 0) return false;

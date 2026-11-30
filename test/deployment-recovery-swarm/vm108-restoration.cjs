@@ -31,12 +31,13 @@ const result=(stdout='',exitCode=0)=>({stdout,stderr:'',exitCode,command:'simula
 const runtime=new StackRuntimeService({get:()=>undefined});
 runtime.runDocker=async args=>{
  if(args[0]==='service'&&args[1]==='ls'){
+  assert.ok(!args.includes('--no-trunc'),'Docker service ls rejects --no-trunc');
   const format=args[args.indexOf('--format')+1];
   const rows=args.includes('--filter')?live.filter(r=>r.namespace===current.stackName):live;
-  return result(rows.map(row=>format==='{{.ID}}|{{.Name}}'?row.id+'|'+row.name:format==='{{.ID}}'?row.id:row.name).join('\n'));
+  return result(rows.map(row=>format==='{{.ID}}|{{.Name}}'?row.id.slice(0,12)+'|'+row.name:format==='{{.ID}}'?row.id:row.name).join('\n'));
  }
  if(args[0]==='service'&&args[1]==='inspect'){
-  const row=live.find(x=>x.id===args[2]||x.name===args[2]);
+  const row=live.find(x=>x.id===args[2]||x.id.slice(0,12)===args[2]||x.name===args[2]);
   return row?result(JSON.stringify({ID:row.id,Spec:{Name:row.name,Labels:{'com.docker.stack.namespace':row.namespace},Mode:{Replicated:{Replicas:1}},TaskTemplate:{ContainerSpec:{Image:row.image}}}})):result('',1);
  }
  if(args[0]==='service'&&args[1]==='rm'){

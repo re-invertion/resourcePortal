@@ -206,7 +206,8 @@ describe("SEC-08 scoped cleanup and SEC-09 runtime fencing", () => {
   beforeEach(() => spawnMock.mockReset());
   const id = "abcde12345abcde12345abcde";
   const name = "rp_stack_web";
-  const inventory = id + "|" + name;
+  const shortId = id.slice(0, 12);
+  const inventory = shortId + "|" + name;
   const spec = JSON.stringify({ ID: id, Spec: { Name: name, Labels: { "com.docker.stack.namespace": "rp_stack" } } });
   it("rechecks authority after inspecting the exact service ID before cleanup", async () => {
     spawnMock.mockImplementationOnce(() => dockerProcess(inventory))
@@ -217,6 +218,67 @@ describe("SEC-08 scoped cleanup and SEC-09 runtime fencing", () => {
     await expect(service().removeOwnedOrphanServices("rp_stack", new Set([name]), guard)).rejects.toThrow("lease lost");
     expect(spawnMock).toHaveBeenCalledTimes(4);
     expect(guard).toHaveBeenCalledOnce();
+  });
+  it("F01 resolves the real Docker CLI abbreviated list ID and removes only the full ID", async () => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(spec))
+      .mockImplementationOnce(() => dockerProcess(spec))
+      .mockImplementationOnce(() => dockerProcess());
+    const guard = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    await expect(service().removeOwnedOrphanServices("rp_stack", new Set([name]), guard)).resolves.toBe(true);
+    expect(spawnMock.mock.calls.map(call => call[1] as unknown)).toEqual([
+      ["service", "ls", "--format", "{{.ID}}|{{.Name}}"],
+      ["service", "ls", "--filter", "label=com.docker.stack.namespace=rp_stack", "--format", "{{.ID}}|{{.Name}}"],
+      ["service", "inspect", shortId, "--format", "{{json .}}"],
+      ["service", "inspect", id, "--format", "{{json .}}"],
+      ["service", "rm", id],
+    ]);
+    expect(guard).toHaveBeenCalledOnce();
+  });
+  it.each([
+    [shortId + "|" + name, ""],
+    [shortId + "|" + name, shortId + "|rp_stack_unknown"],
+    [shortId + "|rp_stack_unknown", shortId + "|rp_stack_unknown"],
+    [shortId + "|" + name, "zzzzzzzzzzzz|" + name],
+    [inventory + "\n" + id + "|unrelated", inventory],
+    [inventory + "\n" + inventory, inventory],
+    ["bad|" + name, "bad|" + name],
+  ])("F01 rejects incomplete or ambiguous inventory: %s / %s", async (all, labelled) => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(all))
+      .mockImplementationOnce(() => dockerProcess(labelled));
+    const guard = vi.fn<() => Promise<void>>();
+    await expect(service().removeOwnedOrphanServices("rp_stack", new Set([name]), guard)).resolves.toBe(false);
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(guard).not.toHaveBeenCalled();
+  });
+  it.each([
+    JSON.stringify({ ID: shortId, Spec: { Name: name, Labels: { "com.docker.stack.namespace": "rp_stack" } } }),
+    JSON.stringify({ ID: "z".repeat(25), Spec: { Name: name, Labels: { "com.docker.stack.namespace": "rp_stack" } } }),
+    JSON.stringify({ ID: id, Spec: { Name: "rp_stack_other", Labels: { "com.docker.stack.namespace": "rp_stack" } } }),
+    JSON.stringify({ ID: id, Spec: { Name: name, Labels: { "com.docker.stack.namespace": "another_stack" } } }),
+    "null",
+    "not-json",
+  ])("F01 refuses mismatched inspected identity: %s", async output => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(output));
+    const guard = vi.fn<() => Promise<void>>();
+    await expect(service().removeOwnedOrphanServices("rp_stack", new Set([name]), guard)).resolves.toBe(false);
+    expect(spawnMock).toHaveBeenCalledTimes(3);
+    expect(guard).not.toHaveBeenCalled();
+  });
+  it("F01 rejects changed full identity on the second inspection", async () => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(inventory))
+      .mockImplementationOnce(() => dockerProcess(spec))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify({
+        ID: shortId + "z".repeat(13), Spec: { Name: name, Labels: { "com.docker.stack.namespace": "rp_stack" } },
+      })));
+    const guard = vi.fn<() => Promise<void>>();
+    await expect(service().removeOwnedOrphanServices("rp_stack", new Set([name]), guard)).resolves.toBe(false);
+    expect(spawnMock).toHaveBeenCalledTimes(4);
+    expect(guard).not.toHaveBeenCalled();
   });
   it("checks authority before every scale mutation, not just the first one", async () => {
     spawnMock.mockImplementationOnce(() => dockerProcess());
