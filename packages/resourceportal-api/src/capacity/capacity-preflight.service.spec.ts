@@ -67,6 +67,32 @@ describe("Stage 15 capacity preflight", () => {
     service = new CapacityPreflightService();
   });
 
+  it.each([true, false])("only credits a verified exact orphan absence boundary (proof=%s)", async valid => {
+    platform({ cpuNano: 2_000_000_000n, memoryBytes: 2_048n });
+    const candidate = deploymentSnapshot();
+    const id = "00000000-0000-0000-0000-000000000301";
+    const correlationId = "00000000-0000-0000-0000-000000000401";
+    const group = candidate.appGroup;
+    const findMirrors = vi.fn().mockResolvedValue([{
+      id, resourceId: id, tenantId: valid ? group.tenantId : "wrong-tenant",
+      input: { deploymentId: id, appGroupId: group.id, version: 2, correlationId,
+        rollbackReconciliation: { protocol: "inspection-v1", mode: "runtime-absent", targetId: null, targetVersion: null } },
+      result: { deploymentId: id, version: 2, deploymentStatus: "Failed", phase: "Completed",
+        rollbackTargetVersion: null, reconciliationOnly: true, runtimeAbsentVerified: true },
+    }]);
+    Object.assign(tx, { operation: { findMany: findMirrors } });
+    findDeployments.mockResolvedValue([
+      { appGroupId: group.id, version: 1, status: DeploymentStatus.Failed, phase: DeploymentPhase.ApplyingStack, stackConfig: serializedSnapshot(candidate) },
+      { id, appGroupId: group.id, version: 2, status: DeploymentStatus.Failed, phase: DeploymentPhase.Completed,
+        errorCode: "OrphanRuntimeAbsentVerified", correlationId, appGroup: { tenantId: group.tenantId },
+        leaseOwner: null, leaseExpiresAt: null, rollbackTargetVersion: null, stackConfig: serializedSnapshot(candidate) },
+    ]);
+    const result = await service.admitDeployment(tx, candidate);
+    expect(result.success).toBe(valid);
+    if (!valid) expect(result).toMatchObject({ errorCode: "InsufficientCapacity" });
+    expect(findMirrors).toHaveBeenCalledOnce();
+  });
+
   function platform(input?: {
     health?: string;
     cpuNano?: bigint;

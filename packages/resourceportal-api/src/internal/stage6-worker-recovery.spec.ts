@@ -450,7 +450,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
 });
 
 describe("#539 orphan rollback reconciliation", () => {
-  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean; historicalImage?: string; observedImage?: string } = {}) {
+  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean; historicalImage?: string; observedImage?: string; absent?: boolean; servicesAbsent?: boolean; sibling?: boolean } = {}) {
     const groupId = "app-group-1";
     const tenantId = "tenant-1";
     const targetConfig = JSON.stringify({
@@ -461,15 +461,15 @@ describe("#539 orphan rollback reconciliation", () => {
       }],
     });
     const target = deployment({ id: "deployment-1", version: 1, status: DeploymentStatus.Succeeded, phase: DeploymentPhase.Completed, stackConfig: targetConfig });
-    const failed = deployment({ status: DeploymentStatus.RollingBack, phase: DeploymentPhase.RollingBack, rollbackTargetVersion: 1, stackConfig: targetConfig });
+    const failed = deployment({ status: DeploymentStatus.RollingBack, phase: DeploymentPhase.RollingBack, rollbackTargetVersion: options.absent ? null : 1, stackConfig: targetConfig });
     const input = {
       deploymentId: failed.id, appGroupId: groupId, correlationId: failed.correlationId, version: failed.version,
-      rollbackReconciliation: { protocol: "inspection-v1", requestedAt: new Date().toISOString(), key: "recover-1", requestedBy: "actor-1", targetId: target.id, targetVersion: 1 },
+      rollbackReconciliation: { protocol: "inspection-v1", requestedAt: new Date().toISOString(), key: "recover-1", requestedBy: "actor-1", targetId: options.absent ? null : target.id, targetVersion: options.absent ? null : 1, mode: options.absent ? "runtime-absent" : "previous-version" },
     };
     const operation = { id: failed.id, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment", resourceId: failed.id, tenantId,
       status: "RollingBack", leaseOwner: failed.leaseOwner, leaseExpiresAt: failed.leaseExpiresAt, attempt: 2, input };
     const observed = [{ name: "rp_app_group_1_api", image: options.observedImage ?? ("registry.example.test/api@sha256:" + "a".repeat(64)), desiredReplicas: 1, runningReplicas: 1 }];
-    const complete = { ...failed, status: DeploymentStatus.RolledBack, phase: DeploymentPhase.Completed };
+    const complete = { ...failed, status: options.absent ? DeploymentStatus.Failed : DeploymentStatus.RolledBack, phase: DeploymentPhase.Completed };
     const updateDeployment = vi.fn().mockResolvedValue(complete);
     const updateOperation = vi.fn().mockResolvedValue({});
     const audit = vi.fn().mockResolvedValue({});
@@ -483,13 +483,15 @@ describe("#539 orphan rollback reconciliation", () => {
       )),
       operation: { findFirst: vi.fn().mockResolvedValueOnce(operation).mockResolvedValue(options.leaseLost ? null : operation), update: updateOperation },
       appGroupDeployment: {
-        findFirst: vi.fn().mockResolvedValue(failed),
+        findFirst: vi.fn((args: { where?: { id?: unknown } }) => Promise.resolve(
+          typeof args.where?.id === "object" ? options.sibling ? failed : null : failed,
+        )),
         findUniqueOrThrow: vi.fn().mockResolvedValue(failed),
         findUnique: vi.fn().mockResolvedValue(target),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         update: updateDeployment,
       },
-      appGroup: { findFirst: vi.fn().mockResolvedValue({ id: groupId, name: "example", status: "Ready", currentDeploymentVersion: 1,
+      appGroup: { findFirst: vi.fn().mockResolvedValue({ id: groupId, name: "example", status: "Ready", currentDeploymentVersion: options.absent ? null : 1,
         tenant: { name: "fixture" }, singleApps: [{ id: "single-app-1", name: "api" }] }), update: vi.fn().mockResolvedValue({}) },
       deploymentEvent: { create: vi.fn().mockResolvedValue({}) },
       operationEvent: { create: vi.fn().mockResolvedValue({}) },
@@ -501,10 +503,11 @@ describe("#539 orphan rollback reconciliation", () => {
     };
     const apply = vi.fn();
     const inspectStackServices = vi.fn().mockResolvedValue(observed);
+    const verifyStackServicesAbsent = vi.fn().mockResolvedValue(options.servicesAbsent !== false);
     const recovery = recoveryService(prisma, { verifyRollbackArtifactOwnership: verifyOwnership, applyDeploymentArtifactWithRegistryAuth: apply },
-      { verifyStackTaskCensus: census }, { inspectStackServices });
+      { verifyStackTaskCensus: census }, { inspectStackServices, verifyStackServicesAbsent });
     return { recovery, operation: operation as unknown as import("../operations/operation.types").OperationRecord,
-      updateDeployment, updateOperation, audit, census, apply, tx, inspectStackServices };
+      updateDeployment, updateOperation, audit, census, apply, tx, inspectStackServices, verifyStackServicesAbsent };
   }
 
   it("finalizes both records only after repeated census and ownership proof, never applies the stack", async () => {
@@ -544,4 +547,22 @@ describe("#539 orphan rollback reconciliation", () => {
     expect(f.audit).not.toHaveBeenCalled();
     expect(f.apply).not.toHaveBeenCalled();
   });
+
+  it("closes a first-deployment orphan as Failed only after repeated absence proof", async () => {
+    const f = fixture({ absent: true });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).resolves.toMatchObject({ status: "Failed" });
+    expect(f.verifyStackServicesAbsent).toHaveBeenCalledTimes(4);
+    expect(f.census).toHaveBeenCalledTimes(2);
+    expect(f.updateOperation).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "Failed", errorCode: "OrphanRuntimeAbsentVerified" }) as unknown }));
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+  it.each([{ absent: true, servicesAbsent: false }, { absent: true, census: false }, { absent: true, sibling: true }, { sibling: true }])(
+    "retains active conservative state for missing absence proof or another active deployment: %j", async options => {
+      const f = fixture(options);
+      await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toThrow();
+      expect(f.updateOperation).not.toHaveBeenCalled();
+      expect(f.updateDeployment).not.toHaveBeenCalled();
+      expect(f.apply).not.toHaveBeenCalled();
+    },
+  );
 });

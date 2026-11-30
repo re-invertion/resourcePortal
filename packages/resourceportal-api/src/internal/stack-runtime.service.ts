@@ -23,7 +23,7 @@ export class StackRuntimeService {
     subnet: string;
     networkId: string;
     tenantId: string;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     const network = await this.inspectNetwork(input.networkName);
     if (network.success) {
       return { success: true, changed: false };
@@ -31,6 +31,8 @@ export class StackRuntimeService {
     if (!network.missing) {
       return { success: false, changed: false, error: network.error };
     }
+
+    await beforeMutation?.();
 
     const create = await this.runDocker([
       "network",
@@ -295,14 +297,15 @@ export class StackRuntimeService {
   async reconcileAppGroupNetwork(input: {
     networkName: string;
     traefikRequired: boolean;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     this.assertManagedAppGroupNetwork(input.networkName);
-    const ensured = await this.ensureAppGroupNetwork(input.networkName);
+    const ensured = await this.ensureAppGroupNetwork(input.networkName, beforeMutation);
     if (!ensured.success) return ensured;
 
     const membership = await this.reconcileTraefikNetworkMembership(
       input.networkName,
       input.traefikRequired,
+      beforeMutation,
     );
     if (!membership.success) {
       return {
@@ -320,18 +323,18 @@ export class StackRuntimeService {
   async reconcileLegacyIngressNetwork(input: {
     networkName: string;
     required: boolean;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     this.assertManagedLegacyIngressNetwork(input.networkName);
     return input.required
-      ? this.ensureLegacyIngressNetwork(input.networkName)
-      : this.removeLegacyIngressNetwork(input.networkName);
+      ? this.ensureLegacyIngressNetwork(input.networkName, beforeMutation)
+      : this.removeLegacyIngressNetwork(input.networkName, beforeMutation);
   }
 
   async reconcileServiceNetwork(input: {
     serviceName: string;
     networkName: string;
     required: boolean;
-  }) {
+  }, beforeMutation?: () => Promise<void>) {
     this.assertManagedTenantNetwork(input.networkName);
     const network = await this.inspectNetwork(input.networkName);
     if (!network.success) {
@@ -355,6 +358,8 @@ export class StackRuntimeService {
       return { success: true, changed: false };
     }
 
+    await beforeMutation?.();
+
     const update = await this.runDocker([
       "service",
       "update",
@@ -374,7 +379,7 @@ export class StackRuntimeService {
         };
   }
 
-  async detachServiceFromPreV020SharedIngress(input: { serviceName: string }) {
+  async detachServiceFromPreV020SharedIngress(input: { serviceName: string }, beforeMutation?: () => Promise<void>) {
     const networkName = this.preV020SharedIngressNetworkName();
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
@@ -397,6 +402,8 @@ export class StackRuntimeService {
       return { success: true, changed: false };
     }
 
+    await beforeMutation?.();
+
     const update = await this.runDocker([
       "service",
       "update",
@@ -416,7 +423,7 @@ export class StackRuntimeService {
         };
   }
 
-  private async removeAppGroupNetwork(networkName: string) {
+  private async removeAppGroupNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     this.assertManagedAppGroupNetwork(networkName);
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
@@ -428,8 +435,11 @@ export class StackRuntimeService {
     const membership = await this.reconcileTraefikNetworkMembership(
       networkName,
       false,
+      beforeMutation,
     );
     if (!membership.success) return membership;
+
+    await beforeMutation?.();
 
     const remove = await this.runDocker(["network", "rm", networkName]);
     if (remove.exitCode !== 0 && !this.isMissingNetwork(remove.stderr)) {
@@ -445,7 +455,7 @@ export class StackRuntimeService {
     return { success: true, changed: true };
   }
 
-  private async ensureAppGroupNetwork(networkName: string) {
+  private async ensureAppGroupNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     const network = await this.inspectNetwork(networkName);
     if (network.success) {
       return { success: true, changed: false };
@@ -453,6 +463,8 @@ export class StackRuntimeService {
     if (!network.missing) {
       return { success: false, changed: false, error: network.error };
     }
+
+    await beforeMutation?.();
 
     const create = await this.runDocker([
       "network",
@@ -477,13 +489,14 @@ export class StackRuntimeService {
         };
   }
 
-  private async ensureLegacyIngressNetwork(networkName: string) {
+  private async ensureLegacyIngressNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     let changed = false;
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
       if (!network.missing) {
         return { success: false, changed: false, error: network.error };
       }
+      await beforeMutation?.();
       const create = await this.runDocker([
         "network",
         "create",
@@ -511,6 +524,7 @@ export class StackRuntimeService {
     const membership = await this.reconcileTraefikNetworkMembership(
       networkName,
       true,
+      beforeMutation,
     );
     if (!membership.success) {
       return {
@@ -525,7 +539,7 @@ export class StackRuntimeService {
     };
   }
 
-  private async removeLegacyIngressNetwork(networkName: string) {
+  private async removeLegacyIngressNetwork(networkName: string, beforeMutation?: () => Promise<void>) {
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
       return network.missing
@@ -536,8 +550,11 @@ export class StackRuntimeService {
     const membership = await this.reconcileTraefikNetworkMembership(
       networkName,
       false,
+      beforeMutation,
     );
     if (!membership.success) return membership;
+
+    await beforeMutation?.();
 
     const remove = await this.runDocker(["network", "rm", networkName]);
     if (remove.exitCode !== 0 && !this.isMissingNetwork(remove.stderr)) {
@@ -556,6 +573,7 @@ export class StackRuntimeService {
   private async reconcileTraefikNetworkMembership(
     networkName: string,
     required: boolean,
+    beforeMutation?: () => Promise<void>,
   ) {
     const network = await this.inspectNetwork(networkName);
     if (!network.success) {
@@ -575,6 +593,8 @@ export class StackRuntimeService {
     if (attached === required) {
       return { success: true, changed: false };
     }
+
+    await beforeMutation?.();
 
     const update = await this.runDocker([
       "service",
@@ -709,6 +729,20 @@ export class StackRuntimeService {
       normalized.includes("no such service") ||
       normalized.includes("service not found")
     );
+  }
+
+  /** Read-only absence proof. A failed stack-services lookup is NOT proof
+   * of absence. Check both the namespace label and all service names. */
+  async verifyStackServicesAbsent(stackName: string): Promise<boolean> {
+    if (!/^[a-z0-9_-]{1,128}$/.test(stackName)) return false;
+    const labelled = await this.runDocker([
+      "service", "ls", "--filter", "label=com.docker.stack.namespace=" + stackName, "--format", "{{.ID}}",
+    ]);
+    if (labelled.exitCode !== 0 || labelled.stdout.trim()) return false;
+    const services = await this.runDocker(["service", "ls", "--format", "{{.Name}}"]);
+    if (services.exitCode !== 0) return false;
+    return services.stdout.split("\n").filter(Boolean).every(name =>
+      /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name) && !name.startsWith(stackName + "_"));
   }
 
   async inspectStackServices(

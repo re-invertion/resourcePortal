@@ -8,7 +8,7 @@ vi.mock("node:child_process", () => ({ spawn: spawnMock }));
 
 import { StackRuntimeService } from "./stack-runtime.service";
 
-function dockerProcess(stdout = "", exitCode = 0) {
+function dockerProcess(stdout = "", exitCode = 0, stderr = "") {
   const child = new EventEmitter() as EventEmitter & {
     stdout: PassThrough;
     stderr: PassThrough;
@@ -20,7 +20,7 @@ function dockerProcess(stdout = "", exitCode = 0) {
   queueMicrotask(() => {
     if (stdout) child.stdout.write(stdout);
     child.stdout.end();
-    child.stderr.end();
+    child.stderr.end(stderr);
     child.emit("close", exitCode, null);
   });
   return child;
@@ -138,5 +138,66 @@ describe("immutable service identity for inspection-only rollback", () => {
     spawnMock.mockImplementationOnce(() => dockerProcess(summary))
       .mockImplementationOnce(() => dockerProcess(output));
     await expect(service().inspectStackServices("rp_stack", { requireImmutableImage: true })).resolves.toBeNull();
+  });
+});
+
+describe("SEC-07 nested network mutation fencing", () => {
+  beforeEach(() => spawnMock.mockReset());
+  const missing = () => dockerProcess("", 1, "network not found");
+  const existing = () => dockerProcess("fixture-network-id");
+  const lost = () => Promise.reject(new Error("lease lost"));
+  const appNetwork = "rp-appgroup-fixture";
+  const legacyNetwork = "rp-ingress-fixture";
+  it("denies tenant network creation after inspection", async () => {
+    spawnMock.mockImplementationOnce(missing);
+    await expect(service().reconcileTenantNetwork({
+      networkName: "rp-tenant-fixture", subnet: "10.0.0.0/24", networkId: "fixture", tenantId: "fixture",
+    }, lost)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+  it("denies AppGroup network creation after inspection", async () => {
+    spawnMock.mockImplementationOnce(missing);
+    await expect(service().reconcileAppGroupNetwork({ networkName: appNetwork, traefikRequired: true }, lost)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+  it("denies legacy network creation after inspection", async () => {
+    spawnMock.mockImplementationOnce(missing);
+    await expect(service().reconcileLegacyIngressNetwork({ networkName: legacyNetwork, required: true }, lost)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+  });
+  it("denies Traefik attachment after both network and service inspections", async () => {
+    spawnMock.mockImplementationOnce(existing).mockImplementationOnce(existing)
+      .mockImplementationOnce(() => dockerProcess("unrelated-network"));
+    await expect(service().reconcileAppGroupNetwork({ networkName: appNetwork, traefikRequired: true }, lost)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledTimes(3);
+  });
+  it("denies legacy Traefik detachment after inspection", async () => {
+    spawnMock.mockImplementationOnce(existing).mockImplementationOnce(existing)
+      .mockImplementationOnce(existing);
+    await expect(service().reconcileLegacyIngressNetwork({ networkName: legacyNetwork, required: false }, lost)).rejects.toThrow("lease lost");
+    expect(spawnMock).toHaveBeenCalledTimes(3);
+  });
+  it("rechecks before removing a legacy network even after authorized detach", async () => {
+    spawnMock.mockImplementationOnce(existing).mockImplementationOnce(existing)
+      .mockImplementationOnce(existing).mockImplementationOnce(() => dockerProcess());
+    const guard = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("lease lost"));
+    await expect(service().reconcileLegacyIngressNetwork({ networkName: legacyNetwork, required: false }, guard)).rejects.toThrow("lease lost");
+    expect(guard).toHaveBeenCalledTimes(2);
+    expect(spawnMock).toHaveBeenCalledTimes(4);
+  });
+});
+describe("SEC-08 service absence evidence", () => {
+  beforeEach(() => spawnMock.mockReset());
+  it("requires successful namespace and complete service name lists", async () => {
+    spawnMock.mockImplementationOnce(() => dockerProcess())
+      .mockImplementationOnce(() => dockerProcess("unrelated_stack_api"));
+    await expect(service().verifyStackServicesAbsent("rp_stack")).resolves.toBe(true);
+  });
+  it.each([
+    ["service-id", "", 0], ["", "rp_stack_web", 0], ["", "", 1],
+  ] as const)("fails closed with unexpected namespace or service list: %s %s %s", async (labelled, names, code) => {
+    spawnMock.mockImplementationOnce(() => dockerProcess(labelled))
+      .mockImplementationOnce(() => dockerProcess(names, code));
+    await expect(service().verifyStackServicesAbsent("rp_stack")).resolves.toBe(false);
   });
 });

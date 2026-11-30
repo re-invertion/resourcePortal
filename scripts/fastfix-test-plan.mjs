@@ -57,6 +57,7 @@ const commands = {
     ["node", "--check", "test/deployment-recovery-swarm/vm108-lease-expiry.cjs"],
     ["node", "--check", "test/deployment-recovery-swarm/vm108-protocol.cjs"],
     ["node", "--check", "test/deployment-recovery-swarm/vm108-dual-lease.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-ordinary-orphan.cjs"],
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/internal/stack-artifact-fencing.spec.ts", "src/internal/explicit-rollback-completion.spec.ts", "src/internal/deployment-artifact-generation.spec.ts"],
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts", "src/internal/stage6-worker-recovery.spec.ts"],
   ],
@@ -481,7 +482,7 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/disaster-recovery\/.*\.ts$/, ["recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/internal\/(deployment-recovery\.service|stage6-worker-recovery\.spec)\.ts$/, ["recovery-safety", "registry-auth"]],
   // #539: tenant/RBAC recovery and dual-lease fencing are release-critical.
-  [/^test\/deployment-recovery-swarm\/vm108-(?:smoke|lease-expiry|protocol|dual-lease)\.cjs$/, ["recovery-safety", "deployment-rollout", "worker"]],
+  [/^test\/deployment-recovery-swarm\/vm108-(?:smoke|lease-expiry|protocol|dual-lease|ordinary-orphan)\.cjs$/, ["recovery-safety", "deployment-rollout", "worker"]],
   [/^packages\/resourceportal-api\/src\/operations\/(?:operations\.(?:controller|service)(?:\.spec)?|executors\/deployment-operation\.executor)\.ts$/, ["operations", "security", "worker", "recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/capacity\/capacity-deployment-admission\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "worker", "quota-security"]],
   [/^packages\/resourceportal-api\/src\/internal\/runtime-drift-reconciler\.pagination\.spec\.ts$/, ["recovery-safety"]],

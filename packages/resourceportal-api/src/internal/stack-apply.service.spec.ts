@@ -361,6 +361,7 @@ describe("#539 runtime mutation fencing", () => {
       appGroupId, dockerConfigPath: "/tmp/fixture-docker-config", beforeMutation,
     })).rejects.toThrow("lease lost");
     expect(runtime.reconcileAppGroupNetwork).toHaveBeenCalledOnce();
+    expect(runtime.reconcileAppGroupNetwork.mock.calls[0]?.[1]).toBe(beforeMutation);
     expect(spawnMock).not.toHaveBeenCalled();
   });
 });

@@ -590,6 +590,44 @@ export class CapacityPreflightService {
     });
   }
 
+  /** A verified empty first-deployment runtime is a capacity boundary, not a
+   * successful deployment. An error string alone is not authoritative: require
+   * the exact atomic Operation mirror and reconciliation input/result. */
+  private async verifiedAbsenceBoundaries(tx: Prisma.TransactionClient, rows: Array<{
+    id: string; appGroupId: string; version: number; status: DeploymentStatus;
+    phase: DeploymentPhase; errorCode: string | null; correlationId: string;
+    leaseOwner: string | null; leaseExpiresAt: Date | null; rollbackTargetVersion: number | null;
+    appGroup: { tenantId: string };
+  }>) {
+    const candidates = rows.filter(row => row.status === DeploymentStatus.Failed &&
+      row.phase === DeploymentPhase.Completed && row.errorCode === "OrphanRuntimeAbsentVerified" &&
+      row.leaseOwner === null && row.leaseExpiresAt === null && row.rollbackTargetVersion === null);
+    const result = new Map<string, number>();
+    if (!candidates.length) return result;
+    const mirrors = await tx.operation.findMany({
+      where: { id: { in: candidates.map(row => row.id) }, status: "Failed", phase: "Completed",
+        resourceType: "AppGroupDeployment", type: { in: ["APP_GROUP_DEPLOY", "APP_GROUP_ROLLBACK"] },
+        errorCode: "OrphanRuntimeAbsentVerified", leaseOwner: null, leaseExpiresAt: null },
+      select: { id: true, tenantId: true, resourceId: true, input: true, result: true },
+    });
+    for (const candidate of candidates) {
+      const mirror = mirrors.find(row => row.id === candidate.id && row.resourceId === candidate.id &&
+        row.tenantId === candidate.appGroup.tenantId);
+      const input = mirror?.input as Record<string, unknown> | null;
+      const marker = input?.rollbackReconciliation as Record<string, unknown> | undefined;
+      const proof = mirror?.result as Record<string, unknown> | null;
+      if (!input || input.deploymentId !== candidate.id || input.appGroupId !== candidate.appGroupId ||
+          input.version !== candidate.version || input.correlationId !== candidate.correlationId ||
+          marker?.protocol !== "inspection-v1" || marker.mode !== "runtime-absent" ||
+          marker.targetId !== null || marker.targetVersion !== null ||
+          proof?.deploymentId !== candidate.id || proof.version !== candidate.version ||
+          proof.deploymentStatus !== "Failed" || proof.phase !== "Completed" || proof.rollbackTargetVersion !== null ||
+          proof.reconciliationOnly !== true || proof.runtimeAbsentVerified !== true) continue;
+      result.set(candidate.appGroupId, Math.max(result.get(candidate.appGroupId) ?? 0, candidate.version));
+    }
+    return result;
+  }
+
   private async inFlightSnapshots(
     tx: Prisma.TransactionClient,
     excludedAppGroupId?: string,
@@ -603,7 +641,9 @@ export class CapacityPreflightService {
           { status: DeploymentStatus.Failed, phase: { in: POSSIBLY_APPLIED_PHASES } },
         ],
       },
-      select: { stackConfig: true, appGroupId: true, version: true, status: true },
+      select: { id: true, stackConfig: true, appGroupId: true, version: true, status: true, phase: true,
+        errorCode: true, correlationId: true, leaseOwner: true, leaseExpiresAt: true, rollbackTargetVersion: true,
+        appGroup: { select: { tenantId: true } } },
     });
     const groupIds = [...new Set(rows.map(row => row.appGroupId).filter(Boolean))];
     const successes = groupIds.length ? await tx.appGroupDeployment.findMany({
@@ -611,6 +651,7 @@ export class CapacityPreflightService {
       orderBy: { version: "desc" },
       select: { appGroupId: true, version: true, status: true, rollbackTargetVersion: true, stackConfig: true },
     }) : [];
+    const absence = await this.verifiedAbsenceBoundaries(tx, rows);
     const snapshots: CapacityDeploymentSnapshot[] = [];
     for (const row of rows) {
       const boundary = successes.find(success => success.appGroupId === row.appGroupId);
@@ -619,6 +660,7 @@ export class CapacityPreflightService {
         : boundary;
       if (boundary && !previous) return null;
       if (boundary && boundary.version > row.version) continue;
+      if (!boundary && row.version <= (absence.get(row.appGroupId) ?? -1)) continue;
       const snapshot = this.parseSnapshot(row.stackConfig);
       if (!snapshot) return null;
       if (previous) {
@@ -769,6 +811,8 @@ export class CapacityPreflightService {
         ],
       },
       select: {
+        id: true, errorCode: true, correlationId: true, leaseOwner: true, leaseExpiresAt: true,
+        appGroup: { select: { tenantId: true } },
         appGroupId: true,
         version: true,
         status: true,
@@ -778,6 +822,7 @@ export class CapacityPreflightService {
       },
     });
 
+    const absence = await this.verifiedAbsenceBoundaries(tx, deployments);
     const byAppGroup = new Map<string, DeploymentReservationRow[]>();
     for (const deployment of deployments) {
       const rows = byAppGroup.get(deployment.appGroupId) ?? [];
@@ -795,7 +840,7 @@ export class CapacityPreflightService {
         : boundary;
       if (boundary && !succeeded) return this.platformUnavailable(`Cannot account restored capacity for AppGroup ${boundary.appGroupId}`);
       const active = rows.filter(row =>
-        (!boundary || row.version > boundary.version) &&
+        row.version > (boundary?.version ?? absence.get(row.appGroupId) ?? -1) &&
         (row.status === DeploymentStatus.RollbackFailed ||
           (row.status === DeploymentStatus.Failed && POSSIBLY_APPLIED_PHASES.includes(row.phase)) ||
           ((row.status === DeploymentStatus.Deploying || row.status === DeploymentStatus.RollingBack) &&

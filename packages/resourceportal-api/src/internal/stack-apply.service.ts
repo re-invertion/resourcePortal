@@ -103,7 +103,7 @@ export class StackApplyService {
         subnet: network.overlayCidr,
         networkId: network.id,
         tenantId: network.tenantId,
-      });
+      }, ...(params.beforeMutation ? [params.beforeMutation] : []));
       if (!result.success) {
         return {
           command: `prepare tenant network ${network.swarmNetworkName}`,
@@ -124,11 +124,11 @@ export class StackApplyService {
         ? await this.runtime.reconcileAppGroupNetwork({
             networkName: appGroupNetwork,
             traefikRequired: topology.traefikRequired,
-          })
+          }, ...(params.beforeMutation ? [params.beforeMutation] : []))
         : await this.runtime.reconcileLegacyIngressNetwork({
             networkName: legacyIngressNetwork,
             required: topology.traefikRequired,
-          });
+          }, ...(params.beforeMutation ? [params.beforeMutation] : []));
     if (!prepared.success) {
       return {
         command: `prepare ${topology.mode} App Group network`,
@@ -182,8 +182,10 @@ export class StackApplyService {
           .reconcileLegacyIngressNetwork({
             networkName: legacyIngressNetwork,
             required: false,
-          })
-          .catch(() => undefined);
+          }, ...(params.beforeMutation ? [params.beforeMutation] : []))
+          .catch((error: unknown) => {
+            if (params.beforeMutation) throw error;
+          });
       }
       return { ...result, stackName: params.stackName };
     } finally {

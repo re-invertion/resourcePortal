@@ -503,15 +503,40 @@ export class OperationsRepository {
         (expiry !== null && expiry > now) || (owner !== null && expiry === null);
       if (activeLease(operation.leaseOwner, operation.leaseExpiresAt) ||
           activeLease(deployment.leaseOwner, deployment.leaseExpiresAt)) throw new ConflictException("DeploymentLeaseActive");
-      if (!["Failed", "RollbackFailed"].includes(operation.status) || deployment.status !== "RollingBack" ||
-          deployment.phase !== "RollingBack" || deployment.rollbackTargetVersion === null ||
+      if (!["Failed", "RollbackFailed"].includes(operation.status) ||
+          !["Pending", "Deploying", "RollingBack"].includes(deployment.status) ||
+          !["Ready", "Error"].includes(deployment.appGroup.status) ||
           operation.attempt >= 2147483647) throw new ConflictException("RollbackReconciliationNotEligible");
-      const target = await tx.appGroupDeployment.findFirst({
-        where: { appGroupId: deployment.appGroupId, version: deployment.rollbackTargetVersion, status: "Succeeded", stackConfig: { not: null } },
+      // Restore only the last committed version, not an arbitrary requested
+      // rollback target or the failed deployment itself. Preserve prior
+      // phase/status in the durable request event.
+      const latest = await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId }, orderBy: { version: "desc" },
         select: { id: true },
       });
-      if (!target || deployment.rollbackTargetVersion >= deployment.version) throw new ConflictException("RollbackTargetUnverified");
-      const marker = { protocol: "inspection-v1", requestedAt: now.toISOString(), key, requestedBy: actor.id, targetId: target.id, targetVersion: deployment.rollbackTargetVersion };
+      const otherActive = await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, id: { not: deployment.id },
+          status: { in: ["Pending", "Deploying", "RollingBack"] } },
+        select: { id: true },
+      });
+      if (latest?.id !== deployment.id || otherActive) throw new ConflictException("RollbackReservationBoundaryUnverified");
+      const targetVersion = deployment.appGroup.currentDeploymentVersion;
+      const target = targetVersion === null ? null : await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, version: targetVersion, status: "Succeeded", stackConfig: { not: null } },
+        select: { id: true },
+      });
+      if (targetVersion !== null && (!target || targetVersion >= deployment.version))
+        throw new ConflictException("RollbackTargetUnverified");
+      if (targetVersion === null && await tx.appGroupDeployment.findFirst({
+        where: { appGroupId: deployment.appGroupId, status: { in: ["Succeeded", "RolledBack"] } },
+        select: { id: true },
+      })) throw new ConflictException("RollbackTargetUnverified");
+      const marker = {
+        protocol: "inspection-v1", requestedAt: now.toISOString(), key, requestedBy: actor.id,
+        targetId: target?.id ?? null, targetVersion, mode: target ? "previous-version" : "runtime-absent",
+        sourceStatus: deployment.status, sourcePhase: deployment.phase,
+        previousRollbackTargetVersion: deployment.rollbackTargetVersion,
+      };
       const updated = await tx.operation.update({
         where: { id: operationId },
         data: {
@@ -524,12 +549,13 @@ export class OperationsRepository {
       });
       await tx.appGroupDeployment.update({
         where: { id: deployment.id },
-        data: { leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null },
+        data: { status: "RollingBack", phase: "RollingBack", rollbackTargetVersion: targetVersion,
+          leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null },
       });
       await tx.operationEvent.create({
         data: {
           operationId, phase: "RollingBack", level: "Info", event: "RollbackReconciliationRequested",
-          message: "Authorized inspection-only rollback reconciliation requested",
+          message: "Authorized inspection-only orphan deployment reconciliation requested",
           details: { ...marker, correlationId: deployment.correlationId, previousStatus: operation.status,
             previousErrorCode: operation.errorCode, previousErrorMessage: operation.errorMessage,
             previousAttempt: operation.attempt, previousMaxAttempts: operation.maxAttempts },

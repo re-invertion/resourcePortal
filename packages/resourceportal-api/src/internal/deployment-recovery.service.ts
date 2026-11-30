@@ -83,15 +83,18 @@ export class DeploymentRecoveryService {
     const tenantId = operation.tenantId;
     const id = operation.id;
     const input = operation.input as Record<string, unknown> | null;
-    const marker = input?.rollbackReconciliation as { protocol?: string; requestedAt?: string; key?: string; requestedBy?: string; targetId?: string; targetVersion?: number } | undefined;
+    const marker = input?.rollbackReconciliation as { protocol?: string; requestedAt?: string; key?: string; requestedBy?: string; targetId?: string | null; targetVersion?: number | null; mode?: string; sourceStatus?: string; sourcePhase?: string; previousRollbackTargetVersion?: number | null } | undefined;
     const reject = (reason: string): never => { throw Object.assign(new ConflictException(reason), { code: reason, retryable: reason === "DeploymentRuntimeBusy" || reason === "DeploymentLeaseActive" }); };
     if (!owner || !tenantId || operation.resourceId !== id ||
         operation.resourceType !== "AppGroupDeployment" ||
         !["APP_GROUP_DEPLOY", "APP_GROUP_ROLLBACK"].includes(operation.type) ||
         operation.status !== "RollingBack" || marker?.protocol !== "inspection-v1" ||
         typeof marker.requestedAt !== "string" || !Number.isFinite(Date.parse(marker.requestedAt)) ||
-        !marker.targetId || !marker.key || !marker.requestedBy ||
-        !Number.isSafeInteger(marker.targetVersion)) return reject("RollbackReconciliationIdentityUnverified");
+        !marker.key || !marker.requestedBy ||
+        (marker.mode === "runtime-absent"
+          ? marker.targetId !== null || marker.targetVersion !== null
+          : (marker.mode !== undefined && marker.mode !== "previous-version") ||
+            !marker.targetId || !Number.isSafeInteger(marker.targetVersion))) return reject("RollbackReconciliationIdentityUnverified");
     const databaseNow = async (tx: Prisma.TransactionClient) => {
       const [row] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT clock_timestamp() AS "now"`;
       if (!row?.now) return reject("RollbackReconciliationClockUnavailable");
@@ -113,7 +116,10 @@ export class DeploymentRecoveryService {
       const current = (live?.input as Record<string, unknown> | null)?.rollbackReconciliation as typeof marker;
       if (!live || !current || current.protocol !== marker.protocol || current.requestedAt !== marker.requestedAt ||
           current.key !== marker.key || current.targetId !== marker.targetId ||
-          current.targetVersion !== marker.targetVersion || current.requestedBy !== marker.requestedBy) return reject("RollbackReconciliationLeaseLost");
+          current.targetVersion !== marker.targetVersion || current.requestedBy !== marker.requestedBy ||
+          current.mode !== marker.mode || current.sourceStatus !== marker.sourceStatus ||
+          current.sourcePhase !== marker.sourcePhase ||
+          current.previousRollbackTargetVersion !== marker.previousRollbackTargetVersion) return reject("RollbackReconciliationLeaseLost");
       return { live, now };
     };
     const deployment = await this.prisma.$transaction(async tx => {
@@ -124,7 +130,7 @@ export class DeploymentRecoveryService {
       });
       if (!candidate || candidate.correlationId !== input?.correlationId ||
           candidate.appGroupId !== input.appGroupId || candidate.version !== input.version ||
-          marker.targetVersion! >= candidate.version) return reject("RollbackReconciliationIdentityUnverified");
+          (marker.targetVersion !== null && marker.targetVersion! >= candidate.version)) return reject("RollbackReconciliationIdentityUnverified");
       const claimed = await tx.appGroupDeployment.updateMany({
         where: { id, status: "RollingBack", phase: "RollingBack", rollbackTargetVersion: marker.targetVersion,
           OR: [{ leaseOwner: null, leaseExpiresAt: null }, { leaseExpiresAt: { lte: now } }] },
@@ -136,6 +142,85 @@ export class DeploymentRecoveryService {
       return tx.appGroupDeployment.findUniqueOrThrow({ where: { id } });
     });
     try {
+      if (marker.mode === "runtime-absent") {
+        // First deployment with no committed runtime version: do not claim a
+        // rollback or success. Only close as Failed after positive absence
+        // evidence for all services/tasks, preserving GPU and draft ownership.
+        const stackName = this.stackName(deployment.appGroupId);
+        const deadline = Date.now() + Math.min(Math.max(leaseSeconds * 1000 - 1000, 1000), 180_000);
+        const verifyAbsent = async () => {
+          assertDeploymentExecutionNotAborted();
+          if (Date.now() >= deadline || !await this.stackRuntime.verifyStackServicesAbsent(stackName))
+            return reject("OrphanRuntimeAbsenceUnverified");
+          const census = await this.stackRollout.verifyStackTaskCensus(stackName, [], deadline);
+          if (!census.success) return reject(census.reason);
+          if (!await this.stackRuntime.verifyStackServicesAbsent(stackName) || Date.now() >= deadline)
+            return reject("OrphanRuntimeAbsenceUnverified");
+        };
+        return await this.prisma.$transaction(async tx => {
+          const key = "resourceportal:deployment-runtime:" + deployment.appGroupId;
+          const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS "locked"`;
+          if (!rows[0]?.locked) return reject("DeploymentRuntimeBusy");
+          await verifyAbsent();
+          await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('resourceportal:capacity:swarm', 0)) IS NULL`;
+          await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL`;
+          const { live, now: lockedAt } = await lockOperation(tx);
+          const current = await tx.appGroupDeployment.findFirst({
+            where: { id, appGroupId: deployment.appGroupId, status: "RollingBack", phase: "RollingBack",
+              leaseOwner: owner, leaseExpiresAt: { gt: lockedAt }, rollbackTargetVersion: null },
+          });
+          const group = await tx.appGroup.findFirst({
+            where: { id: deployment.appGroupId, tenantId, tenant: { status: "Active" },
+              currentDeploymentVersion: null, status: { in: ["Ready", "Error"] } },
+            include: { tenant: { select: { name: true } } },
+          });
+          const latest = await tx.appGroupDeployment.findFirst({
+            where: { appGroupId: deployment.appGroupId }, orderBy: { version: "desc" },
+          });
+          const conflicting = await tx.appGroupDeployment.findFirst({
+            where: { appGroupId: deployment.appGroupId, id: { not: id },
+              status: { in: ["Succeeded", "RolledBack", "Pending", "Deploying", "RollingBack"] } },
+          });
+          if (!current || !group || group.currentDeploymentVersion !== null || latest?.id !== id || conflicting ||
+              current.stackConfig !== deployment.stackConfig || current.correlationId !== deployment.correlationId)
+            return reject("RollbackReservationBoundaryUnverified");
+          await verifyAbsent();
+          const now = await databaseNow(tx);
+          if (!live.leaseExpiresAt || live.leaseExpiresAt <= now ||
+              !current.leaseExpiresAt || current.leaseExpiresAt <= now) return reject("RollbackReconciliationLeaseLost");
+          const result = { deploymentId: id, version: deployment.version, deploymentStatus: "Failed",
+            phase: "Completed", rollbackTargetVersion: null, reconciliationOnly: true, runtimeAbsentVerified: true };
+          const errorCode = "OrphanRuntimeAbsentVerified";
+          const errorMessage = "No committed version or live runtime remains; orphan reconciled without replay";
+          const next = await tx.appGroupDeployment.update({
+            where: { id, status: "RollingBack", leaseOwner: owner, leaseExpiresAt: { gt: now } },
+            data: { status: "Failed", phase: "Completed", completedAt: now, errorCode, errorMessage,
+              leaseOwner: null, leaseExpiresAt: null, heartbeatAt: null },
+          });
+          await tx.appGroup.update({ where: { id: deployment.appGroupId },
+            data: { hasPendingChanges: true, status: "Error", driftStatus: "Unknown" } });
+          await tx.operation.update({
+            where: { id, status: "RollingBack", leaseOwner: owner, attempt: operation.attempt, leaseExpiresAt: { gt: now } },
+            data: { status: "Failed", phase: "Completed", result, completedAt: now, errorCode, errorMessage,
+              leaseOwner: null, leaseExpiresAt: null, heartbeatAt: now },
+          });
+          await this.createEvent(tx, id, { phase: DeploymentPhase.Completed, level: "Info",
+            message: "Inspection-only reconciliation verified absence; no deployment replay or GPU release" });
+          await tx.operationEvent.create({ data: { operationId: id, phase: "Completed", level: "Info",
+            event: "OrphanRuntimeAbsenceReconciled", message: "Orphan deployment and Operation closed as Failed",
+            details: { ...result, key: marker.key!, correlationId: deployment.correlationId } } });
+          await tx.auditLogEntry.create({ data: { tenantId, tenantName: group.tenant.name,
+            actor: "system", actorName: "Deployment Worker", action: "appgroup.orphan.absence.reconciliation.completed",
+            resourceType: "AppGroup", resourceId: group.id, resourceName: group.name, result: "Success",
+            correlationId: deployment.correlationId, changes: { ...result, requestedBy: marker.requestedBy! } } });
+          const finishedAt = await databaseNow(tx);
+          assertDeploymentExecutionNotAborted();
+          if (live.leaseExpiresAt <= finishedAt || current.leaseExpiresAt <= finishedAt)
+            return reject("RollbackReconciliationLeaseLost");
+          return mapAppGroupDeployment(next);
+        }, { timeout: 240_000 });
+      }
+      if (!marker.targetId || typeof marker.targetVersion !== "number") return reject("RollbackTargetUnverified");
       const target = await this.prisma.appGroupDeployment.findFirst({
         where: { id: marker.targetId, appGroupId: deployment.appGroupId, version: marker.targetVersion,
           status: "Succeeded", stackConfig: { not: null } },
@@ -220,7 +305,11 @@ export class DeploymentRecoveryService {
           where: { appGroupId: deployment.appGroupId }, orderBy: { version: "desc" },
         });
         const persistedTarget = await tx.appGroupDeployment.findUnique({ where: { id: target.id } });
-        if (latest?.id !== id || persistedTarget?.status !== "Succeeded" ||
+        const otherActive = await tx.appGroupDeployment.findFirst({
+          where: { appGroupId: deployment.appGroupId, id: { not: id }, status: { in: ["Pending", "Deploying", "RollingBack"] } },
+          select: { id: true },
+        });
+        if (latest?.id !== id || otherActive || persistedTarget?.status !== "Succeeded" ||
             persistedTarget.stackConfig !== target.stackConfig) return reject("RollbackReservationBoundaryUnverified");
         if ([...targetSnapshot.singleApps, ...failedSnapshot.singleApps].some(app =>
             !group.singleApps.some(row => row.id === app.id && row.name === app.name)))
