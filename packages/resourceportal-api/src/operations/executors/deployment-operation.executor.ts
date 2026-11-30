@@ -120,23 +120,9 @@ export class DeploymentOperationExecutor implements OperationExecutor {
     );
   }
   private terminalResult(
-    operation: OperationRecord,
+    _operation: OperationRecord,
     deployment: DeploymentExecution,
   ): OperationExecutionResult {
-    if (deployment.status === DeploymentStatus.Failed) {
-      throw this.executionError(
-        deployment.errorCode ?? "DeploymentFailed",
-        deployment.errorMessage ?? "App Group deployment failed",
-        false,
-      );
-    }
-    if (deployment.status === DeploymentStatus.RollbackFailed) {
-      throw this.executionError(
-        deployment.errorCode ?? "RollbackFailed",
-        deployment.errorMessage ?? "App Group rollback failed",
-        false,
-      );
-    }
     if (!this.isTerminal(deployment.status)) {
       throw this.executionError(
         "DeploymentIncomplete",
@@ -145,12 +131,9 @@ export class DeploymentOperationExecutor implements OperationExecutor {
       );
     }
 
-    const rollback =
-      operation.type === "APP_GROUP_ROLLBACK" ||
-      deployment.status === DeploymentStatus.RolledBack;
     return {
       resourceId: deployment.id,
-      terminalStatus: rollback ? "RolledBack" : "Succeeded",
+      alreadyFinalized: true,
       result: {
         deploymentId: deployment.id,
         version: deployment.version,
@@ -202,7 +185,7 @@ export class DeploymentOperationExecutor implements OperationExecutor {
   }
 
   private requireDeploymentId(operation: OperationRecord) {
-    if (!operation.resourceId) {
+    if (operation.resourceId !== operation.id || operation.resourceType !== "AppGroupDeployment") {
       throw this.executionError(
         "OperationResourceRequired",
         "Deployment Operation has no deployment id",

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from "@nestjs/common";
+import { withDeploymentExecutionSignal } from "../internal/deployment-execution-lease";
 import {
   operationCorrelationId,
   structuredLog,
@@ -99,28 +100,43 @@ export class OperationsWorkerService {
       1_000,
       Math.floor((leaseSeconds * 1_000) / 3),
     );
+    const isDeployment = operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK";
+    const controller = new AbortController();
+    let renewing = false;
     const heartbeat = setInterval(() => {
-      void this.repository
-        .heartbeat(operation.id, executionOwner, leaseSeconds)
-        .catch(() => undefined);
+      if (renewing || controller.signal.aborted) return;
+      renewing = true;
+      void this.repository.heartbeat(operation.id, executionOwner, leaseSeconds)
+        .then(renewed => { if (isDeployment && !renewed) controller.abort(); })
+        .catch(() => { if (isDeployment) controller.abort(); })
+        .finally(() => { renewing = false; });
     }, heartbeatIntervalMs);
 
     try {
       let execution: OperationExecutionResult;
       try {
         const executor = this.registry.resolve(operation.type);
-        execution = await executor.execute(operation);
+        execution = isDeployment
+          ? await withDeploymentExecutionSignal(controller.signal, () => executor.execute(operation))
+          : await executor.execute(operation);
       } catch (error: unknown) {
+        if (isDeployment && controller.signal.aborted) return null;
         return await this.handleExecutionError(operation, executionOwner, error);
       }
 
       if (execution.alreadyFinalized) {
         const terminal = await this.repository.getOperationById(operation.id);
-        if (!terminal || terminal.status !== "RolledBack") return null;
-        await this.safePublish(terminal, "RolledBack", "RollbackReconciliationCompleted", terminal.result);
+        if (!terminal || !["Succeeded", "RolledBack", "Failed", "RollbackFailed"].includes(terminal.status) ||
+            terminal.attempt !== operation.attempt) return null;
+        const success = terminal.status === "Succeeded" || terminal.status === "RolledBack";
+        const protectedRecovery = (terminal.input as Record<string, unknown> | null)?.rollbackReconciliation;
+        await this.safePublish(terminal, terminal.status,
+          protectedRecovery && success ? "RollbackReconciliationCompleted" : success ? "ExecutionSucceeded" : "ExecutionFailed",
+          terminal.result);
         return terminal;
       }
 
+      if (isDeployment && controller.signal.aborted) return null;
       // This compare-and-set is the authority boundary. A null result means the
       // lease was lost and another Worker may already own/replay the Operation.
       // Never emit a terminal event from the stale execution in that case.
@@ -168,6 +184,9 @@ export class OperationsWorkerService {
   ) {
     const errorCode = operationErrorCode(error);
     const errorMessage = operationErrorMessage(error);
+    // A worker that lost either mirror cannot terminalize the other one.
+    if (errorCode === "DeploymentLeaseLost" || errorCode === "RollbackReconciliationLeaseLost")
+      return null;
     // A runtime fence or mirrored lease conflict does not execute deployment
     // work. The repository refunds that claim, even on the last budget slot.
     const nonConsumingContention =

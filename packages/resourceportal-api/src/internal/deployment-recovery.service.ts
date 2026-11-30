@@ -19,6 +19,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { ClaimDeploymentDto } from "./dto/claim-deployment.dto";
 import { HeartbeatDeploymentDto } from "./dto/heartbeat-deployment.dto";
 import { DeploymentExecutionService } from "./deployment-execution.service";
+import { assertDeploymentExecutionNotAborted, assertExecutionLeaseCurrent, finalizeDeploymentMirror, lockDeploymentExecution } from "./deployment-execution-lease";
 import { StackRolloutService } from "./stack-rollout.service";
 import { StackRuntimeService } from "./stack-runtime.service";
 
@@ -56,7 +57,7 @@ type RecoveryWorkerInternals = {
     workerId: string,
   ): Promise<ReturnType<typeof mapAppGroupDeployment>>;
   renderStack(stackConfig: string | null): string;
-  ensureDeploymentArtifact(deploymentId: string): Promise<{
+  ensureDeploymentArtifact(deploymentId: string, authority?: { deploymentId: string; owner: string }): Promise<{
     renderedStack: string;
     sha256: string;
   }>;
@@ -97,11 +98,13 @@ export class DeploymentRecoveryService {
       return row.now;
     };
     const lockOperation = async (tx: Prisma.TransactionClient) => {
+      assertDeploymentExecutionNotAborted();
       // The clock is sampled only after acquiring both rows, in the same
       // order as the operations repository. Never renew a pre-lock expiry.
       await tx.$queryRaw`SELECT id FROM "Operation" WHERE id = ${id}::uuid FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "AppGroupDeployment" WHERE id = ${id}::uuid FOR UPDATE`;
       const now = await databaseNow(tx);
+      assertDeploymentExecutionNotAborted();
       const live = await tx.operation.findFirst({
         where: { id, tenantId, resourceId: id, resourceType: "AppGroupDeployment",
           type: operation.type, status: "RollingBack", leaseOwner: owner, leaseExpiresAt: { gt: now },
@@ -255,6 +258,7 @@ export class DeploymentRecoveryService {
           resourceType: "AppGroup", resourceId: group.id, resourceName: group.name, result: "Success",
           correlationId: deployment.correlationId, changes: { ...result, requestedBy: marker.requestedBy! } } });
         const finishedAt = await databaseNow(tx);
+        assertDeploymentExecutionNotAborted();
         if (live.leaseExpiresAt <= finishedAt || current.leaseExpiresAt <= finishedAt)
           return reject("RollbackReconciliationLeaseLost");
         return mapAppGroupDeployment(next);
@@ -283,18 +287,11 @@ export class DeploymentRecoveryService {
     dto: ClaimDeploymentDto,
     operation?: OperationRecord,
   ) {
-    const now = new Date();
     const deployment = await this.prisma.$transaction(async (tx) => {
-      if (operation) {
-        await tx.$queryRaw`SELECT id FROM "Operation" WHERE id = ${deploymentId}::uuid FOR UPDATE`;
-        const live = await tx.operation.findFirst({
-          where: { id: deploymentId, resourceId: deploymentId, resourceType: "AppGroupDeployment",
-            tenantId: operation.tenantId, status: "Running", leaseOwner: dto.workerId,
-            attempt: operation.attempt, leaseExpiresAt: { gt: new Date() } },
-          select: { id: true },
-        });
-        if (!live) throw Object.assign(new ConflictException("Deployment Operation lease lost"), { code: "DeploymentLeaseLost", retryable: false });
-      }
+      if (operation && (operation.id !== deploymentId || operation.resourceId !== deploymentId ||
+          operation.leaseOwner !== dto.workerId)) throw new ConflictException("Deployment Operation identity mismatch");
+      const executionLease = await lockDeploymentExecution(tx, deploymentId, dto.workerId, { claiming: true });
+      const now = executionLease.now;
       const current = await tx.appGroupDeployment.findUnique({
         where: { id: deploymentId },
       });
@@ -308,6 +305,11 @@ export class DeploymentRecoveryService {
         current.status === DeploymentStatus.RolledBack ||
         current.status === DeploymentStatus.RollbackFailed
       ) {
+        // An older version may have persisted the terminal deployment but not
+        // its mirror. Reconcile only the exact persisted terminal row.
+        if (current.leaseOwner !== null || current.leaseExpiresAt !== null)
+          throw new ConflictException("Terminal deployment still has a lease");
+        await finalizeDeploymentMirror(tx, executionLease, current);
         return current;
       }
 
@@ -337,7 +339,7 @@ export class DeploymentRecoveryService {
         data: {
           status,
           leaseOwner: dto.workerId,
-          leaseExpiresAt: this.calculateLeaseExpiration(dto.leaseSeconds),
+          leaseExpiresAt: executionLease.expiresAt,
           heartbeatAt: now,
           startedAt: current.startedAt ?? now,
         },
@@ -360,26 +362,15 @@ export class DeploymentRecoveryService {
             ? `Deployment claimed through Operation by ${dto.workerId}`
             : `Deployment execution resumed through Operation by ${dto.workerId}`,
       });
+      await assertExecutionLeaseCurrent(tx, executionLease);
       return next;
     });
 
     return mapAppGroupDeployment(deployment);
   }
 
-  async heartbeatDeployment(
-    deploymentId: string,
-    dto: HeartbeatDeploymentDto,
-  ) {
-    await this.findClaimedDeployment(deploymentId, dto.workerId);
-    const updated = await this.prisma.appGroupDeployment.update({
-      where: { id: deploymentId, leaseOwner: dto.workerId, leaseExpiresAt: { gt: new Date() }, status: { in: ["Deploying","RollingBack"] } },
-      data: {
-        heartbeatAt: new Date(),
-        leaseExpiresAt: this.calculateLeaseExpiration(dto.leaseSeconds),
-      },
-    });
-
-    return mapAppGroupDeployment(updated);
+  async heartbeatDeployment(deploymentId: string, dto: HeartbeatDeploymentDto) {
+    return this.worker.heartbeatDeployment(deploymentId, dto);
   }
 
   async reconcileClaimedDeployment(deploymentId: string, workerId: string) {
@@ -397,7 +388,7 @@ export class DeploymentRecoveryService {
         return mapAppGroupDeployment(deployment);
       case DeploymentPhase.PreparingArtifacts:
         await this.recordEvent(
-          deployment.id,
+          deployment.id, deployment.leaseOwner,
           deployment.phase,
           "Info",
           "Worker recovery is replaying idempotent artifact provisioning",
@@ -433,7 +424,7 @@ export class DeploymentRecoveryService {
 
     if (observed === "InSync") {
       await this.recordEvent(
-        deployment.id,
+        deployment.id, deployment.leaseOwner,
         DeploymentPhase.ApplyingStack,
         "Info",
         "Worker recovery found the desired stack already applied; skipping duplicate docker stack deploy",
@@ -442,7 +433,7 @@ export class DeploymentRecoveryService {
     }
 
     await this.recordEvent(
-      deployment.id,
+      deployment.id, deployment.leaseOwner,
       DeploymentPhase.ApplyingStack,
       "Warning",
       "Worker recovery observed an incomplete stack apply; reconciling desired stack after inspection",
@@ -469,7 +460,7 @@ export class DeploymentRecoveryService {
 
     if (observed !== "InSync") {
       await this.recordEvent(
-        deployment.id,
+        deployment.id, deployment.leaseOwner,
         DeploymentPhase.WaitingForRollout,
         "Warning",
         "Worker recovery observed runtime drift during rollout; reconciling desired stack after inspection",
@@ -484,7 +475,7 @@ export class DeploymentRecoveryService {
       }
     } else {
       await this.recordEvent(
-        deployment.id,
+        deployment.id, deployment.leaseOwner,
         DeploymentPhase.WaitingForRollout,
         "Info",
         "Worker recovery found the desired stack present; resuming rollout observation without duplicate apply",
@@ -534,12 +525,12 @@ export class DeploymentRecoveryService {
 
     if (observed !== "InSync") {
       await this.recordEvent(
-        deployment.id,
+        deployment.id, deployment.leaseOwner,
         DeploymentPhase.RollingBack,
         "Warning",
         `Worker recovery observed an incomplete rollback to v${target.version}; reconciling rollback target after inspection`,
       );
-      const artifact = await this.workerInternals().ensureDeploymentArtifact(target.id);
+      const artifact = await this.workerInternals().ensureDeploymentArtifact(target.id, { deploymentId: deployment.id, owner: deployment.leaseOwner! });
       const applyResult = await this.worker.applyDeploymentArtifactWithRegistryAuth(
         target.stackConfig,
         {
@@ -563,7 +554,7 @@ export class DeploymentRecoveryService {
       }
     } else {
       await this.recordEvent(
-        deployment.id,
+        deployment.id, deployment.leaseOwner,
         DeploymentPhase.RollingBack,
         "Info",
         `Worker recovery found rollback target v${target.version} already applied; skipping duplicate stack deploy`,
@@ -619,6 +610,7 @@ export class DeploymentRecoveryService {
       throw new ConflictException("Deployment is leased by another worker");
     }
 
+    await this.prisma.$transaction(async tx => { await lockDeploymentExecution(tx, deploymentId, workerId); });
     return deployment;
   }
 
@@ -650,15 +642,17 @@ export class DeploymentRecoveryService {
 
   private async deferRecovery(deployment: AppGroupDeployment, message: string) {
     await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, deployment.leaseOwner);
       const released = await tx.appGroupDeployment.updateMany({
         where: {
           id: deployment.id,
           status: deployment.status,
           leaseOwner: deployment.leaseOwner,
+          leaseExpiresAt: { gt: executionLease.now },
         },
         data: {
           leaseOwner: null,
-          leaseExpiresAt: new Date(0),
+          leaseExpiresAt: null,
           heartbeatAt: null,
         },
       });
@@ -670,6 +664,7 @@ export class DeploymentRecoveryService {
           message: `Worker recovery deferred: ${message}`,
         });
       }
+      await assertExecutionLeaseCurrent(tx, executionLease);
     });
 
     return null;
@@ -683,9 +678,10 @@ export class DeploymentRecoveryService {
     rolloutResult: { message: string; details: string },
   ) {
     const rolledBack = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, deployment.leaseOwner);
 
       const next = await tx.appGroupDeployment.update({
-        where: { id: deployment.id, status: DeploymentStatus.RollingBack, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: new Date() } },
+        where: { id: deployment.id, status: DeploymentStatus.RollingBack, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: executionLease.now } },
         data: {
           status: DeploymentStatus.RolledBack,
           phase: DeploymentPhase.Completed,
@@ -713,6 +709,7 @@ export class DeploymentRecoveryService {
         ),
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
@@ -724,8 +721,9 @@ export class DeploymentRecoveryService {
     message: string,
   ) {
     const failed = await this.prisma.$transaction(async (tx) => {
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, deployment.leaseOwner);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deployment.id, status: DeploymentStatus.RollingBack, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: new Date() } },
+        where: { id: deployment.id, status: DeploymentStatus.RollingBack, leaseOwner: deployment.leaseOwner, leaseExpiresAt: { gt: executionLease.now } },
         data: {
           status: DeploymentStatus.RollbackFailed,
           phase: DeploymentPhase.Completed,
@@ -753,6 +751,7 @@ export class DeploymentRecoveryService {
         ),
       });
 
+      await finalizeDeploymentMirror(tx, executionLease, next);
       return next;
     });
 
@@ -761,17 +760,16 @@ export class DeploymentRecoveryService {
 
   private recordEvent(
     deploymentId: string,
+    owner: string | null,
     phase: DeploymentPhase,
     level: "Info" | "Warning" | "Error",
     message: string,
   ) {
-    return this.prisma.deploymentEvent.create({
-      data: {
-        deploymentId,
-        phase,
-        level,
-        message: this.truncate(message, 2000),
-      },
+    return this.prisma.$transaction(async tx => {
+      const lease = await lockDeploymentExecution(tx, deploymentId, owner);
+      const event = await this.createEvent(tx, deploymentId, { phase, level, message });
+      await assertExecutionLeaseCurrent(tx, lease);
+      return event;
     });
   }
 
@@ -827,10 +825,6 @@ export class DeploymentRecoveryService {
       status === DeploymentStatus.RolledBack ||
       status === DeploymentStatus.RollbackFailed
     );
-  }
-
-  private calculateLeaseExpiration(leaseSeconds = 300) {
-    return new Date(Date.now() + leaseSeconds * 1000);
   }
 
   private stackName(appGroupId: string) {

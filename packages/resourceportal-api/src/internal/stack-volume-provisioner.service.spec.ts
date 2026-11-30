@@ -81,7 +81,7 @@ describe("StackVolumeProvisionerService", () => {
       )
       .mockImplementationOnce(() => dockerProcess("true|true\n"))
       .mockImplementationOnce(() => dockerProcess("true|false\n"))
-      .mockImplementationOnce(() => dockerProcess("probe-service\n"))
+      .mockImplementationOnce(() => dockerProcess("abcde12345abcde12345abcde\n"))
       .mockImplementationOnce(() => dockerProcess("Complete 1 second ago|\n"))
       .mockImplementationOnce(() => dockerProcess());
 
@@ -127,7 +127,7 @@ describe("StackVolumeProvisionerService", () => {
     spawnMock
       .mockImplementationOnce(() => dockerProcess("node-a|Ready\n"))
       .mockImplementationOnce(() => dockerProcess("true|true\n"))
-      .mockImplementationOnce(() => dockerProcess("probe-service\n"))
+      .mockImplementationOnce(() => dockerProcess("abcde12345abcde12345abcde\n"))
       .mockImplementationOnce(() => dockerProcess("Complete 1 second ago|\n"))
       .mockImplementationOnce(() => dockerProcess());
 
@@ -182,7 +182,7 @@ describe("NFS probe setting must not weaken multi-node storage (#228)", () => {
     spawnMock
       .mockImplementationOnce(() => dockerProcess("node-a|Ready\n"))
       .mockImplementationOnce(() => dockerProcess("true|true\n"))
-      .mockImplementationOnce(() => dockerProcess("probe-service\n"))
+      .mockImplementationOnce(() => dockerProcess("abcde12345abcde12345abcde\n"))
       .mockImplementationOnce(() => dockerProcess("Complete 1 second ago|\n"))
       .mockImplementationOnce(() => dockerProcess());
     const result = await service(true).provisionVolumes([

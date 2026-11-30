@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import { DeploymentPhase, DeploymentStatus, Prisma } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "../prisma/prisma.service";
@@ -39,6 +40,7 @@ describe("Stage 15 deployment admission boundary", () => {
     });
     const createEvent = vi.fn().mockResolvedValue({ id: "event-1" });
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-1"),
       appGroupDeployment: { update },
       deploymentEvent: { create: createEvent },
     } as unknown as Prisma.TransactionClient;

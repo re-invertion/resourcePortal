@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import {
   AppGroupDeployment,
   DeploymentPhase,
@@ -85,6 +86,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
     });
     let claimedStatus: DeploymentStatus | undefined;
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-b"),
       appGroupDeployment: {
         findUnique: vi.fn(() => Promise.resolve(candidate)),
         updateMany: vi.fn((params: { data: { status?: DeploymentStatus } }) => {
@@ -124,6 +126,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       leaseExpiresAt: new Date(Date.now() + 60_000),
     });
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-b"),
       appGroupDeployment: {
         findUnique: vi.fn(() => Promise.resolve(candidate)),
         updateMany: vi.fn(),
@@ -165,6 +168,10 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       deploymentEvent: {
         create: vi.fn(() => Promise.resolve({})),
       },
+      $transaction: (fn: (tx: object) => Promise<unknown>) => fn({
+        ...liveDeploymentLeaseFixture("worker-b"),
+        deploymentEvent: { create: vi.fn().mockResolvedValue({}) },
+      }),
     };
     const recovery = recoveryService(
       prisma,
@@ -206,6 +213,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       },
     );
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-b"),
       appGroupDeployment: {
         updateMany: releaseLease,
       },
@@ -287,6 +295,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       }),
     );
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-b"),
       singleApp: {
         updateMany: vi.fn(() => Promise.resolve({ count: 1 })),
       },
@@ -389,6 +398,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       details: "2/2 replicas",
     });
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-b"),
       appGroupDeployment: {
         update: vi.fn().mockResolvedValue({
           ...failed,
@@ -425,7 +435,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
       "worker-b",
     );
 
-    expect(ensureDeploymentArtifact).toHaveBeenCalledWith(target.id);
+    expect(ensureDeploymentArtifact).toHaveBeenCalledWith(target.id, { deploymentId: failed.id, owner: failed.leaseOwner });
     expect(renderStack).not.toHaveBeenCalled();
     expect(applyStack).toHaveBeenCalledWith(target.stackConfig, {
       stackName: "rp_app_group_1",

@@ -1,3 +1,4 @@
+import { liveDeploymentLeaseFixture } from "../../test/fixtures/deployment-execution-lease";
 import { DeploymentPhase, DeploymentStatus } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import type { PrismaService } from "../prisma/prisma.service";
@@ -52,6 +53,7 @@ describe("explicit rollback completion", () => {
     );
     const appGroupUpdate = vi.fn().mockResolvedValue({});
     const tx = {
+      ...liveDeploymentLeaseFixture("worker-a"),
       singleApp: {
         findMany: vi.fn().mockResolvedValue([]),
         deleteMany: vi.fn(),
@@ -118,6 +120,8 @@ describe("explicit rollback completion", () => {
     ).waitForRollout(deployment.id, "worker-a");
 
     expect(result.status).toBe(DeploymentStatus.RolledBack);
+    expect(tx.operation.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "RolledBack", leaseOwner: null }) as unknown }));
+    expect(tx.operationEvent.create).toHaveBeenCalledOnce();
     expect(result.rollbackTargetVersion).toBe(1);
     const updateArgs = deploymentUpdate.mock.calls[0]?.[0];
     expect(updateArgs?.data.status).toBe(DeploymentStatus.RolledBack);

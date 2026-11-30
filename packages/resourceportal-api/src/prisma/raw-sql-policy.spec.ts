@@ -24,6 +24,8 @@ const allowedRawSqlFiles = new Set([
   "app-groups/app-groups.service.ts",
   // Global GPU allocation lock protects verified rollout deletion/release.
   "internal/deployment-execution.service.ts",
+  // Lock exact mirrored rows before checking the database wall clock.
+  "internal/deployment-execution-lease.ts",
   // Orphan rollback finalization locks capacity, GPU, and matching lease rows.
   "internal/deployment-recovery.service.ts",
   // Atomic GPU UUID reservation and cross-node ownership reconciliation.

@@ -56,6 +56,8 @@ const commands = {
     ["node", "--check", "test/deployment-recovery-swarm/vm108-smoke.cjs"],
     ["node", "--check", "test/deployment-recovery-swarm/vm108-lease-expiry.cjs"],
     ["node", "--check", "test/deployment-recovery-swarm/vm108-protocol.cjs"],
+    ["node", "--check", "test/deployment-recovery-swarm/vm108-dual-lease.cjs"],
+    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/internal/stack-artifact-fencing.spec.ts", "src/internal/explicit-rollback-completion.spec.ts"],
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/disaster-recovery", "src/internal/runtime-drift-reconciler.pagination.spec.ts", "src/internal/stage6-worker-recovery.spec.ts"],
   ],
   "cross-node-storage": [
@@ -477,7 +479,7 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/disaster-recovery\/.*\.ts$/, ["recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/internal\/(deployment-recovery\.service|stage6-worker-recovery\.spec)\.ts$/, ["recovery-safety", "registry-auth"]],
   // #539: tenant/RBAC recovery and dual-lease fencing are release-critical.
-  [/^test\/deployment-recovery-swarm\/vm108-(?:smoke|lease-expiry|protocol)\.cjs$/, ["recovery-safety", "deployment-rollout", "worker"]],
+  [/^test\/deployment-recovery-swarm\/vm108-(?:smoke|lease-expiry|protocol|dual-lease)\.cjs$/, ["recovery-safety", "deployment-rollout", "worker"]],
   [/^packages\/resourceportal-api\/src\/operations\/(?:operations\.(?:controller|service)(?:\.spec)?|executors\/deployment-operation\.executor)\.ts$/, ["operations", "security", "worker", "recovery-safety"]],
   [/^packages\/resourceportal-api\/src\/capacity\/capacity-deployment-admission\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "worker", "quota-security"]],
   [/^packages\/resourceportal-api\/src\/internal\/runtime-drift-reconciler\.pagination\.spec\.ts$/, ["recovery-safety"]],
@@ -488,6 +490,8 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/internal\/v020-placement-networking\.spec\.ts$/, ["networking", "platform-release"]],
   [/^packages\/resourceportal-api\/src\/internal\/(?:stack-rollout\.service(?:\.spec)?|deployment-mount-paths\.spec)\.ts$/, ["deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-apply\.service(?:\.spec)?\.ts$/, ["deployment-rollout", "registry-auth"]],
+  [/^packages\/resourceportal-api\/src\/internal\/(?:deployment-execution-lease|stack-(?:secret|config)-provisioner\.service|stack-artifact-fencing\.spec)\.ts$/, ["recovery-safety", "deployment-rollout", "worker"]],
+  [/^packages\/resourceportal-api\/test\/fixtures\/deployment-execution-lease\.ts$/, ["recovery-safety", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/internal\/stack-volume-provisioner\.service(?:\.spec)?\.ts$/, ["cross-node-storage"]],
   [/^packages\/resourceportal-api\/src\/storage-backends\/(?:nfs-remote-access-validator\.service(?:\.spec)?|shared-nfs-probe(?:\.spec)?|storage-backends\.service)\.ts$/, ["cross-node-storage"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/volume-operation\.executors(?:\.spec)?\.ts$/, ["volume-operations"]],

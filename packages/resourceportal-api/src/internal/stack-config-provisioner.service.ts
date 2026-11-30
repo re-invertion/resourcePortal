@@ -24,7 +24,7 @@ type ProvisionResult = {
 export class StackConfigProvisionerService {
   constructor(private readonly config: ConfigService) {}
 
-  async provisionConfigs(configs: ProvisionConfig[]): Promise<ProvisionResult> {
+  async provisionConfigs(configs: ProvisionConfig[], beforeMutation?: () => Promise<void>): Promise<ProvisionResult> {
     const uniqueConfigs = this.uniqueConfigs(configs);
     const details: string[] = [];
 
@@ -40,6 +40,7 @@ export class StackConfigProvisionerService {
         continue;
       }
 
+      await beforeMutation?.();
       const create = await this.runDocker(
         ["config", "create", config.dockerConfigName, "-"],
         config.content,
