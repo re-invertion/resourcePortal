@@ -18,7 +18,10 @@ export type VolumeDeploymentGroup = {
   deployments: PersistedDeployment[];
 };
 
-const IN_FLIGHT = new Set(["Pending", "Deploying", "RollingBack", "RollbackFailed"]);
+// RollbackFailed is a terminal failure state, not a live in-flight operation.
+// A rollback that failed is handled by the current/historical snapshot checks
+// below, which remain fail-closed when its stack could still mount the volume.
+const IN_FLIGHT = new Set(["Pending", "Deploying", "RollingBack"]);
 
 function snapshotReferencesVolume(stackConfig: string | null, volumeId: string): boolean | "unknown" {
   if (!stackConfig) return "unknown";
@@ -53,8 +56,15 @@ export function couldDeploymentStillMountVolume(
   volumeId: string,
 ): boolean {
   for (const group of groups) {
-    if (group.deployments.some((deployment) => IN_FLIGHT.has(deployment.status))) {
-      return true; // concurrent deploy/rollback: never delete
+    // A concurrent deploy/rollback blocks deletion only when its persisted
+    // snapshot could still mount the target volume. An unrelated in-flight
+    // snapshot must not short-circuit deletion of a different volume, while
+    // unknown/malformed snapshots stay fail-closed.
+    if (group.deployments.some((deployment) =>
+      IN_FLIGHT.has(deployment.status) &&
+      snapshotReferencesVolume(deployment.stackConfig, volumeId) !== false
+    )) {
+      return true;
     }
     if (group.currentDeploymentVersion === null) continue;
     const current = group.deployments.find((d) => d.version === group.currentDeploymentVersion);

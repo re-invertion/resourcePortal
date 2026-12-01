@@ -31,14 +31,59 @@ describe("deployed volume deletion protection (#254)", () => {
       ...group([], [id]), lastObservedAt: new Date("2026-10-10T11:59:59Z"),
     }], id)).toBe(true);
   });
-  it("blocks active deployments, rollbacks, and ambiguous snapshots", () => {
+  it("blocks active deployments that could still mount the volume", () => {
+    for (const status of ["Pending", "Deploying", "RollingBack"]) {
+      expect(couldDeploymentStillMountVolume([{
+        ...group([]), deployments: [...group([]).deployments, {
+          version: 3, status, stackConfig: snapshot([id]),
+        }],
+      }], id)).toBe(true);
+    }
+    for (const status of ["Pending", "Deploying", "RollingBack"]) {
+      // Unknown in-flight snapshots remain fail-closed.
+      expect(couldDeploymentStillMountVolume([{
+        ...group([]), deployments: [...group([]).deployments, {
+          version: 3, status, stackConfig: null,
+        }],
+      }], id)).toBe(true);
+    }
+  });
+
+  it("does not block unrelated in-flight snapshots or terminal rollback failures", () => {
     for (const status of ["Pending", "Deploying", "RollingBack", "RollbackFailed"]) {
       expect(couldDeploymentStillMountVolume([{
         ...group([]), deployments: [...group([]).deployments, {
           version: 3, status, stackConfig: snapshot([]),
         }],
-      }], id)).toBe(true);
+      }], id)).toBe(false);
     }
+  });
+
+  it("does not block deletion for an unrelated historical rollback failure", () => {
+    expect(couldDeploymentStillMountVolume([{
+      currentDeploymentVersion: 2,
+      driftStatus: "InSync",
+      lastObservedAt: new Date("2026-10-10T12:30:00Z"),
+      deployments: [
+        { version: 1, status: "RollbackFailed", stackConfig: snapshot(["other-volume"]) },
+        { version: 2, status: "Succeeded", stackConfig: snapshot(["other-volume"]),
+          completedAt: new Date("2026-10-10T12:00:00Z") },
+      ],
+    }], id)).toBe(false);
+  });
+
+  it("still blocks deletion when the current deployment is a rollback failure", () => {
+    expect(couldDeploymentStillMountVolume([{
+      currentDeploymentVersion: 2,
+      driftStatus: "InSync",
+      lastObservedAt: new Date("2026-10-10T12:30:00Z"),
+      deployments: [
+        { version: 2, status: "RollbackFailed", stackConfig: snapshot([id]) },
+      ],
+    }], id)).toBe(true);
+  });
+
+  it("blocks ambiguous snapshots and empty deployment lists", () => {
     expect(couldDeploymentStillMountVolume([{
       ...group([]), deployments: [
         { version: 2, status: "Succeeded", stackConfig: "{broken json" },
