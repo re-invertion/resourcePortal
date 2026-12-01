@@ -109,7 +109,7 @@ const commands = {
   ],
   "operations": [
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/operations"],
-    ["npm", "--workspace", "@resource-portal/web", "test", "--", "src/pages/tenant.final-routes.test.tsx"],
+    ["npm", "--workspace", "@resource-portal/web", "test", "--", "src/pages/tenant.final-routes.test.tsx", "src/pages/tenant-activity-pages.test.tsx"],
   ],
   "observability": [
     ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/observability"],
@@ -615,6 +615,7 @@ const classifiers = [
   [/^packages\/resourceportal-web\/src\/pages\/section12-domain-workspaces\.test\.tsx$/, ["domains", "tenant-ux-patch"]],
   [/^packages\/resourceportal-web\/src\/pages\/tenant-access-pages\.tsx$/, ["tenant-access"]],
   [/^packages\/resourceportal-web\/src\/pages\/tenant-activity-pages\.tsx$/, ["operations"]],
+  [/^packages\/resourceportal-web\/src\/pages\/tenant-activity-pages\.test\.tsx$/, ["operations", "tenant-ux-patch"]],
   [/^packages\/resourceportal-web\/src\/pages\/tenant-settings\.tsx$/, ["mcp-oauth"]],
   // App Group domain diagnostics require the ownership and application regressions.
   [/^packages\/resourceportal-web\/src\/pages\/app-group\/domain-preflight(?:\.test)?\.tsx$/, ["domains", "applications"]],
