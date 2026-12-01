@@ -86,7 +86,8 @@ export function App({ initialPath }: AppProps = {}) {
   const [user, setUser] = useState<User | null | undefined>();
   const [tenants, setTenants] = useState<Tenant[] | undefined>();
   const [platformAdmin, setPlatformAdmin] = useState(false);
-  const [error, setError] = useState<unknown>();
+  const [tenantsError, setTenantsError] = useState<unknown>();
+  const [tenantsRetry, setTenantsRetry] = useState(0);
   const [sessionError, setSessionError] = useState(false);
   const [sessionRetry, setSessionRetry] = useState(0);
   const sessionAttempt = useRef(0);
@@ -159,8 +160,8 @@ export function App({ initialPath }: AppProps = {}) {
     window.addEventListener("online", onOnline);
     return () => { active = false; if (timer) window.clearTimeout(timer); window.removeEventListener("online", onOnline); };
   }, [sessionRetry]);
-  const reloadTenants = async () => { const result = await apiRequest("/api/tenants"); setTenants(tenantList(result)); };
-  useEffect(() => { if (user) void reloadTenants().catch(setError); }, [user]);
+  const reloadTenants = async () => { setTenantsError(undefined); const result = await apiRequest("/api/tenants"); setTenants(tenantList(result)); };
+  useEffect(() => { if (user) void reloadTenants().catch(setTenantsError); }, [user, tenantsRetry]);
   useEffect(() => { if (!user || (route.kind !== "tenant" && route.kind !== "platform")) { setPlatformAdmin(false); return; } let active = true; apiRequest("/api/platform/maintenance").then(() => { if (active) setPlatformAdmin(true); }).catch(() => { if (active) setPlatformAdmin(false); }); return () => { active = false; }; }, [user, route.kind]);
   if (upgrade?.updating) return <main role="status" aria-live="polite" className="flex min-h-screen items-center justify-center bg-[#F4F7FB] p-6">
     <Card className="w-full max-w-xl p-8 text-center">
@@ -181,10 +182,19 @@ export function App({ initialPath }: AppProps = {}) {
       <Button className="mt-5" onClick={() => { sessionAttempt.current = 0; setSessionError(false); setSessionRetry((count) => count + 1); }}>Retry session check</Button>
     </Card>
   </main>;
-  if (user === undefined) return <AppLoading route={route} error={error}/>;
+  if (user === undefined) return <AppLoading route={route} />;
   if (!user) { if (route.kind === "invitation") return <InvitationPage token={route.token} user={null} />; const mode = route.kind === "public" && route.page !== "health" ? route.page : "login"; return <AuthPage mode={mode} />; }
   if (route.kind === "invitation") return <InvitationPage token={route.token} user={user} />;
-  if (!tenants) return <AppLoading route={route} error={error}/>;
+  if (!tenants && tenantsError) return <main role="alert" className="flex min-h-screen items-center justify-center bg-[#F4F7FB] p-5">
+    <Card className="w-full max-w-lg p-7">
+      <ResourcePortalLogo />
+      <h1 className="mt-6 text-2xl font-semibold text-[#172033]">Unable to load your workspaces</h1>
+      <p className="mt-3 text-sm leading-6 text-[#5B6678]">The server or network could not retrieve the tenant list. No workspace data has been loaded.</p>
+      <div className="mt-4"><ErrorState error={tenantsError} /></div>
+      <Button className="mt-5" onClick={() => setTenantsRetry((count) => count + 1)}>Retry loading tenants</Button>
+    </Card>
+  </main>;
+  if (!tenants) return <AppLoading route={route} />;
   if (route.kind === "not-found") return <main className="min-h-screen bg-[#F4F7FB] p-6" {...routeAttributes(route)}><div className="mx-auto max-w-2xl"><ResourcePortalLogo/><h1 className="sr-only">Page not found</h1><Card className="mt-8 p-6"><EmptyState title="Page not found" description="The requested ResourcePortal page does not exist." action={<a className="text-sm font-semibold text-[#0F56A7] hover:underline" href="/tenants">Choose tenant</a>}/></Card></div></main>;
   if (route.kind === "tenants" || route.kind === "public") return <TenantSelector user={user} tenants={tenants} reload={reloadTenants} />;
   if (route.kind === "tenant") return <TenantRouteGate route={route} user={user} tenants={tenants} platformAdmin={platformAdmin} />;
