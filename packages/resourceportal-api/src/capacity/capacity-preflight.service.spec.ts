@@ -426,6 +426,24 @@ describe("Stage 15 capacity preflight", () => {
     expect(result.demand.memoryBytes).toBe(2048n);
   });
 
+  it("reserves live replicas when actualReplicas exceeds desiredReplicas on an unchanged redeploy", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    findAppGroup.mockResolvedValue({ runtimeState: "Running" });
+    findSingleApps.mockResolvedValue([
+      { id: "app-a", runtimeState: "Running", desiredReplicas: 1, actualReplicas: 2 },
+    ]);
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(4096n);
+  });
+
   it("reserves both stacks for a routing-only rename redeploy", async () => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
     const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });

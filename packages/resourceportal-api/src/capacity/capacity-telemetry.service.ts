@@ -76,14 +76,6 @@ export type HybridAdmissionEvaluation =
       reason: string;
     };
 
-/** Counts only: tenant identities must not leak via capacity/admission diagnostics. */
-class IncompleteReplicaTelemetryError extends Error {
-  constructor(readonly missingReplicaCount: number, readonly unexpectedReplicaCount = 0) {
-    super("application replica telemetry does not match observed runtime replicas");
-    this.name = "IncompleteReplicaTelemetryError";
-  }
-}
-
 export type ReplicaCoverage = {
   missingReplicaCount: number;
   unexpectedReplicaCount: number;
@@ -970,15 +962,7 @@ export class CapacityTelemetryService {
     const lastResult = this.jsonValue({
       unavailable: true,
       reason: lastError,
-      reasonCode: error instanceof IncompleteReplicaTelemetryError
-        ? "IncompleteReplicaCoverageCheckLegacyLabels"
-        : "TelemetryUnavailable",
-      missingReplicaCount: error instanceof IncompleteReplicaTelemetryError
-        ? error.missingReplicaCount
-        : undefined,
-      unexpectedReplicaCount: error instanceof IncompleteReplicaTelemetryError
-        ? error.unexpectedReplicaCount
-        : undefined,
+      reasonCode: "TelemetryUnavailable",
       admissionEvidence: null,
     });
     // Persist the failure even on a fresh instance with no previously published sample.
