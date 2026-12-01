@@ -619,7 +619,7 @@ describe("worker collection completeness", () => {
       nodeProbe as never,
     );
 
-    const points = await telemetry.observeNow();
+    const { points } = await telemetry.observeNow();
     const appPoint = points.find((point) => point.appId === "existing-app");
     expect(appPoint?.memoryCurrentBytes).toBe(2n * GiB);
     expect(appPoint?.replicaCount).toBe(2);
@@ -632,7 +632,7 @@ describe("worker collection completeness", () => {
     ).toBeUndefined();
   });
 
-  it("fails closed when observed application containers do not cover actualReplicas", async () => {
+  it("omits drifting app points but still writes node-level evidence", async () => {
     const store = new MemoryStore();
     const policy = new CapacityPolicyService(config as never);
     const prisma = {
@@ -658,17 +658,54 @@ describe("worker collection completeness", () => {
       nodeProbe as never,
     );
 
-    await expect(telemetry.observeNow()).rejects.toThrow(
-      /does not match observed runtime replicas/,
-    );
-    expect(store.points).toEqual([]);
+    const { points, replicaCoverage } = await telemetry.observeNow();
+    expect(replicaCoverage).toEqual({
+      missingReplicaCount: 1,
+      unexpectedReplicaCount: 0,
+      unknownAppCount: 0,
+    });
+    expect(points.find((point) => point.appId === "existing-app")).toBeUndefined();
+    expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
+    expect(points.find((point) => point.nodeId === nodeA)).toBeDefined();
   });
 
-  it("persists a safe missing-replica count without claiming label migration is certain", async () => {
-    const upsert = vi.fn((query: { create: { lastResult: unknown; failureCount: number }; update: { lastResult: unknown } }) => Promise.resolve(query.create));
+  it("omits unknown app samples while still writing node-level evidence", async () => {
+    const store = new MemoryStore();
+    const policy = new CapacityPolicyService(config as never);
     const prisma = {
-      singleApp: { findMany: vi.fn().mockResolvedValue([{ id: "existing-app", actualReplicas: 2 }]) },
+      singleApp: {
+        findMany: vi.fn(() => Promise.resolve([])),
+      },
+      remoteLocation: {
+        findMany: vi.fn(() => Promise.resolve([{ swarmNodeId: nodeA }])),
+      },
+      workerReconciliationState: {
+        findFirst: vi.fn(() => Promise.resolve(null)),
+      },
+    };
+    const nodeProbe = {
+      collect: vi.fn(() => Promise.resolve([report(nodeA, 20, 1)])),
+    };
+    const telemetry = new CapacityTelemetryService(
+      store as never,
+      policy,
+      prisma as never,
+      nodeProbe as never,
+    );
+
+    const { points, replicaCoverage } = await telemetry.observeNow();
+    expect(replicaCoverage.unknownAppCount).toBe(1);
+    expect(points.find((point) => point.appId === "existing-app")).toBeUndefined();
+    expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
+  });
+
+  it("persists replica coverage and legacy-label reason code without failing collection", async () => {
+    const upsert = vi.fn((query: { create?: { lastResult?: unknown; successCount?: number }; update?: { lastResult?: unknown } }) =>
+      Promise.resolve(query.create ?? query.update));
+    const prisma = {
+      singleApp: { findMany: vi.fn().mockResolvedValue([{ id: "existing-app", name: "Existing", memoryBytes: 2n * GiB, actualReplicas: 2, desiredReplicas: 2, appGroupId: "group-deployed" }]) },
       remoteLocation: { findMany: vi.fn().mockResolvedValue([{ swarmNodeId: nodeA }]) },
+      appGroupDeployment: { findMany: vi.fn().mockResolvedValue([]) },
       workerReconciliationState: { findFirst: vi.fn().mockResolvedValue(null), upsert },
     };
     const nodeProbe = { collect: vi.fn().mockResolvedValue([report(nodeA, 20, 1)]) };
@@ -680,25 +717,33 @@ describe("worker collection completeness", () => {
     );
     const reconciler = new CapacityTelemetryReconcilerService(telemetry, config as never);
     await reconciler.collect(true);
-    expect(upsert).toHaveBeenCalledTimes(2);
-    expect(upsert.mock.calls[0]?.[0].create).toMatchObject({
+    expect(upsert).toHaveBeenCalledTimes(1);
+    const created = upsert.mock.calls[0]?.[0].create;
+    expect(created).toMatchObject({
       lastResult: {
-        unavailable: true,
+        admissionMode: "Hybrid",
         reasonCode: "IncompleteReplicaCoverageCheckLegacyLabels",
-        missingReplicaCount: 1,
-        admissionEvidence: null,
+        replicaCoverage: {
+          missingReplicaCount: 1,
+          unexpectedReplicaCount: 0,
+          unknownAppCount: 0,
+        },
+        admissionEvidence: {
+          apps: [],
+        },
       },
-      failureCount: 1,
+      successCount: 1,
     });
-    expect(JSON.stringify(upsert.mock.calls[0]?.[0])).not.toContain("existing-app");
   });
 
-  it("invalidates evidence then retries a transient replica mismatch with a complete fresh probe", async () => {
+  it("collects drift-tolerant telemetry in a single pass without retrying or invalidating", async () => {
     const store = new MemoryStore();
+    const upsert = vi.fn().mockResolvedValue({});
     const prisma = {
-      singleApp: { findMany: vi.fn().mockResolvedValue([{ id: "existing-app", actualReplicas: 2 }]) },
+      singleApp: { findMany: vi.fn().mockResolvedValue([{ id: "existing-app", name: "Existing", memoryBytes: 2n * GiB, actualReplicas: 2, desiredReplicas: 2, appGroupId: "group-deployed" }]) },
       remoteLocation: { findMany: vi.fn().mockResolvedValue([{ swarmNodeId: nodeA }]) },
-      workerReconciliationState: { findFirst: vi.fn().mockResolvedValue(null), upsert: vi.fn().mockResolvedValue({}) },
+      appGroupDeployment: { findMany: vi.fn().mockResolvedValue([]) },
+      workerReconciliationState: { findFirst: vi.fn().mockResolvedValue(null), upsert },
     };
     const nodeProbe = { collect: vi.fn()
       .mockResolvedValueOnce([report(nodeA, 20, 1)])
@@ -713,14 +758,11 @@ describe("worker collection completeness", () => {
       store as never, new CapacityPolicyService(config as never),
       prisma as never, nodeProbe as never,
     );
-    const publish = vi.spyOn(telemetry, "publishDiagnostics").mockResolvedValue({} as never);
     await new CapacityTelemetryReconcilerService(telemetry, config as never).collect(true);
-    expect(nodeProbe.collect).toHaveBeenCalledTimes(2);
-    expect(prisma.workerReconciliationState.upsert).toHaveBeenCalledOnce();
-    expect(publish).toHaveBeenCalledOnce();
-    expect(prisma.workerReconciliationState.upsert.mock.invocationCallOrder[0])
-      .toBeLessThan(publish.mock.invocationCallOrder[0]);
-    expect(store.points.find(point => point.appId === "existing-app")?.replicaCount).toBe(2);
+    expect(nodeProbe.collect).toHaveBeenCalledTimes(1);
+    expect(upsert).toHaveBeenCalledOnce();
+    expect(store.points.find(point => point.appId === "existing-app")).toBeUndefined();
+    expect(store.points.filter(point => point.appId === undefined)).toHaveLength(1);
   });
 
   it("invalidates fresh published evidence immediately when a whole node probe is missing", async () => {
@@ -979,9 +1021,9 @@ describe("worker admission evidence publication", () => {
       } as never,
     );
 
-    const observations = await telemetry.observeNow();
+    const { points } = await telemetry.observeNow();
     expect(
-      observations.find((point) => point.appId === "existing-app")?.replicaCount,
+      points.find((point) => point.appId === "existing-app")?.replicaCount,
     ).toBe(1);
 
     const diagnostics = await telemetry.publishDiagnostics("worker-1");

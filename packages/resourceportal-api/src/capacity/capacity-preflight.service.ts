@@ -373,7 +373,47 @@ export class CapacityPreflightService {
     if (fit.fits) {
       return { success: true, demand, occupied, supply };
     }
-    return this.strictCapacityFailure(fit.resource, supply, occupied, demand, strictFallbackReason);
+    return this.strictCapacityFailure(
+      fit.resource,
+      supply,
+      occupied,
+      demand,
+      strictFallbackReason,
+      strictFallbackReason
+        ? await this.tenantReservationBreakdown(snapshot, rollbackSnapshot, demand)
+        : undefined,
+    );
+  }
+
+  private async tenantReservationBreakdown(
+    snapshot: CapacityDeploymentSnapshot,
+    rollbackSnapshot: CapacityDeploymentSnapshot | undefined,
+    demand: CapacityDemand,
+  ): Promise<{
+    candidateBytes: bigint;
+    previousBytes: bigint;
+    overlapBytes: bigint;
+    telemetryAgeMs: number | null;
+  }> {
+    const candidateBytes = snapshotDemand(snapshot).memoryBytes;
+    const previousBytes = rollbackSnapshot
+      ? snapshotDemand(rollbackSnapshot).memoryBytes
+      : 0n;
+    const steady = candidateBytes > previousBytes ? candidateBytes : previousBytes;
+    const overlapBytes = demand.memoryBytes > steady
+      ? demand.memoryBytes - steady
+      : 0n;
+    let telemetryAgeMs: number | null = null;
+    if (this.telemetry) {
+      try {
+        const diagnostics = await this.telemetry.diagnostics();
+        const successAt = diagnostics.telemetryState?.lastSuccessAt;
+        telemetryAgeMs = successAt ? Date.now() - successAt.getTime() : null;
+      } catch {
+        telemetryAgeMs = null;
+      }
+    }
+    return { candidateBytes, previousBytes, overlapBytes, telemetryAgeMs };
   }
 
   private hybridFallbackReason(reason: string): string {
@@ -393,26 +433,38 @@ export class CapacityPreflightService {
     occupied: CapacityDemand,
     demand: CapacityDemand,
     strictFallbackReason?: string,
+    reservationBreakdown?: {
+      candidateBytes: bigint;
+      previousBytes: bigint;
+      overlapBytes: bigint;
+      telemetryAgeMs: number | null;
+    },
   ): CapacityAdmissionResult {
     const field = resource === "cpu" ? "cpuNano" : "memoryBytes";
     const unit = resource === "cpu" ? "NanoCPU" : "bytes";
     const available = supply[field] > occupied[field]
       ? supply[field] - occupied[field]
       : 0n;
-    return {
-      success: false,
-      errorCode: "InsufficientCapacity",
-      message:
-        "Insufficient platform " + resource +
-        " capacity (requested=" + demand[field] + " " + unit +
-        ", reserved=" + occupied[field] + " " + unit +
-        ", allocatable=" + supply[field] + " " + unit +
-        ", unreserved=" + available + " " + unit + ")" +
-        (resource === "memory" && strictFallbackReason
-          ? " [admissionMode=StrictFallback, reason=" + strictFallbackReason +
-            "; Hybrid telemetry cannot be used; retry after worker telemetry recovers]"
-          : ""),
-    };
+    let message =
+      "Insufficient platform " + resource +
+      " capacity (requested=" + demand[field] + " " + unit +
+      ", reserved=" + occupied[field] + " " + unit +
+      ", allocatable=" + supply[field] + " " + unit +
+      ", unreserved=" + available + " " + unit + ")";
+    if (resource === "memory" && strictFallbackReason) {
+      message +=
+        " [admissionMode=StrictFallback, reason=" + strictFallbackReason +
+        "; Hybrid telemetry cannot be used; retry after worker telemetry recovers";
+      if (reservationBreakdown) {
+        message +=
+          ", reservationBreakdown=[candidateBytes=" + reservationBreakdown.candidateBytes +
+          ", previousBytes=" + reservationBreakdown.previousBytes +
+          ", overlapBytes=" + reservationBreakdown.overlapBytes +
+          ", telemetryAgeMs=" + (reservationBreakdown.telemetryAgeMs ?? "unknown") + "]";
+      }
+      message += "]";
+    }
+    return { success: false, errorCode: "InsufficientCapacity", message };
   }
 
   private async runtimeStartAdmissionSnapshot(
@@ -892,35 +944,93 @@ export class CapacityPreflightService {
     deployed: CapacityDeploymentSnapshot,
     previous: CapacityDemand,
   ): CapacityDemand {
-    // A group-wide maximum alone is unsafe when some services grow while
-    // others shrink. Without proof of an ordered replacement, reserve both
-    // allocations. Credit the old allocation only for a structurally
-    // non-increasing, explicit stop-first replacement of the same services.
-    const oldById = new Map(deployed.singleApps.map(app => [app.id, app]));
-    const nonIncreasing = snapshot.appGroup.runtimeState === "Running" &&
-      deployed.appGroup.runtimeState === "Running" &&
-      snapshot.singleApps.length === deployed.singleApps.length &&
-      oldById.size === deployed.singleApps.length &&
-      new Set(snapshot.singleApps.map(app => app.id)).size === snapshot.singleApps.length &&
-      snapshot.singleApps.every(app => {
-        const old = oldById.get(app.id);
-        if (!app.id || !old || !app.name || !old.name ||
-            app.name.replaceAll("-", "_") !== old.name.replaceAll("-", "_") ||
-            app.updatePolicy?.order !== "stop-first" || old.updatePolicy?.order !== "stop-first" ||
-            app.runtimeState !== old.runtimeState ||
-            app.desiredReplicas > old.desiredReplicas ||
-            app.resources.gpu !== old.resources.gpu) return false;
-        const nextUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
-          singleApps: [{ ...app, runtimeState: "Running", desiredReplicas: 1 }] });
-        const oldUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
-          singleApps: [{ ...old, runtimeState: "Running", desiredReplicas: 1 }] });
-        return nextUnit.cpuNano <= oldUnit.cpuNano &&
-          nextUnit.memoryBytes <= oldUnit.memoryBytes;
+    const demandOf = (app: CapacityDeploymentSnapshot["singleApps"][number]) =>
+      snapshotDemand({
+        appGroup: { runtimeState: "Running" },
+        singleApps: [{ ...app }],
       });
-    return {
-      cpuNano: nonIncreasing ? (target.cpuNano > previous.cpuNano ? target.cpuNano : previous.cpuNano) : target.cpuNano + previous.cpuNano,
-      memoryBytes: nonIncreasing ? (target.memoryBytes > previous.memoryBytes ? target.memoryBytes : previous.memoryBytes) : target.memoryBytes + previous.memoryBytes,
-    };
+    const add = (left: CapacityDemand, right: CapacityDemand): CapacityDemand => ({
+      cpuNano: left.cpuNano + right.cpuNano,
+      memoryBytes: left.memoryBytes + right.memoryBytes,
+    });
+    const maximum = (left: CapacityDemand, right: CapacityDemand): CapacityDemand => ({
+      cpuNano: left.cpuNano > right.cpuNano ? left.cpuNano : right.cpuNano,
+      memoryBytes: left.memoryBytes > right.memoryBytes ? left.memoryBytes : right.memoryBytes,
+    });
+    const increment = (next: CapacityDemand, prior: CapacityDemand): CapacityDemand => ({
+      cpuNano: next.cpuNano > prior.cpuNano ? next.cpuNano - prior.cpuNano : 0n,
+      memoryBytes: next.memoryBytes > prior.memoryBytes ? next.memoryBytes - prior.memoryBytes : 0n,
+    });
+
+    const oldById = new Map(deployed.singleApps.map(app => [app.id, app]));
+    const uniqueIds = (apps: CapacityDeploymentSnapshot["singleApps"]) =>
+      apps.every((app, index, all) =>
+        typeof app.id === "string" && app.id.length > 0 &&
+        all.findIndex(other => other.id === app.id) === index);
+    if (!uniqueIds(snapshot.singleApps) || !uniqueIds(deployed.singleApps)) {
+      return add(target, previous);
+    }
+
+    let reserved: CapacityDemand = { cpuNano: 0n, memoryBytes: 0n };
+    for (const app of snapshot.singleApps) {
+      if (app.runtimeState !== "Running" || app.desiredReplicas <= 0) continue;
+      const old = app.id ? oldById.get(app.id) : undefined;
+      const targetApp = demandOf(app);
+      if (!old) {
+        reserved = add(reserved, targetApp);
+        continue;
+      }
+      const previousApp = demandOf(old);
+      if (this.isStructurallyNonIncreasing(app, old)) {
+        reserved = add(reserved, maximum(targetApp, previousApp));
+      } else if (this.isIdentityChanged(app, old)) {
+        reserved = add(reserved, add(targetApp, previousApp));
+      } else {
+        reserved = add(reserved, add(previousApp, increment(targetApp, previousApp)));
+      }
+    }
+
+    for (const old of deployed.singleApps) {
+      if (old.runtimeState !== "Running") continue;
+      const stillLive = snapshot.singleApps.some(
+        app => app.id === old.id && app.runtimeState === "Running" && app.desiredReplicas > 0,
+      );
+      if (!stillLive) {
+        reserved = add(reserved, demandOf(old));
+      }
+    }
+
+    return reserved;
+  }
+
+  private isStructurallyNonIncreasing(
+    app: CapacityDeploymentSnapshot["singleApps"][number],
+    old: CapacityDeploymentSnapshot["singleApps"][number],
+  ): boolean {
+    if (!app.id || !old.id || app.id !== old.id) return false;
+    if (!app.name || !old.name) return false;
+    if (app.name.replaceAll("-", "_") !== old.name.replaceAll("-", "_")) return false;
+    if (app.updatePolicy?.order !== "stop-first" || old.updatePolicy?.order !== "stop-first") return false;
+    if (app.runtimeState !== old.runtimeState) return false;
+    if (app.desiredReplicas > old.desiredReplicas) return false;
+    if (app.resources.gpu !== old.resources.gpu) return false;
+    const nextUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
+      singleApps: [{ ...app, runtimeState: "Running", desiredReplicas: 1 }] });
+    const oldUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
+      singleApps: [{ ...old, runtimeState: "Running", desiredReplicas: 1 }] });
+    return nextUnit.cpuNano <= oldUnit.cpuNano &&
+      nextUnit.memoryBytes <= oldUnit.memoryBytes;
+  }
+
+  private isIdentityChanged(
+    app: CapacityDeploymentSnapshot["singleApps"][number],
+    old: CapacityDeploymentSnapshot["singleApps"][number],
+  ): boolean {
+    if (!app.id || !old.id || app.id !== old.id) return true;
+    if (!app.name || !old.name) return true;
+    if (app.name.replaceAll("-", "_") !== old.name.replaceAll("-", "_")) return true;
+    if (app.updatePolicy?.order !== "stop-first" || old.updatePolicy?.order !== "stop-first") return true;
+    return false;
   }
 
   private async succeededRuntimeDemand(

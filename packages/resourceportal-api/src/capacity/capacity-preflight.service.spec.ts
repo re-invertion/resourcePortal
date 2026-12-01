@@ -412,6 +412,124 @@ describe("Stage 15 capacity preflight", () => {
     });
   });
 
+  it("reserves only steady-state demand for an unchanged stop-first redeploy", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(2048n);
+  });
+
+  it("reserves both stacks for a routing-only rename redeploy", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    target.singleApps[0].name = "app-a-renamed";
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(4096n);
+  });
+
+  it("reserves only the incremental demand when a stopped app starts", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
+    Object.assign(old.singleApps[0], {
+      id: "sidecar", name: "sidecar", runtimeState: "Stopped",
+      updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    target.singleApps[0].runtimeState = "Running";
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(2048n);
+  });
+
+  it.each(["stop-first", "start-first"] as const)("reserves %s redeploy overlap correctly", async order => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", updatePolicy: { order },
+    });
+    const target = structuredClone(old);
+    target.singleApps[0].updatePolicy = { order };
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(order === "stop-first" ? 2048n : 4096n);
+  });
+
+  it("falls back to strict with sanitized telemetry age and reservation breakdown", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 1_000n });
+    const evaluateAdmission = vi.fn().mockResolvedValue({
+      usable: false,
+      reason: "fresh worker-published Hybrid admission telemetry is unavailable",
+    });
+    const diagnostics = vi.fn().mockResolvedValue({
+      telemetryState: { lastSuccessAt: new Date(Date.now() - 120_000) },
+    });
+    service = new CapacityPreflightService(
+      { evaluateAdmission, diagnostics } as never,
+      { current: () => ({ mode: "Hybrid" }) } as never,
+    );
+    const result = await service.admitDeployment(
+      tx,
+      deploymentSnapshot({ cpu: "1", memoryBytes: "2048" }),
+    );
+    expect(result).toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
+    if (result.success) return;
+    expect(result.message).toContain("admissionMode=StrictFallback");
+    expect(result.message).toContain("reason=WorkerTelemetryUnavailableOrStale");
+    expect(result.message).toContain("candidateBytes=2048");
+    expect(result.message).toContain("previousBytes=0");
+    expect(result.message).toContain("overlapBytes=0");
+    expect(result.message).toMatch(/telemetryAgeMs=\d+/);
+  });
+
+  it("rejects with a Hybrid deny when telemetry predicts genuine exhaustion", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const evaluateAdmission = vi.fn().mockResolvedValue({
+      usable: true,
+      decision: {
+        allowed: false,
+        reason: "node ku2gbq2sm1b2khra543dtyxfg: safety reserve",
+        nodeMemoryAvailableBytes: 1024n,
+        predictedExistingGrowthBytes: 0n,
+        requestedPredictedBytes: 2048n,
+        inFlightPredictedBytes: 0n,
+        safetyReserveBytes: 512n,
+        remainingAfterAdmissionBytes: -1536n,
+      },
+      predictions: [],
+      requestedPredictedBytes: 2048n,
+      reason: "denied",
+    });
+    service = new CapacityPreflightService(
+      { evaluateAdmission } as never,
+      { current: () => ({ mode: "Hybrid" }) } as never,
+    );
+    const result = await service.admitDeployment(
+      tx,
+      deploymentSnapshot({ cpu: "1", memoryBytes: "2048" }),
+    );
+    expect(result).toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
+    if (result.success) return;
+    expect(result.message).toContain("Insufficient platform memory capacity in Hybrid mode");
+  });
+
   it("keeps a stopping workload reserved while actual replicas are still running", async () => {
     platform({ cpuNano: 4_000_000_000n });
     const otherAppGroupId = "00000000-0000-0000-0000-000000000106";
