@@ -1005,7 +1005,13 @@ export class CapacityPreflightService {
         // A removed/stopped app still occupies its declared allocation during
         // the overlap, but must never under-reserve drained replicas that are
         // live beyond the last committed snapshot.
-        reserved = add(reserved, maximum(demandOf(old), previousByApp?.get(oldId) ?? 0n));
+        reserved = add(
+          reserved,
+          maximum(
+            demandOf(old),
+            previousByApp?.get(oldId) ?? { cpuNano: 0n, memoryBytes: 0n },
+          ),
+        );
       }
     }
 
