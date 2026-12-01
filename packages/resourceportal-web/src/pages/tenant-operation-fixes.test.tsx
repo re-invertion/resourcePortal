@@ -283,3 +283,20 @@ it("#399 marks partly refreshed operation detail and events as stale on one fail
   await waitFor(()=>expect(screen.queryByRole("alert")).toBeNull());
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/t1/operations/op1")&&(!init?.method||init.method==="GET"))).toBe(true);
 });
+
+it("#501 shows a retryable error instead of an empty list when operations fail to load", async () => {
+  let request=0;
+  const fetchMock=vi.fn(async (_url:RequestInfo|URL,_init?:RequestInit)=>{
+    request+=1;
+    if(request===1)return new Response("unavailable",{status:503});
+    return json([{id:"op1",type:"MAINTENANCE",status:"Succeeded",resourceName:"recovered-op"}]);
+  });
+  vi.stubGlobal("fetch",fetchMock);
+  render(<TenantOperationsPage tenantId="t1"/>);
+  expect(await screen.findByText("Operations could not be loaded")).toBeTruthy();
+  expect(screen.queryByText("No operations")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Try again"}));
+  expect(await screen.findByText("recovered-op")).toBeTruthy();
+  expect(screen.queryByText("Operations could not be loaded")).toBeNull();
+  expect(fetchMock.mock.calls.every(([url,init])=>String(url).includes("/api/tenants/t1/operations")&&(!init?.method||init.method==="GET"))).toBe(true);
+});
