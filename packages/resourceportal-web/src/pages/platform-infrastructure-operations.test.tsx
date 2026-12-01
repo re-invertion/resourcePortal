@@ -79,6 +79,30 @@ describe("#399 §10 Infrastructure scoped operational workflows",()=>{
       init?.method==="PATCH" && String(init.body)==='{"enabled":false}')).toBe(true));
   });
 
+  it("offers retry when remote location details fail to load",async()=>{
+    let detailAttempts=0;
+    const fetcher=vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{
+      const path=String(input);
+      if(path==="/api/platform/remote-locations")return json([{id:locationId,hostname:"site-edge-01",status:"Ready",maintenance:false}]);
+      if(path==="/api/platform/remote-locations/"+locationId && init?.method==="GET"){
+        detailAttempts+=1;
+        if(detailAttempts===1)return new Response(JSON.stringify({error:{message:"Unavailable"}}),{status:503,headers:{"content-type":"application/json"}});
+        return json({id:locationId,hostname:"site-edge-01",status:"Ready",availability:"Active",maintenance:false,swarmNodeId:"node-01"});
+      }
+      return json([]);
+    });
+    vi.stubGlobal("fetch",fetcher);
+    render(<PlatformPage section="infrastructure" segments={["locations"]}/>);
+    expect(await screen.findByText("site-edge-01")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button",{name:"Details & maintenance"}));
+    const dialog=await screen.findByRole("dialog",{name:/Remote location: site-edge-01/});
+    expect(await within(dialog).findByText("Location details unavailable")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button",{name:"Retry"}));
+    expect(await within(dialog).findByText("node-01")).toBeTruthy();
+    expect(detailAttempts).toBe(2);
+    expect(fetcher.mock.calls.every(([path])=>!String(path).startsWith("/api/tenants/"))).toBe(true);
+  });
+
   it("ignores superseded remote detail responses after switching locations",async()=>{
     const locationB="bbbbbbbb-bbbb-4ccc-8ddd-222222222222";
     let resolveA: ((response: Response)=>void)|undefined;
