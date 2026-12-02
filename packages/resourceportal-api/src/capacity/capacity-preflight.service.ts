@@ -948,9 +948,12 @@ export class CapacityPreflightService {
     previous: CapacityDemand,
     previousByApp?: Map<string, CapacityDemand>,
   ): CapacityDemand {
-    const demandOf = (app: CapacityDeploymentSnapshot["singleApps"][number]) =>
+    const demandOf = (
+      app: CapacityDeploymentSnapshot["singleApps"][number],
+      groupRuntimeState: CapacityDeploymentSnapshot["appGroup"]["runtimeState"],
+    ) =>
       snapshotDemand({
-        appGroup: { runtimeState: "Running" },
+        appGroup: { runtimeState: groupRuntimeState },
         singleApps: [{ ...app }],
       });
     const add = (left: CapacityDemand, right: CapacityDemand): CapacityDemand => ({
@@ -980,7 +983,7 @@ export class CapacityPreflightService {
       if (app.runtimeState !== "Running" || app.desiredReplicas <= 0) continue;
       const appId = app.id as string;
       const old = oldById.get(appId);
-      const targetApp = demandOf(app);
+      const targetApp = demandOf(app, snapshot.appGroup.runtimeState);
       if (!old) {
         reserved = add(reserved, targetApp);
         continue;
@@ -990,7 +993,7 @@ export class CapacityPreflightService {
       // actual replicas): rollbackAfterRuntimeFailure() reapplies the immutable
       // previous artifact at its declared size.
       const previousApp = maximum(
-        demandOf(old),
+        demandOf(old, deployed.appGroup.runtimeState),
         previousByApp?.get(appId) ?? { cpuNano: 0n, memoryBytes: 0n },
       );
       if (this.isStructurallyNonIncreasing(app, old)) {
@@ -1015,7 +1018,7 @@ export class CapacityPreflightService {
         reserved = add(
           reserved,
           maximum(
-            demandOf(old),
+            demandOf(old, deployed.appGroup.runtimeState),
             previousByApp?.get(oldId) ?? { cpuNano: 0n, memoryBytes: 0n },
           ),
         );

@@ -432,6 +432,25 @@ describe("Stage 15 capacity preflight", () => {
     });
   });
 
+  it("does not reserve a stopped group's declared apps when redeploying it stopped (#543)", async () => {
+    platform({ cpuNano: 1_000_000_000n, memoryBytes: 1_024n });
+    const previous = deploymentSnapshot({ cpu: "1", memoryBytes: "1024" });
+    previous.appGroup.runtimeState = "Stopped";
+    previous.singleApps[0].id = "app-stopped";
+    previous.singleApps[0].name = "app-stopped";
+    const target = structuredClone(previous);
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(previous) });
+    findAppGroup.mockResolvedValue({ id: previous.appGroup.id, runtimeState: "Stopped" });
+    findSingleApps.mockResolvedValue([
+      { id: "app-stopped", runtimeState: "Running", desiredReplicas: 1, actualReplicas: 0 },
+    ]);
+
+    await expect(service.admitDeployment(tx, target)).resolves.toMatchObject({
+      success: true,
+      demand: { cpuNano: 0n, memoryBytes: 0n },
+    });
+  });
+
   it("reserves only steady-state demand for an unchanged stop-first redeploy", async () => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
     const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
