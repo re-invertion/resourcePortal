@@ -738,6 +738,30 @@ describe("worker collection completeness", () => {
     expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
   });
 
+  it("fails closed when an unknown app container reports OOM", async () => {
+    const store = new MemoryStore();
+    const policy = new CapacityPolicyService(config as never);
+    const prisma = {
+      singleApp: { findMany: vi.fn(() => Promise.resolve([])) },
+      remoteLocation: { findMany: vi.fn(() => Promise.resolve([{ swarmNodeId: nodeA }])) },
+      workerReconciliationState: { findFirst: vi.fn(() => Promise.resolve(null)) },
+    };
+    const census = report(nodeA, 20, 1);
+    census.containers[0].appId = "orphan-app";
+    census.containers[0].oomEvents = "1";
+    const nodeProbe = { collect: vi.fn(() => Promise.resolve([census])) };
+    const telemetry = new CapacityTelemetryService(
+      store as never,
+      policy,
+      prisma as never,
+      nodeProbe as never,
+    );
+
+    await expect(telemetry.observeNow()).rejects.toThrow(
+      "unknown application containers report OOM events",
+    );
+  });
+
   it("persists replica coverage and legacy-label reason code without failing collection", async () => {
     const upsert = vi.fn((query: { create?: { lastResult?: unknown; successCount?: number }; update?: { lastResult?: unknown } }) =>
       Promise.resolve(query.create ?? query.update));

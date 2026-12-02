@@ -218,6 +218,7 @@ export class CapacityTelemetryService {
     const observedReplicaCounts = new Map<string, number>();
     const observedContainerIds = new Set<string>();
     let unknownAppCount = 0;
+    let unknownAppOomEvents = 0n;
     const unknownAppIds = new Set<string>();
     for (const { container } of containers) {
       if (observedContainerIds.has(container.id)) {
@@ -230,11 +231,21 @@ export class CapacityTelemetryService {
         // to the declared hard limit, but node-level evidence is still emitted.
         unknownAppCount += 1;
         unknownAppIds.add(container.appId);
+        unknownAppOomEvents += BigInt(container.oomEvents);
         continue;
       }
       observedReplicaCounts.set(
         container.appId,
         (observedReplicaCounts.get(container.appId) ?? 0) + 1,
+      );
+    }
+    // An unknown app that reports OOM has no running-app entry to carry its
+    // counter into admission evidence, so publishing would understate the
+    // required safety reserve. Fail closed and let admission fall back to
+    // Strict instead of admitting with a discounted reserve.
+    if (unknownAppOomEvents > 0n) {
+      throw new Error(
+        "unknown application containers report OOM events that Hybrid admission cannot account for",
       );
     }
     let missingReplicaCount = 0;
