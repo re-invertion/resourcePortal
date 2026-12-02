@@ -168,6 +168,26 @@ describe("Stage 15 capacity preflight", () => {
     await expect(service.admitDeployment(tx, target)).resolves.toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
   });
 
+  it("retains live demand for an app stopped in the prior artifact (#543)", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 3_072n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "4096" });
+    Object.assign(old.singleApps[0], {
+      id: "existing-app",
+      name: "existing-app",
+      runtimeState: "Stopped",
+    });
+    const target = { ...old, singleApps: [] };
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    findAppGroup.mockResolvedValue({ runtimeState: "Running" });
+    findSingleApps.mockResolvedValue([{
+      id: "existing-app", runtimeState: "Running", actualReplicas: 1, desiredReplicas: 1,
+    }]);
+    await expect(service.admitDeployment(tx, target)).resolves.toMatchObject({
+      success: false,
+      errorCode: "InsufficientCapacity",
+    });
+  });
+
   it("does not offset a growing stop-first service against a shrinking service", async () => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 6_144n });
     const old = deploymentSnapshot({ cpu: "1", memoryBytes: "4096" });

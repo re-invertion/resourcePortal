@@ -1003,7 +1003,6 @@ export class CapacityPreflightService {
     }
 
     for (const old of deployed.singleApps) {
-      if (old.runtimeState !== "Running") continue;
       const oldId = old.id as string;
       const stillLive = snapshot.singleApps.some(
         app => app.id === old.id && app.runtimeState === "Running" && app.desiredReplicas > 0,
@@ -1011,7 +1010,8 @@ export class CapacityPreflightService {
       if (!stillLive) {
         // A removed/stopped app still occupies its declared allocation during
         // the overlap, but must never under-reserve drained replicas that are
-        // live beyond the last committed snapshot.
+        // live beyond the last committed snapshot. Apps stopped in the artifact
+        // may still have been started at runtime, so their live demand is kept.
         reserved = add(
           reserved,
           maximum(
