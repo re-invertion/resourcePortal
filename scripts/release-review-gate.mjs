@@ -59,10 +59,13 @@ export function assessReview(pr, headSha, eventHead = null) {
   if (summary.status === "running" || summary.status == null) {
     return { state: "pending", reason: "Codex review still running" };
   }
+  // `has_any_findings` is cumulative across the PR lifetime and does not
+  // reset once a finding has ever been reported, even after every thread is
+  // resolved. Block only on unresolved findings; thread resolution is still
+  // enforced independently above via `reviewThreads`.
   if (summary.status !== "completed" ||
-      summary.has_unresolved_findings !== false ||
-      summary.has_any_findings !== false) {
-    return { state: "blocked", reason: "Codex reported findings on the current SHA" };
+      summary.has_unresolved_findings !== false) {
+    return { state: "blocked", reason: "Codex reported unresolved findings on the current SHA" };
   }
   // Optional Codex security reviews also block when requested, pending,
   // stale or reporting findings. A null status is no security review request.
