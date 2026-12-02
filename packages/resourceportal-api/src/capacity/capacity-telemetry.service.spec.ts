@@ -632,7 +632,7 @@ describe("worker collection completeness", () => {
     ).toBeUndefined();
   });
 
-  it("omits drifting app points but still writes node-level evidence", async () => {
+  it("zeroes drifting app memory but preserves its point and node-level evidence", async () => {
     const store = new MemoryStore();
     const policy = new CapacityPolicyService(config as never);
     const prisma = {
@@ -665,12 +665,47 @@ describe("worker collection completeness", () => {
       unknownAppCount: 0,
       driftingAppIds: ["existing-app"],
     });
-    expect(points.find((point) => point.appId === "existing-app")).toBeUndefined();
+    expect(points.find((point) => point.appId === "existing-app")).toMatchObject({
+      memoryCurrentBytes: 0n,
+      memoryPeakBytes: 0n,
+    });
     expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
     expect(points.find((point) => point.nodeId === nodeA)).toBeDefined();
   });
 
-  it("omits unknown app samples while still writing node-level evidence", async () => {
+  it("retains a drifting app's fresh OOM counter in app history", async () => {
+    const store = new MemoryStore();
+    const policy = new CapacityPolicyService(config as never);
+    const prisma = {
+      singleApp: {
+        findMany: vi.fn(() => Promise.resolve([{ id: "existing-app", actualReplicas: 2 }])),
+      },
+      remoteLocation: {
+        findMany: vi.fn(() => Promise.resolve([{ swarmNodeId: nodeA }])),
+      },
+      workerReconciliationState: {
+        findFirst: vi.fn(() => Promise.resolve(null)),
+      },
+    };
+    const probe = report(nodeA, 20, 1);
+    const nodeProbe = {
+      collect: vi.fn(() => Promise.resolve([{
+        ...probe,
+        containers: [{ ...probe.containers[0], oomEvents: "2" }],
+      }])),
+    };
+    const telemetry = new CapacityTelemetryService(
+      store as never, policy, prisma as never, nodeProbe as never,
+    );
+    const { points } = await telemetry.observeNow();
+    expect(points.find((point) => point.appId === "existing-app")).toMatchObject({
+      memoryCurrentBytes: 0n,
+      memoryPeakBytes: 0n,
+      oomEvents: 2n,
+    });
+  });
+
+  it("zeroes unknown app memory but preserves its point and node-level evidence", async () => {
     const store = new MemoryStore();
     const policy = new CapacityPolicyService(config as never);
     const prisma = {
@@ -696,7 +731,10 @@ describe("worker collection completeness", () => {
 
     const { points, replicaCoverage } = await telemetry.observeNow();
     expect(replicaCoverage.unknownAppCount).toBe(1);
-    expect(points.find((point) => point.appId === "existing-app")).toBeUndefined();
+    expect(points.find((point) => point.appId === "existing-app")).toMatchObject({
+      memoryCurrentBytes: 0n,
+      memoryPeakBytes: 0n,
+    });
     expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
   });
 
@@ -767,7 +805,10 @@ describe("worker collection completeness", () => {
     await new CapacityTelemetryReconcilerService(telemetry, config as never).collect(true);
     expect(nodeProbe.collect).toHaveBeenCalledTimes(1);
     expect(upsert).toHaveBeenCalledOnce();
-    expect(store.points.find(point => point.appId === "existing-app")).toBeUndefined();
+    expect(store.points.find(point => point.appId === "existing-app")).toMatchObject({
+      memoryCurrentBytes: 0n,
+      memoryPeakBytes: 0n,
+    });
     expect(store.points.filter(point => point.appId === undefined)).toHaveLength(1);
   });
 

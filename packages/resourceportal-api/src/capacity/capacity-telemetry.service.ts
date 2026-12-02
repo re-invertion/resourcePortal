@@ -258,9 +258,7 @@ export class CapacityTelemetryService {
 
     const points: MemoryObservation[] = [];
     for (const [appId, group] of byApp) {
-      if (driftingAppIds.has(appId)) {
-        continue;
-      }
+      const drifting = driftingAppIds.has(appId);
       const current = group.reduce(
         (sum, item) => sum + BigInt(item.container.memoryCurrentBytes),
         0n,
@@ -291,8 +289,12 @@ export class CapacityTelemetryService {
           .sort()
           .join(","),
         containerStartedAt: started,
-        memoryCurrentBytes: current,
-        memoryPeakBytes: peak > current ? peak : current,
+        // A drifting app has incomplete replica coverage, so its aggregated
+        // memory is unreliable and must not feed the historical prediction.
+        // Its OOM counters are retained so a fresh OOM during drift is not
+        // silently discarded and the enlarged safety reserve stays enabled.
+        memoryCurrentBytes: drifting ? 0n : current,
+        memoryPeakBytes: drifting ? 0n : peak > current ? peak : current,
         oomEvents: oom,
         memoryPsiSomeAvg10: Math.max(
           ...group.map((item) =>
