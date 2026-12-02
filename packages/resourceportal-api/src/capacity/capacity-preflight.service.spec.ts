@@ -475,6 +475,25 @@ describe("Stage 15 capacity preflight", () => {
     expect(result.demand.memoryBytes).toBe(2048n);
   });
 
+  it("reserves the declared rollback allocation for a retained app stopped at runtime", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "4096" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    target.singleApps[0].resources.memoryBytes = "2048";
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    findAppGroup.mockResolvedValue({ runtimeState: "Running" });
+    findSingleApps.mockResolvedValue([
+      { id: "app-a", runtimeState: "Stopped", actualReplicas: 0, desiredReplicas: 1 },
+    ]);
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(4096n);
+  });
+
   it.each(["stop-first", "start-first"] as const)("reserves %s redeploy overlap correctly", async order => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
     const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });

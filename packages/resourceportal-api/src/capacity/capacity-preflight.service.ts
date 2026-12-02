@@ -985,7 +985,14 @@ export class CapacityPreflightService {
         reserved = add(reserved, targetApp);
         continue;
       }
-      const previousApp = previousByApp?.get(appId) ?? demandOf(old);
+      // Live demand bounds a retained app, but must never under-reserve its
+      // declared rollback allocation when the app is currently stopped (zero
+      // actual replicas): rollbackAfterRuntimeFailure() reapplies the immutable
+      // previous artifact at its declared size.
+      const previousApp = maximum(
+        demandOf(old),
+        previousByApp?.get(appId) ?? { cpuNano: 0n, memoryBytes: 0n },
+      );
       if (this.isStructurallyNonIncreasing(app, old)) {
         reserved = add(reserved, maximum(targetApp, previousApp));
       } else if (this.isIdentityChanged(app, old)) {
