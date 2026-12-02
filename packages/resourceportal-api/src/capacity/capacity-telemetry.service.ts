@@ -80,6 +80,7 @@ export type ReplicaCoverage = {
   missingReplicaCount: number;
   unexpectedReplicaCount: number;
   unknownAppCount: number;
+  driftingAppIds: string[];
 };
 
 @Injectable()
@@ -350,6 +351,7 @@ export class CapacityTelemetryService {
         missingReplicaCount,
         unexpectedReplicaCount,
         unknownAppCount,
+        driftingAppIds: [...driftingAppIds],
       },
     };
   }
@@ -747,7 +749,12 @@ export class CapacityTelemetryService {
       );
     });
     const sampledReplicaCounts = new Map<string, number>();
+    // A drifting app has incomplete replica coverage in the current census;
+    // reusing its historical prediction would keep discounted demand despite
+    // unknown coverage, so force the hard-limit fallback for this cycle.
+    const driftingSet = new Set(replicaCoverage?.driftingAppIds ?? []);
     const admissionPredictions = runningApps.map((app) => {
+      if (driftingSet.has(app.id)) return null;
       const generation = generations.get(app.id);
       if (!generation) return null;
       const history = (histories.get(app.id) ?? []).filter(sample => Date.parse(sample.observedAt) > generation.completedAt);
@@ -865,6 +872,7 @@ export class CapacityTelemetryService {
       missingReplicaCount: 0,
       unexpectedReplicaCount: 0,
       unknownAppCount: 0,
+      driftingAppIds: [],
     };
     const replicaDrift =
       coverage.missingReplicaCount > 0 ||

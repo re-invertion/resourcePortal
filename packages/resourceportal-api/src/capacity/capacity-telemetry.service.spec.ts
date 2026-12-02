@@ -663,6 +663,7 @@ describe("worker collection completeness", () => {
       missingReplicaCount: 1,
       unexpectedReplicaCount: 0,
       unknownAppCount: 0,
+      driftingAppIds: ["existing-app"],
     });
     expect(points.find((point) => point.appId === "existing-app")).toBeUndefined();
     expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
@@ -1037,4 +1038,74 @@ describe("worker admission evidence publication", () => {
     expect(singleAppFindMany).toHaveBeenCalledTimes(2);
     expect(upsert).toHaveBeenCalledOnce();
   });
+
+  it("excludes a drifting app from published admission predictions", async () => {
+    const store = new MemoryStore();
+    const completedAt = new Date(Date.now() - 60_000);
+    const config = { get: (_key: string, fallback?: unknown) => fallback };
+    const policy = new CapacityPolicyService(config as never);
+    const observedAt = new Date(Date.now() - 30_000).toISOString();
+    store.points.push(
+      {
+        observedAt,
+        nodeId: nodeA,
+        memoryCurrentBytes: 1n * GiB,
+        memoryPeakBytes: 1n * GiB,
+        oomEvents: 0n,
+        memoryPsiSomeAvg10: 0,
+        memoryPsiFullAvg10: 0,
+        nodeMemoryAvailableBytes: 20n * GiB,
+        nodeMemoryTotalBytes: 32n * GiB,
+        bucketSeconds: 30,
+      },
+      {
+        observedAt,
+        nodeId: nodeA,
+        appId: "existing-app",
+        replicaCount: 1,
+        containerId: "container-a",
+        containerStartedAt: new Date(Date.now() - 86_400_000).toISOString(),
+        memoryCurrentBytes: 1n * GiB,
+        memoryPeakBytes: 2n * GiB,
+        oomEvents: 0n,
+        memoryPsiSomeAvg10: 0,
+        memoryPsiFullAvg10: 0,
+        nodeMemoryAvailableBytes: 20n * GiB,
+        nodeMemoryTotalBytes: 32n * GiB,
+        bucketSeconds: 30,
+      },
+    );
+    const upsert = vi.fn(() => Promise.resolve({}));
+    const prisma = {
+      singleApp: {
+        findMany: vi.fn().mockResolvedValue([{
+          id: "existing-app", name: "Existing", appGroupId: "group-deployed",
+          memoryBytes: 2n * GiB, actualReplicas: 1, desiredReplicas: 1,
+        }]),
+      },
+      remoteLocation: { findMany: vi.fn().mockResolvedValue([{ swarmNodeId: nodeA }]) },
+      appGroupDeployment: {
+        findMany: vi.fn((query: { where: { status: { in: string[] } } }) => Promise.resolve(
+          query.where.status.in.includes("Succeeded")
+            ? [{ appGroupId: "group-deployed", version: 1, status: "Succeeded", completedAt,
+                stackConfig: JSON.stringify({ appGroup: { id: "group-deployed" }, singleApps: [{ id: "existing-app", resources: { memoryBytes: (2n * GiB).toString() } }] }) }]
+            : [],
+        )),
+      },
+      workerReconciliationState: { upsert, updateMany: vi.fn(() => Promise.resolve({ count: 0 })) },
+    };
+    const telemetry = new CapacityTelemetryService(
+      store as never, policy, prisma as never,
+      { collect: vi.fn(() => Promise.resolve([])) } as never,
+    );
+
+    const diagnostics = await telemetry.publishDiagnostics("worker-1", {
+      missingReplicaCount: 0,
+      unexpectedReplicaCount: 0,
+      unknownAppCount: 0,
+      driftingAppIds: ["existing-app"],
+    });
+    expect(diagnostics.admissionEvidence.apps).toEqual([]);
+  });
+
 });
