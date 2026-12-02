@@ -76,13 +76,13 @@ export type HybridAdmissionEvaluation =
       reason: string;
     };
 
-/** Counts only: tenant identities must not leak via capacity/admission diagnostics. */
-class IncompleteReplicaTelemetryError extends Error {
-  constructor(readonly missingReplicaCount: number, readonly unexpectedReplicaCount = 0) {
-    super("application replica telemetry does not match observed runtime replicas");
-    this.name = "IncompleteReplicaTelemetryError";
-  }
-}
+export type ReplicaCoverage = {
+  missingReplicaCount: number;
+  unexpectedReplicaCount: number;
+  unknownAppCount: number;
+  driftingAppIds: string[];
+  observedReplicaCounts: Record<string, number>;
+};
 
 @Injectable()
 export class CapacityTelemetryService {
@@ -166,7 +166,7 @@ export class CapacityTelemetryService {
     return this.policyService.current();
   }
 
-  async observeNow(): Promise<MemoryObservation[]> {
+  async observeNow(): Promise<{ points: MemoryObservation[]; replicaCoverage: ReplicaCoverage }> {
     const observedAt = new Date().toISOString();
     const reports = await this.nodeProbe.collect();
     const [schedulableNodeIds, runningReplicaRows] = await Promise.all([
@@ -218,33 +218,45 @@ export class CapacityTelemetryService {
     );
     const observedReplicaCounts = new Map<string, number>();
     const observedContainerIds = new Set<string>();
+    let unknownAppCount = 0;
+    const unknownAppIds = new Set<string>();
     for (const { container } of containers) {
       if (observedContainerIds.has(container.id)) {
         throw new Error("application replica telemetry contains duplicate containers");
       }
       observedContainerIds.add(container.id);
       if (!expectedReplicaCounts.has(container.appId)) {
-        // A task can start between the runtime reconciliation and the node
-        // census. Reject this sample, but permit the same bounded full retry
-        // as a missing replica. Never accept an unknown application sample.
-        throw new IncompleteReplicaTelemetryError(0, 1);
+        // A container whose app is absent from the running inventory has no
+        // running-app entry to carry its hard limit or OOM counter into
+        // admission evidence. Node-level observations only account for its
+        // current consumption, not its potential growth, so fail closed.
+        unknownAppCount += 1;
+        unknownAppIds.add(container.appId);
+        continue;
       }
       observedReplicaCounts.set(
         container.appId,
         (observedReplicaCounts.get(container.appId) ?? 0) + 1,
       );
     }
+    // An unknown container cannot have its potential growth reserved, so
+    // publishing usable Hybrid evidence would let admission spend unreserved
+    // capacity. Fail closed and fall back to Strict.
+    if (unknownAppCount > 0) {
+      throw new Error(
+        "unknown application containers cannot be accounted for by Hybrid admission",
+      );
+    }
     let missingReplicaCount = 0;
     let unexpectedReplicaCount = 0;
+    const driftingAppIds = new Set<string>(unknownAppIds);
     for (const [appId, expectedReplicas] of expectedReplicaCounts) {
       const observed = observedReplicaCounts.get(appId) ?? 0;
       missingReplicaCount += Math.max(0, expectedReplicas - observed);
       unexpectedReplicaCount += Math.max(0, observed - expectedReplicas);
-    }
-    if (missingReplicaCount > 0 || unexpectedReplicaCount > 0) {
-      // Missing samples can be caused by legacy task labels or another probe
-      // coverage issue; do not claim migration is certainly required.
-      throw new IncompleteReplicaTelemetryError(missingReplicaCount, unexpectedReplicaCount);
+      if (observed !== expectedReplicas) {
+        driftingAppIds.add(appId);
+      }
     }
 
     const byApp = new Map<string, typeof containers>();
@@ -256,6 +268,7 @@ export class CapacityTelemetryService {
 
     const points: MemoryObservation[] = [];
     for (const [appId, group] of byApp) {
+      const drifting = driftingAppIds.has(appId);
       const current = group.reduce(
         (sum, item) => sum + BigInt(item.container.memoryCurrentBytes),
         0n,
@@ -286,9 +299,14 @@ export class CapacityTelemetryService {
           .sort()
           .join(","),
         containerStartedAt: started,
-        memoryCurrentBytes: current,
-        memoryPeakBytes: peak > current ? peak : current,
+        // A drifting app has incomplete replica coverage, so its aggregated
+        // memory is unreliable and must not feed the historical prediction.
+        // Its OOM counters are retained so a fresh OOM during drift is not
+        // silently discarded and the enlarged safety reserve stays enabled.
+        memoryCurrentBytes: drifting ? 0n : current,
+        memoryPeakBytes: drifting ? 0n : peak > current ? peak : current,
         oomEvents: oom,
+        memoryIncomplete: drifting || undefined,
         memoryPsiSomeAvg10: Math.max(
           ...group.map((item) =>
             Math.max(
@@ -340,7 +358,16 @@ export class CapacityTelemetryService {
       throw new Error("Swarm capacity telemetry expired during collection");
     }
     await this.store.append(points, this.policy());
-    return points;
+    return {
+      points,
+      replicaCoverage: {
+        missingReplicaCount,
+        unexpectedReplicaCount,
+        unknownAppCount,
+        driftingAppIds: [...driftingAppIds],
+        observedReplicaCounts: Object.fromEntries(observedReplicaCounts),
+      },
+    };
   }
 
   async evaluateAdmission(input: {
@@ -585,10 +612,10 @@ export class CapacityTelemetryService {
     };
   }
 
-  async publishDiagnostics(workerId: string) {
+  async publishDiagnostics(workerId: string, replicaCoverage?: ReplicaCoverage) {
     const startedAt = new Date();
     try {
-      const diagnostics = await this.localDiagnostics();
+      const diagnostics = await this.localDiagnostics(replicaCoverage);
       const completedAt = new Date();
       const lastResult = this.jsonValue(diagnostics);
       await this.prisma.workerReconciliationState.upsert({
@@ -632,7 +659,7 @@ export class CapacityTelemetryService {
     }
   }
 
-  private async localDiagnostics() {
+  private async localDiagnostics(replicaCoverage?: ReplicaCoverage) {
     const policy = this.policy();
     const [runningApps, activeDeployments, latestNodes, observationCount] =
       await Promise.all([
@@ -736,7 +763,27 @@ export class CapacityTelemetryService {
       );
     });
     const sampledReplicaCounts = new Map<string, number>();
-    const admissionPredictions = runningApps.map((app) => {
+    // A drifting app has incomplete replica coverage in the current census;
+    // reusing its historical prediction would keep discounted demand despite
+    // unknown coverage, so force the hard-limit fallback for this cycle while
+    // preserving recent OOM evidence for the enlarged safety reserve.
+    const driftingSet = new Set(replicaCoverage?.driftingAppIds ?? []);
+    const admissionPredictions = runningApps.map((app, index) => {
+      if (driftingSet.has(app.id)) {
+        // Reserve the larger of the database count and the authenticated
+        // census count so an extra observed container is never discounted
+        // back down to a stale database value.
+        const dbReplicas = Math.max(0, app.actualReplicas || app.desiredReplicas);
+        const observedReplicas = replicaCoverage?.observedReplicaCounts[app.id] ?? 0;
+        const replicas = dbReplicas > observedReplicas ? dbReplicas : observedReplicas;
+        sampledReplicaCounts.set(app.id, replicas);
+        return {
+          appId: app.id,
+          predictedBytes: limitFor(app) * BigInt(replicas),
+          confidence: 0,
+          recentOomEvents: predictions[index]?.recentOomEvents ?? 0n,
+        };
+      }
       const generation = generations.get(app.id);
       if (!generation) return null;
       const history = (histories.get(app.id) ?? []).filter(sample => Date.parse(sample.observedAt) > generation.completedAt);
@@ -850,8 +897,24 @@ export class CapacityTelemetryService {
       (a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt),
     )[0];
 
+    const coverage = replicaCoverage ?? {
+      missingReplicaCount: 0,
+      unexpectedReplicaCount: 0,
+      unknownAppCount: 0,
+      driftingAppIds: [],
+      observedReplicaCounts: {},
+    };
+    const replicaDrift =
+      coverage.missingReplicaCount > 0 ||
+      coverage.unexpectedReplicaCount > 0 ||
+      coverage.unknownAppCount > 0;
     return {
       policy: this.policyService.serialize(policy),
+      admissionMode: policy.mode,
+      replicaCoverage: coverage,
+      ...(replicaDrift
+        ? { reasonCode: "IncompleteReplicaCoverageCheckLegacyLabels" }
+        : {}),
       latestNode: latestNode
         ? this.serializeObservation(latestNode)
         : null,
@@ -937,15 +1000,7 @@ export class CapacityTelemetryService {
     const lastResult = this.jsonValue({
       unavailable: true,
       reason: lastError,
-      reasonCode: error instanceof IncompleteReplicaTelemetryError
-        ? "IncompleteReplicaCoverageCheckLegacyLabels"
-        : "TelemetryUnavailable",
-      missingReplicaCount: error instanceof IncompleteReplicaTelemetryError
-        ? error.missingReplicaCount
-        : undefined,
-      unexpectedReplicaCount: error instanceof IncompleteReplicaTelemetryError
-        ? error.unexpectedReplicaCount
-        : undefined,
+      reasonCode: "TelemetryUnavailable",
       admissionEvidence: null,
     });
     // Persist the failure even on a fresh instance with no previously published sample.
@@ -1276,18 +1331,9 @@ export class CapacityTelemetryReconcilerService
       const intervalMs =
         this.telemetry.policy().telemetryIntervalSeconds * 1000;
       if (!force && Date.now() - this.lastCollectedAt < intervalMs) return;
-      try {
-        await this.telemetry.observeNow();
-      } catch (error) {
-        if (!(error instanceof IncompleteReplicaTelemetryError)) throw error;
-        // Invalidate before retry: never admit from previously published
-        // evidence after detecting an inventory mismatch. A second full probe
-        // may recover a transient race with runtime reconciliation.
-        await this.telemetry.invalidatePublishedAdmissionEvidence(workerId, error, startedAt);
-        await this.telemetry.observeNow();
-      }
+      const { replicaCoverage } = await this.telemetry.observeNow();
       publicationStarted = true;
-      await this.telemetry.publishDiagnostics(workerId);
+      await this.telemetry.publishDiagnostics(workerId, replicaCoverage);
       this.lastCollectedAt = Date.now();
     } catch (error) {
       if (!publicationStarted) {

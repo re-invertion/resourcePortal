@@ -152,10 +152,11 @@ export class CapacityPreflightService {
         return this.platformUnavailable("Cannot account preceding deployment capacity");
       }
       rollbackSnapshot = deployed;
-      const live = await this.succeededRuntimeDemand(tx, deployed);
+      const liveByApp = await this.runtimeDemandByApp(tx, deployed);
+      const live = this.sumDemand(liveByApp);
       const restored = snapshotDemand(deployed);
       const old = { cpuNano: live.cpuNano > restored.cpuNano ? live.cpuNano : restored.cpuNano, memoryBytes: live.memoryBytes > restored.memoryBytes ? live.memoryBytes : restored.memoryBytes };
-      peakDemand = this.rolloutReservation(snapshot, candidateDemand, deployed, old);
+      peakDemand = this.rolloutReservation(snapshot, candidateDemand, deployed, old, liveByApp);
     }
     return this.fitAdmission(
       tx,
@@ -373,7 +374,47 @@ export class CapacityPreflightService {
     if (fit.fits) {
       return { success: true, demand, occupied, supply };
     }
-    return this.strictCapacityFailure(fit.resource, supply, occupied, demand, strictFallbackReason);
+    return this.strictCapacityFailure(
+      fit.resource,
+      supply,
+      occupied,
+      demand,
+      strictFallbackReason,
+      strictFallbackReason
+        ? await this.tenantReservationBreakdown(snapshot, rollbackSnapshot, demand)
+        : undefined,
+    );
+  }
+
+  private async tenantReservationBreakdown(
+    snapshot: CapacityDeploymentSnapshot,
+    rollbackSnapshot: CapacityDeploymentSnapshot | undefined,
+    demand: CapacityDemand,
+  ): Promise<{
+    candidateBytes: bigint;
+    previousBytes: bigint;
+    overlapBytes: bigint;
+    telemetryAgeMs: number | null;
+  }> {
+    const candidateBytes = snapshotDemand(snapshot).memoryBytes;
+    const previousBytes = rollbackSnapshot
+      ? snapshotDemand(rollbackSnapshot).memoryBytes
+      : 0n;
+    const steady = candidateBytes > previousBytes ? candidateBytes : previousBytes;
+    const overlapBytes = demand.memoryBytes > steady
+      ? demand.memoryBytes - steady
+      : 0n;
+    let telemetryAgeMs: number | null = null;
+    if (this.telemetry) {
+      try {
+        const diagnostics = await this.telemetry.diagnostics();
+        const successAt = diagnostics.telemetryState?.lastSuccessAt;
+        telemetryAgeMs = successAt ? Date.now() - successAt.getTime() : null;
+      } catch {
+        telemetryAgeMs = null;
+      }
+    }
+    return { candidateBytes, previousBytes, overlapBytes, telemetryAgeMs };
   }
 
   private hybridFallbackReason(reason: string): string {
@@ -393,26 +434,38 @@ export class CapacityPreflightService {
     occupied: CapacityDemand,
     demand: CapacityDemand,
     strictFallbackReason?: string,
+    reservationBreakdown?: {
+      candidateBytes: bigint;
+      previousBytes: bigint;
+      overlapBytes: bigint;
+      telemetryAgeMs: number | null;
+    },
   ): CapacityAdmissionResult {
     const field = resource === "cpu" ? "cpuNano" : "memoryBytes";
     const unit = resource === "cpu" ? "NanoCPU" : "bytes";
     const available = supply[field] > occupied[field]
       ? supply[field] - occupied[field]
       : 0n;
-    return {
-      success: false,
-      errorCode: "InsufficientCapacity",
-      message:
-        "Insufficient platform " + resource +
-        " capacity (requested=" + demand[field] + " " + unit +
-        ", reserved=" + occupied[field] + " " + unit +
-        ", allocatable=" + supply[field] + " " + unit +
-        ", unreserved=" + available + " " + unit + ")" +
-        (resource === "memory" && strictFallbackReason
-          ? " [admissionMode=StrictFallback, reason=" + strictFallbackReason +
-            "; Hybrid telemetry cannot be used; retry after worker telemetry recovers]"
-          : ""),
-    };
+    let message =
+      "Insufficient platform " + resource +
+      " capacity (requested=" + demand[field] + " " + unit +
+      ", reserved=" + occupied[field] + " " + unit +
+      ", allocatable=" + supply[field] + " " + unit +
+      ", unreserved=" + available + " " + unit + ")";
+    if (resource === "memory" && strictFallbackReason) {
+      message +=
+        " [admissionMode=StrictFallback, reason=" + strictFallbackReason +
+        "; Hybrid telemetry cannot be used; retry after worker telemetry recovers";
+      if (reservationBreakdown) {
+        message +=
+          ", reservationBreakdown=[candidateBytes=" + reservationBreakdown.candidateBytes +
+          ", previousBytes=" + reservationBreakdown.previousBytes +
+          ", overlapBytes=" + reservationBreakdown.overlapBytes +
+          ", telemetryAgeMs=" + (reservationBreakdown.telemetryAgeMs ?? "unknown") + "]";
+      }
+      message += "]";
+    }
+    return { success: false, errorCode: "InsufficientCapacity", message };
   }
 
   private async runtimeStartAdmissionSnapshot(
@@ -854,8 +907,10 @@ export class CapacityPreflightService {
         );
       }
       const sameGroup = rows[0].appGroupId === excludedAppGroupId;
+      let previousByApp: Map<string, CapacityDemand> | undefined;
       if (previous && !sameGroup) {
-        demand = await this.succeededRuntimeDemand(tx, previous);
+        previousByApp = await this.runtimeDemandByApp(tx, previous);
+        demand = this.sumDemand(previousByApp);
         if (active.length) {
           const restored = snapshotDemand(previous);
           demand = { cpuNano: demand.cpuNano > restored.cpuNano ? demand.cpuNano : restored.cpuNano, memoryBytes: demand.memoryBytes > restored.memoryBytes ? demand.memoryBytes : restored.memoryBytes };
@@ -872,7 +927,7 @@ export class CapacityPreflightService {
         // Multiple unresolved attempts may leave distinct service identities
         // live. Only a single ordered replacement may credit the baseline.
         if (!sameGroup && active.length === 1 && previous && row.status !== DeploymentStatus.RollbackFailed && row.status !== DeploymentStatus.Failed) {
-          demand = this.rolloutReservation(parsed, target, previous, demand);
+          demand = this.rolloutReservation(parsed, target, previous, demand, previousByApp);
         } else {
           demand = { cpuNano: demand.cpuNano + target.cpuNano, memoryBytes: demand.memoryBytes + target.memoryBytes };
         }
@@ -891,48 +946,159 @@ export class CapacityPreflightService {
     target: CapacityDemand,
     deployed: CapacityDeploymentSnapshot,
     previous: CapacityDemand,
+    previousByApp?: Map<string, CapacityDemand>,
   ): CapacityDemand {
-    // A group-wide maximum alone is unsafe when some services grow while
-    // others shrink. Without proof of an ordered replacement, reserve both
-    // allocations. Credit the old allocation only for a structurally
-    // non-increasing, explicit stop-first replacement of the same services.
-    const oldById = new Map(deployed.singleApps.map(app => [app.id, app]));
-    const nonIncreasing = snapshot.appGroup.runtimeState === "Running" &&
-      deployed.appGroup.runtimeState === "Running" &&
-      snapshot.singleApps.length === deployed.singleApps.length &&
-      oldById.size === deployed.singleApps.length &&
-      new Set(snapshot.singleApps.map(app => app.id)).size === snapshot.singleApps.length &&
-      snapshot.singleApps.every(app => {
-        const old = oldById.get(app.id);
-        if (!app.id || !old || !app.name || !old.name ||
-            app.name.replaceAll("-", "_") !== old.name.replaceAll("-", "_") ||
-            app.updatePolicy?.order !== "stop-first" || old.updatePolicy?.order !== "stop-first" ||
-            app.runtimeState !== old.runtimeState ||
-            app.desiredReplicas > old.desiredReplicas ||
-            app.resources.gpu !== old.resources.gpu) return false;
-        const nextUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
-          singleApps: [{ ...app, runtimeState: "Running", desiredReplicas: 1 }] });
-        const oldUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
-          singleApps: [{ ...old, runtimeState: "Running", desiredReplicas: 1 }] });
-        return nextUnit.cpuNano <= oldUnit.cpuNano &&
-          nextUnit.memoryBytes <= oldUnit.memoryBytes;
+    const demandOf = (
+      app: CapacityDeploymentSnapshot["singleApps"][number],
+      groupRuntimeState: CapacityDeploymentSnapshot["appGroup"]["runtimeState"],
+    ) =>
+      snapshotDemand({
+        appGroup: { runtimeState: groupRuntimeState },
+        singleApps: [{ ...app }],
       });
-    return {
-      cpuNano: nonIncreasing ? (target.cpuNano > previous.cpuNano ? target.cpuNano : previous.cpuNano) : target.cpuNano + previous.cpuNano,
-      memoryBytes: nonIncreasing ? (target.memoryBytes > previous.memoryBytes ? target.memoryBytes : previous.memoryBytes) : target.memoryBytes + previous.memoryBytes,
-    };
+    const add = (left: CapacityDemand, right: CapacityDemand): CapacityDemand => ({
+      cpuNano: left.cpuNano + right.cpuNano,
+      memoryBytes: left.memoryBytes + right.memoryBytes,
+    });
+    const maximum = (left: CapacityDemand, right: CapacityDemand): CapacityDemand => ({
+      cpuNano: left.cpuNano > right.cpuNano ? left.cpuNano : right.cpuNano,
+      memoryBytes: left.memoryBytes > right.memoryBytes ? left.memoryBytes : right.memoryBytes,
+    });
+
+    const oldById = new Map(deployed.singleApps.map(app => [app.id, app]));
+    const uniqueIds = (apps: CapacityDeploymentSnapshot["singleApps"]) =>
+      apps.every((app, index, all) =>
+        typeof app.id === "string" && app.id.length > 0 &&
+        all.findIndex(other => other.id === app.id) === index);
+    if (!uniqueIds(snapshot.singleApps) || !uniqueIds(deployed.singleApps)) {
+      return add(target, previous);
+    }
+
+    let reserved: CapacityDemand = { cpuNano: 0n, memoryBytes: 0n };
+    for (const app of snapshot.singleApps) {
+      if (app.runtimeState !== "Running" || app.desiredReplicas <= 0) continue;
+      const appId = app.id as string;
+      const old = oldById.get(appId);
+      const targetApp = demandOf(app, snapshot.appGroup.runtimeState);
+      if (!old) {
+        reserved = add(reserved, targetApp);
+        continue;
+      }
+      // Live demand bounds a retained app, but must never under-reserve its
+      // declared rollback allocation when the app is currently stopped (zero
+      // actual replicas): rollbackAfterRuntimeFailure() reapplies the immutable
+      // previous artifact at its declared size.
+      const previousApp = maximum(
+        demandOf(old, deployed.appGroup.runtimeState),
+        previousByApp?.get(appId) ?? { cpuNano: 0n, memoryBytes: 0n },
+      );
+      if (this.isStructurallyNonIncreasing(app, old)) {
+        reserved = add(reserved, maximum(targetApp, previousApp));
+      } else if (this.isIdentityChanged(app, old)) {
+        reserved = add(reserved, add(targetApp, previousApp));
+      } else {
+        // A stop-first scale change can overlap in either direction: scale-out
+        // starts added slots while the old task drains, and a rollback that
+        // re-applies the previous artifact starts restored slots while the
+        // candidate task is still running. Reserve the larger peak.
+        const forwardAdded = Math.max(0, app.desiredReplicas - old.desiredReplicas);
+        const reverseAdded = Math.max(0, old.desiredReplicas - app.desiredReplicas);
+        const forwardOverlap = forwardAdded > 0
+          ? add(previousApp, demandOf(
+            { ...app, desiredReplicas: forwardAdded },
+            snapshot.appGroup.runtimeState,
+          ))
+          : previousApp;
+        const reverseOverlap = reverseAdded > 0
+          ? add(targetApp, demandOf(
+            { ...old, desiredReplicas: reverseAdded },
+            deployed.appGroup.runtimeState,
+          ))
+          : targetApp;
+        reserved = add(
+          reserved,
+          maximum(targetApp, maximum(previousApp, maximum(forwardOverlap, reverseOverlap))),
+        );
+      }
+    }
+
+    for (const old of deployed.singleApps) {
+      const oldId = old.id as string;
+      const stillLive = snapshot.singleApps.some(
+        app => app.id === old.id && app.runtimeState === "Running" && app.desiredReplicas > 0,
+      );
+      if (!stillLive) {
+        // A removed/stopped app still occupies its declared allocation during
+        // the overlap, but must never under-reserve drained replicas that are
+        // live beyond the last committed snapshot. Apps stopped in the artifact
+        // may still have been started at runtime, so their live demand is kept.
+        reserved = add(
+          reserved,
+          maximum(
+            demandOf(old, deployed.appGroup.runtimeState),
+            previousByApp?.get(oldId) ?? { cpuNano: 0n, memoryBytes: 0n },
+          ),
+        );
+      }
+    }
+
+    return reserved;
   }
 
-  private async succeededRuntimeDemand(
+  private isStructurallyNonIncreasing(
+    app: CapacityDeploymentSnapshot["singleApps"][number],
+    old: CapacityDeploymentSnapshot["singleApps"][number],
+  ): boolean {
+    if (!app.id || !old.id || app.id !== old.id) return false;
+    if (!app.name || !old.name) return false;
+    if (app.name.replaceAll("-", "_") !== old.name.replaceAll("-", "_")) return false;
+    if (app.updatePolicy?.order !== "stop-first" || old.updatePolicy?.order !== "stop-first") return false;
+    if (app.runtimeState !== old.runtimeState) return false;
+    if (app.desiredReplicas > old.desiredReplicas) return false;
+    if (app.resources.gpu !== old.resources.gpu) return false;
+    const nextUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
+      singleApps: [{ ...app, runtimeState: "Running", desiredReplicas: 1 }] });
+    const oldUnit = snapshotDemand({ appGroup: { runtimeState: "Running" },
+      singleApps: [{ ...old, runtimeState: "Running", desiredReplicas: 1 }] });
+    return nextUnit.cpuNano <= oldUnit.cpuNano &&
+      nextUnit.memoryBytes <= oldUnit.memoryBytes;
+  }
+
+  private isIdentityChanged(
+    app: CapacityDeploymentSnapshot["singleApps"][number],
+    old: CapacityDeploymentSnapshot["singleApps"][number],
+  ): boolean {
+    if (!app.id || !old.id || app.id !== old.id) return true;
+    if (!app.name || !old.name) return true;
+    if (app.name.replaceAll("-", "_") !== old.name.replaceAll("-", "_")) return true;
+    if (app.updatePolicy?.order !== "stop-first" || old.updatePolicy?.order !== "stop-first") return true;
+    return false;
+  }
+
+  private async runtimeDemandByApp(
     tx: Prisma.TransactionClient,
     snapshot: CapacityDeploymentSnapshot,
     override?: RuntimeDemandOverride,
-  ): Promise<CapacityDemand> {
+  ): Promise<Map<string, CapacityDemand>> {
+    const result = new Map<string, CapacityDemand>();
+    const setDeclared = (
+      singleApp: CapacityDeploymentSnapshot["singleApps"][number],
+      key: string,
+    ) => {
+      result.set(key, snapshotDemand({
+        appGroup: { runtimeState: snapshot.appGroup.runtimeState },
+        singleApps: [singleApp],
+      }));
+    };
+
     const singleAppIds = snapshot.singleApps
       .map((singleApp) => singleApp.id)
       .filter((id): id is string => typeof id === "string");
     if (singleAppIds.length !== snapshot.singleApps.length) {
-      return snapshotDemand(snapshot);
+      snapshot.singleApps.forEach((singleApp, index) => {
+        setDeclared(singleApp, singleApp.id ?? `unkeyed-${index}`);
+      });
+      return result;
     }
 
     const appGroup = await tx.appGroup.findUnique({
@@ -940,7 +1106,9 @@ export class CapacityPreflightService {
       select: { runtimeState: true },
     });
     if (!appGroup) {
-      return snapshotDemand(snapshot);
+      snapshot.singleApps.forEach((singleApp) =>
+        setDeclared(singleApp, singleApp.id as string));
+      return result;
     }
 
     const currentSingleApps = await tx.singleApp.findMany({
@@ -961,18 +1129,11 @@ export class CapacityPreflightService {
     const appGroupRuntimeState =
       override?.appGroupRuntimeState ?? appGroup.runtimeState;
 
-    let demand: CapacityDemand = { cpuNano: 0n, memoryBytes: 0n };
     for (const singleApp of snapshot.singleApps) {
-      const current = singleApp.id ? currentById.get(singleApp.id) : undefined;
+      const appId = singleApp.id as string;
+      const current = currentById.get(appId);
       if (!current) {
-        const fallback = snapshotDemand({
-          appGroup: { runtimeState: snapshot.appGroup.runtimeState },
-          singleApps: [singleApp],
-        });
-        demand = {
-          cpuNano: demand.cpuNano + fallback.cpuNano,
-          memoryBytes: demand.memoryBytes + fallback.memoryBytes,
-        };
+        setDeclared(singleApp, appId);
         continue;
       }
 
@@ -990,7 +1151,7 @@ export class CapacityPreflightService {
       const replicas = liveRunning
         ? Math.max(deployedReplicas, Math.max(0, current.actualReplicas))
         : Math.max(0, current.actualReplicas);
-      const liveDemand = snapshotDemand({
+      result.set(appId, snapshotDemand({
         appGroup: { runtimeState: "Running" },
         singleApps: [
           {
@@ -999,14 +1160,29 @@ export class CapacityPreflightService {
             resources: singleApp.resources,
           },
         ],
-      });
-      demand = {
-        cpuNano: demand.cpuNano + liveDemand.cpuNano,
-        memoryBytes: demand.memoryBytes + liveDemand.memoryBytes,
-      };
+      }));
     }
 
+    return result;
+  }
+
+  private sumDemand(map: Map<string, CapacityDemand>): CapacityDemand {
+    let demand: CapacityDemand = { cpuNano: 0n, memoryBytes: 0n };
+    for (const value of map.values()) {
+      demand = {
+        cpuNano: demand.cpuNano + value.cpuNano,
+        memoryBytes: demand.memoryBytes + value.memoryBytes,
+      };
+    }
     return demand;
+  }
+
+  private async succeededRuntimeDemand(
+    tx: Prisma.TransactionClient,
+    snapshot: CapacityDeploymentSnapshot,
+    override?: RuntimeDemandOverride,
+  ): Promise<CapacityDemand> {
+    return this.sumDemand(await this.runtimeDemandByApp(tx, snapshot, override));
   }
 
   private parseSnapshot(stackConfig: string | null): CapacityDeploymentSnapshot | null {

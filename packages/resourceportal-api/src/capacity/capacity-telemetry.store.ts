@@ -248,6 +248,7 @@ export class CapacityTelemetryStore {
       memoryPeakBytes: BigInt(point.memoryPeakBytes),
       startupPeakBytes: optionalBigInt(point.startupPeakBytes),
       oomEvents: BigInt(point.oomEvents),
+      memoryIncomplete: point.memoryIncomplete === true ? true : undefined,
       memoryPsiSomeAvg10:
         typeof point.memoryPsiSomeAvg10 === "number"
           ? point.memoryPsiSomeAvg10

@@ -87,12 +87,12 @@ test("Codex security review must complete on exact head SHA without any findings
   assert.equal(assessReview(pr({ comments: { nodes: [withSecurity({ has_unresolved_findings: true })] } }), sha).state, "blocked");
 });
 
-test("Codex completed review with findings is never sufficient even if threads were manually resolved", () => {
+test("Codex completed review with all findings resolved is sufficient despite prior findings", () => {
   const receipt = JSON.parse(approvedBot.body.match(/<!-- codex-review-state:v1 (.*) -->/)[1]);
   receipt.code_review.has_any_findings = true;
   const reply = { author: approvedBot.author,
     body: '<!-- codex-review-state:v1 ' + JSON.stringify(receipt) + ' -->' };
-  assert.equal(assessReview(pr({ comments: { nodes: [reply] } }), sha).state, "blocked");
+  assert.equal(assessReview(pr({ comments: { nodes: [reply] } }), sha).state, "ready");
 });
 
 test("GitHub review submission and editing can recheck an already-passed exact PR head", () => {

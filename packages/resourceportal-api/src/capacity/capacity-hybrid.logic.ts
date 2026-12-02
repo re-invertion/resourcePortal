@@ -37,6 +37,8 @@ export type MemoryObservation = {
   memoryPeakBytes: bigint;
   startupPeakBytes?: bigint;
   oomEvents: bigint;
+  /** True when replica coverage was incomplete, so memory values are untrusted. */
+  memoryIncomplete?: boolean;
   memoryPsiSomeAvg10?: number;
   memoryPsiFullAvg10?: number;
   nodeMemoryAvailableBytes?: bigint;
@@ -121,6 +123,7 @@ export function compactMemoryObservations(
       .map((item) => item.nodeMemoryAvailableBytes)
       .filter((value): value is bigint => value !== undefined)
       .reduce<bigint | undefined>((min, value) => min === undefined || value < min ? value : min, undefined);
+    const incomplete = group.every((item) => item.memoryIncomplete === true);
     kept.push({
       ...newest,
       observedAt: new Date(Math.floor(Date.parse(newest.observedAt) / bucketMs) * bucketMs).toISOString(),
@@ -131,6 +134,7 @@ export function compactMemoryObservations(
       nodeMemoryAvailableBytes: availableMin,
       memoryPsiSomeAvg10: Math.max(...group.map((item) => item.memoryPsiSomeAvg10 ?? 0)),
       memoryPsiFullAvg10: Math.max(...group.map((item) => item.memoryPsiFullAvg10 ?? 0)),
+      memoryIncomplete: incomplete ? true : undefined,
       bucketSeconds: bucketMs === 300_000 ? 300 : 3600,
     });
   }
@@ -146,20 +150,25 @@ export function predictAppMemory(
   now = Date.now(),
 ): AppMemoryPrediction {
   const app = observations.filter((item) => item.appId === appId);
+  const complete = app.filter((item) => item.memoryIncomplete !== true);
   const inDays = (days: number) => app.filter((item) => Date.parse(item.observedAt) >= now - days * DAY_MS);
-  const seven = inDays(7);
-  const thirty = inDays(policy.predictionWindowDays);
-  const ninety = inDays(policy.rareEventRetentionDays);
+  const completeInDays = (days: number) => complete.filter((item) => Date.parse(item.observedAt) >= now - days * DAY_MS);
+  const seven = completeInDays(7);
+  const thirty = completeInDays(policy.predictionWindowDays);
+  const ninety = completeInDays(policy.rareEventRetentionDays);
   const primary = thirty.length > 0 ? thirty : ninety;
   const values = primary.map((item) => item.memoryCurrentBytes);
-  const latest = [...app].sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt))[0];
+  const latest = [...complete].sort((a, b) => Date.parse(b.observedAt) - Date.parse(a.observedAt))[0];
   const startup = ninety.filter((item) => {
     if (!item.containerStartedAt) return false;
     const age = Date.parse(item.observedAt) - Date.parse(item.containerStartedAt);
     return Number.isFinite(age) && age >= 0 && age <= 10 * 60_000;
   });
+  // OOM counters remain valid even when replica coverage was incomplete, so
+  // aggregate them across every retained observation for the current probe.
+  const oomWindow = inDays(policy.rareEventRetentionDays);
   const latestByContainer = new Map<string, MemoryObservation>();
-  for (const item of ninety) {
+  for (const item of oomWindow) {
     const key = item.containerId ?? ((item.appId ?? "unknown") + ":" + item.observedAt);
     const existing = latestByContainer.get(key);
     if (!existing || Date.parse(item.observedAt) > Date.parse(existing.observedAt)) {
@@ -187,8 +196,8 @@ export function predictAppMemory(
   const predictedBytes = hardLimitBytes > 0n && withMargin > hardLimitBytes ? hardLimitBytes : withMargin;
 
   const expected30d = Math.max(1, Math.floor(policy.predictionWindowDays * 86_400 / policy.telemetryIntervalSeconds));
-  const coverage = Math.min(1, app.length / expected30d);
-  const oldest = [...app].sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt))[0];
+  const coverage = Math.min(1, complete.length / expected30d);
+  const oldest = [...complete].sort((a, b) => Date.parse(a.observedAt) - Date.parse(b.observedAt))[0];
   const ageDays = oldest
     ? Math.min(policy.predictionWindowDays, Math.max(0, (now - Date.parse(oldest.observedAt)) / DAY_MS))
     : 0;
@@ -208,7 +217,7 @@ export function predictAppMemory(
     predictedBytes,
     usedPolicyFallback: observedBase === 0n,
     confidence,
-    sampleCount: app.length,
+    sampleCount: complete.length,
     recentOomEvents,
   };
 }

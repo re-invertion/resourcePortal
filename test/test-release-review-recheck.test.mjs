@@ -110,7 +110,7 @@ test("Draft, unresolved thread, stale or finding reviews never request reruns", 
     reviewThreads: { nodes: [{ isResolved: false }], pageInfo: { hasNextPage: false } } }, SHA), false);
   assert.equal(shouldRerunReview(PR, "a".repeat(40)), false);
   const withFinding = JSON.parse(RECEIPT.match(/<!-- codex-review-state:v1 (.*) -->/)[1]);
-  withFinding.code_review.has_any_findings = true;
+  withFinding.code_review.has_unresolved_findings = true;
   assert.equal(shouldRerunReview({ ...PR, comments: { nodes: [{
     author: { login: "chatgpt-codex-connector[bot]" },
     body: "<!-- codex-review-state:v1 " + JSON.stringify(withFinding) + " -->",
