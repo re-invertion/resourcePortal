@@ -81,6 +81,7 @@ export type ReplicaCoverage = {
   unexpectedReplicaCount: number;
   unknownAppCount: number;
   driftingAppIds: string[];
+  observedReplicaCounts: Record<string, number>;
 };
 
 @Injectable()
@@ -366,6 +367,7 @@ export class CapacityTelemetryService {
         unexpectedReplicaCount,
         unknownAppCount,
         driftingAppIds: [...driftingAppIds],
+        observedReplicaCounts: Object.fromEntries(observedReplicaCounts),
       },
     };
   }
@@ -770,7 +772,12 @@ export class CapacityTelemetryService {
     const driftingSet = new Set(replicaCoverage?.driftingAppIds ?? []);
     const admissionPredictions = runningApps.map((app, index) => {
       if (driftingSet.has(app.id)) {
-        const replicas = Math.max(0, app.actualReplicas || app.desiredReplicas);
+        // Reserve the larger of the database count and the authenticated
+        // census count so an extra observed container is never discounted
+        // back down to a stale database value.
+        const dbReplicas = Math.max(0, app.actualReplicas || app.desiredReplicas);
+        const observedReplicas = replicaCoverage?.observedReplicaCounts[app.id] ?? 0;
+        const replicas = dbReplicas > observedReplicas ? dbReplicas : observedReplicas;
         sampledReplicaCounts.set(app.id, replicas);
         return {
           appId: app.id,
@@ -897,6 +904,7 @@ export class CapacityTelemetryService {
       unexpectedReplicaCount: 0,
       unknownAppCount: 0,
       driftingAppIds: [],
+      observedReplicaCounts: {},
     };
     const replicaDrift =
       coverage.missingReplicaCount > 0 ||
