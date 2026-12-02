@@ -219,7 +219,6 @@ export class CapacityTelemetryService {
     const observedReplicaCounts = new Map<string, number>();
     const observedContainerIds = new Set<string>();
     let unknownAppCount = 0;
-    let unknownAppOomEvents = 0n;
     const unknownAppIds = new Set<string>();
     for (const { container } of containers) {
       if (observedContainerIds.has(container.id)) {
@@ -227,12 +226,12 @@ export class CapacityTelemetryService {
       }
       observedContainerIds.add(container.id);
       if (!expectedReplicaCounts.has(container.appId)) {
-        // A task can start between the runtime reconciliation and the node
-        // census. Its app-level point is omitted below so admission falls back
-        // to the declared hard limit, but node-level evidence is still emitted.
+        // A container whose app is absent from the running inventory has no
+        // running-app entry to carry its hard limit or OOM counter into
+        // admission evidence. Node-level observations only account for its
+        // current consumption, not its potential growth, so fail closed.
         unknownAppCount += 1;
         unknownAppIds.add(container.appId);
-        unknownAppOomEvents += BigInt(container.oomEvents);
         continue;
       }
       observedReplicaCounts.set(
@@ -240,13 +239,12 @@ export class CapacityTelemetryService {
         (observedReplicaCounts.get(container.appId) ?? 0) + 1,
       );
     }
-    // An unknown app that reports OOM has no running-app entry to carry its
-    // counter into admission evidence, so publishing would understate the
-    // required safety reserve. Fail closed and let admission fall back to
-    // Strict instead of admitting with a discounted reserve.
-    if (unknownAppOomEvents > 0n) {
+    // An unknown container cannot have its potential growth reserved, so
+    // publishing usable Hybrid evidence would let admission spend unreserved
+    // capacity. Fail closed and fall back to Strict.
+    if (unknownAppCount > 0) {
       throw new Error(
-        "unknown application containers report OOM events that Hybrid admission cannot account for",
+        "unknown application containers cannot be accounted for by Hybrid admission",
       );
     }
     let missingReplicaCount = 0;

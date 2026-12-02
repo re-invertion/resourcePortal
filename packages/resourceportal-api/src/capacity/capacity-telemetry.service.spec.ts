@@ -706,7 +706,7 @@ describe("worker collection completeness", () => {
     });
   });
 
-  it("zeroes unknown app memory but preserves its point and node-level evidence", async () => {
+  it("fails closed when a container's app is absent from the running inventory", async () => {
     const store = new MemoryStore();
     const policy = new CapacityPolicyService(config as never);
     const prisma = {
@@ -720,37 +720,11 @@ describe("worker collection completeness", () => {
         findFirst: vi.fn(() => Promise.resolve(null)),
       },
     };
-    const nodeProbe = {
-      collect: vi.fn(() => Promise.resolve([report(nodeA, 20, 1)])),
-    };
-    const telemetry = new CapacityTelemetryService(
-      store as never,
-      policy,
-      prisma as never,
-      nodeProbe as never,
-    );
-
-    const { points, replicaCoverage } = await telemetry.observeNow();
-    expect(replicaCoverage.unknownAppCount).toBe(1);
-    expect(points.find((point) => point.appId === "existing-app")).toMatchObject({
-      memoryCurrentBytes: 0n,
-      memoryPeakBytes: 0n,
-    });
-    expect(points.filter((point) => point.appId === undefined)).toHaveLength(1);
-  });
-
-  it("fails closed when an unknown app container reports OOM", async () => {
-    const store = new MemoryStore();
-    const policy = new CapacityPolicyService(config as never);
-    const prisma = {
-      singleApp: { findMany: vi.fn(() => Promise.resolve([])) },
-      remoteLocation: { findMany: vi.fn(() => Promise.resolve([{ swarmNodeId: nodeA }])) },
-      workerReconciliationState: { findFirst: vi.fn(() => Promise.resolve(null)) },
-    };
     const census = report(nodeA, 20, 1);
     census.containers[0].appId = "orphan-app";
-    census.containers[0].oomEvents = "1";
-    const nodeProbe = { collect: vi.fn(() => Promise.resolve([census])) };
+    const nodeProbe = {
+      collect: vi.fn(() => Promise.resolve([census])),
+    };
     const telemetry = new CapacityTelemetryService(
       store as never,
       policy,
@@ -759,7 +733,7 @@ describe("worker collection completeness", () => {
     );
 
     await expect(telemetry.observeNow()).rejects.toThrow(
-      "unknown application containers report OOM events",
+      "unknown application containers cannot be accounted for",
     );
   });
 
