@@ -1001,7 +1001,20 @@ export class CapacityPreflightService {
       } else if (this.isIdentityChanged(app, old)) {
         reserved = add(reserved, add(targetApp, previousApp));
       } else {
-        reserved = add(reserved, add(previousApp, increment(targetApp, previousApp)));
+        // A stop-first update that grows the replica count can start the
+        // added slots while the old task is still draining, so their demand
+        // overlaps the previous allocation even when the per-replica limit
+        // shrinks (e.g. 1x4GiB -> 4x1GiB peaks at 7GiB, not 4GiB).
+        const addedReplicas = Math.max(0, app.desiredReplicas - old.desiredReplicas);
+        if (addedReplicas > 0) {
+          const addedDemand = demandOf(
+            { ...app, desiredReplicas: addedReplicas },
+            snapshot.appGroup.runtimeState,
+          );
+          reserved = add(reserved, maximum(targetApp, add(previousApp, addedDemand)));
+        } else {
+          reserved = add(reserved, add(previousApp, increment(targetApp, previousApp)));
+        }
       }
     }
 

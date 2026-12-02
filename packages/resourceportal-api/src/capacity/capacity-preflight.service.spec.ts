@@ -465,6 +465,23 @@ describe("Stage 15 capacity preflight", () => {
     expect(result.demand.memoryBytes).toBe(2048n);
   });
 
+  it("reserves scale-out overlap when per-replica limits shrink (#543)", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 16_384n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "4096" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    target.singleApps[0].desiredReplicas = 4;
+    target.singleApps[0].resources.memoryBytes = "1024";
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(7168n);
+    expect(result.demand.cpuNano).toBe(4_000_000_000n);
+  });
+
   it("reserves live replicas when actualReplicas exceeds desiredReplicas on an unchanged redeploy", async () => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
     const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
