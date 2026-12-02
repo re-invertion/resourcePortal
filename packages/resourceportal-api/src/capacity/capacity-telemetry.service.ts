@@ -296,6 +296,7 @@ export class CapacityTelemetryService {
         memoryCurrentBytes: drifting ? 0n : current,
         memoryPeakBytes: drifting ? 0n : peak > current ? peak : current,
         oomEvents: oom,
+        memoryIncomplete: drifting || undefined,
         memoryPsiSomeAvg10: Math.max(
           ...group.map((item) =>
             Math.max(

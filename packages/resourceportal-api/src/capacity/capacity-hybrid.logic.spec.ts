@@ -97,6 +97,33 @@ describe("Hybrid capacity prediction", () => {
     expect(prediction.usedPolicyFallback).toBe(true);
   });
 
+  it("excludes incomplete memory samples from statistics but preserves their OOM counters", () => {
+    const prediction = predictAppMemory(
+      "app-1",
+      [
+        point(30_000, {
+          containerId: "complete",
+          memoryCurrentBytes: 2n * GiB,
+          memoryPeakBytes: 2n * GiB,
+        }),
+        point(10_000, {
+          containerId: "drifting",
+          memoryCurrentBytes: 0n,
+          memoryPeakBytes: 0n,
+          memoryIncomplete: true,
+          oomEvents: 3n,
+        }),
+      ],
+      8n * GiB,
+      DEFAULT_CAPACITY_POLICY,
+      now,
+    );
+    expect(prediction.sampleCount).toBe(1);
+    expect(prediction.p99Bytes).toBe(2n * GiB);
+    expect(prediction.recentOomEvents).toBe(3n);
+    expect(prediction.usedPolicyFallback).toBe(false);
+  });
+
   it("does not interpret old cgroup peaks as current usage after a container restart", () => {
     const prediction = predictAppMemory(
       "app-1",
