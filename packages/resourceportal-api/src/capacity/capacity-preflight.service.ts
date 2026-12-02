@@ -964,10 +964,6 @@ export class CapacityPreflightService {
       cpuNano: left.cpuNano > right.cpuNano ? left.cpuNano : right.cpuNano,
       memoryBytes: left.memoryBytes > right.memoryBytes ? left.memoryBytes : right.memoryBytes,
     });
-    const increment = (next: CapacityDemand, prior: CapacityDemand): CapacityDemand => ({
-      cpuNano: next.cpuNano > prior.cpuNano ? next.cpuNano - prior.cpuNano : 0n,
-      memoryBytes: next.memoryBytes > prior.memoryBytes ? next.memoryBytes - prior.memoryBytes : 0n,
-    });
 
     const oldById = new Map(deployed.singleApps.map(app => [app.id, app]));
     const uniqueIds = (apps: CapacityDeploymentSnapshot["singleApps"]) =>
@@ -1001,20 +997,28 @@ export class CapacityPreflightService {
       } else if (this.isIdentityChanged(app, old)) {
         reserved = add(reserved, add(targetApp, previousApp));
       } else {
-        // A stop-first update that grows the replica count can start the
-        // added slots while the old task is still draining, so their demand
-        // overlaps the previous allocation even when the per-replica limit
-        // shrinks (e.g. 1x4GiB -> 4x1GiB peaks at 7GiB, not 4GiB).
-        const addedReplicas = Math.max(0, app.desiredReplicas - old.desiredReplicas);
-        if (addedReplicas > 0) {
-          const addedDemand = demandOf(
-            { ...app, desiredReplicas: addedReplicas },
+        // A stop-first scale change can overlap in either direction: scale-out
+        // starts added slots while the old task drains, and a rollback that
+        // re-applies the previous artifact starts restored slots while the
+        // candidate task is still running. Reserve the larger peak.
+        const forwardAdded = Math.max(0, app.desiredReplicas - old.desiredReplicas);
+        const reverseAdded = Math.max(0, old.desiredReplicas - app.desiredReplicas);
+        const forwardOverlap = forwardAdded > 0
+          ? add(previousApp, demandOf(
+            { ...app, desiredReplicas: forwardAdded },
             snapshot.appGroup.runtimeState,
-          );
-          reserved = add(reserved, maximum(targetApp, add(previousApp, addedDemand)));
-        } else {
-          reserved = add(reserved, add(previousApp, increment(targetApp, previousApp)));
-        }
+          ))
+          : previousApp;
+        const reverseOverlap = reverseAdded > 0
+          ? add(targetApp, demandOf(
+            { ...old, desiredReplicas: reverseAdded },
+            deployed.appGroup.runtimeState,
+          ))
+          : targetApp;
+        reserved = add(
+          reserved,
+          maximum(targetApp, maximum(previousApp, maximum(forwardOverlap, reverseOverlap))),
+        );
       }
     }
 

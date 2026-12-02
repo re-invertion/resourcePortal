@@ -482,6 +482,23 @@ describe("Stage 15 capacity preflight", () => {
     expect(result.demand.cpuNano).toBe(4_000_000_000n);
   });
 
+  it("reserves reverse scale-out overlap for a rollback that restores more replicas (#543)", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 16_384n });
+    const old = deploymentSnapshot({ cpu: "1", memoryBytes: "1024" });
+    Object.assign(old.singleApps[0], {
+      id: "app-a", name: "app-a", desiredReplicas: 4, updatePolicy: { order: "stop-first" },
+    });
+    const target = structuredClone(old);
+    target.singleApps[0].desiredReplicas = 1;
+    target.singleApps[0].resources.memoryBytes = "4096";
+    findLatestDeployment.mockResolvedValue({ stackConfig: serializedSnapshot(old) });
+    const result = await service.admitDeployment(tx, target);
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.demand.memoryBytes).toBe(7168n);
+    expect(result.demand.cpuNano).toBe(4_000_000_000n);
+  });
+
   it("reserves live replicas when actualReplicas exceeds desiredReplicas on an unchanged redeploy", async () => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 8_192n });
     const old = deploymentSnapshot({ cpu: "1", memoryBytes: "2048" });
