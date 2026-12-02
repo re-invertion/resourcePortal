@@ -730,7 +730,12 @@ describe("worker collection completeness", () => {
           unknownAppCount: 0,
         },
         admissionEvidence: {
-          apps: [],
+          apps: [{
+            appId: "existing-app",
+            confidence: 0,
+            recentOomEvents: "0",
+            predictedBytes: (4n * GiB).toString(),
+          }],
         },
       },
       successCount: 1,
@@ -1039,7 +1044,7 @@ describe("worker admission evidence publication", () => {
     expect(upsert).toHaveBeenCalledOnce();
   });
 
-  it("excludes a drifting app from published admission predictions", async () => {
+  it("publishes hard-limit prediction while preserving OOM evidence for a drifting app", async () => {
     const store = new MemoryStore();
     const completedAt = new Date(Date.now() - 60_000);
     const config = { get: (_key: string, fallback?: unknown) => fallback };
@@ -1067,7 +1072,7 @@ describe("worker admission evidence publication", () => {
         containerStartedAt: new Date(Date.now() - 86_400_000).toISOString(),
         memoryCurrentBytes: 1n * GiB,
         memoryPeakBytes: 2n * GiB,
-        oomEvents: 0n,
+        oomEvents: 3n,
         memoryPsiSomeAvg10: 0,
         memoryPsiFullAvg10: 0,
         nodeMemoryAvailableBytes: 20n * GiB,
@@ -1105,7 +1110,14 @@ describe("worker admission evidence publication", () => {
       unknownAppCount: 0,
       driftingAppIds: ["existing-app"],
     });
-    expect(diagnostics.admissionEvidence.apps).toEqual([]);
+    expect(diagnostics.admissionEvidence.apps).toMatchObject([{
+      appId: "existing-app",
+      replicas: 1,
+      hardLimitBytes: (2n * GiB).toString(),
+      predictedBytes: (2n * GiB).toString(),
+      confidence: 0,
+      recentOomEvents: "3",
+    }]);
   });
 
 });

@@ -751,10 +751,20 @@ export class CapacityTelemetryService {
     const sampledReplicaCounts = new Map<string, number>();
     // A drifting app has incomplete replica coverage in the current census;
     // reusing its historical prediction would keep discounted demand despite
-    // unknown coverage, so force the hard-limit fallback for this cycle.
+    // unknown coverage, so force the hard-limit fallback for this cycle while
+    // preserving recent OOM evidence for the enlarged safety reserve.
     const driftingSet = new Set(replicaCoverage?.driftingAppIds ?? []);
-    const admissionPredictions = runningApps.map((app) => {
-      if (driftingSet.has(app.id)) return null;
+    const admissionPredictions = runningApps.map((app, index) => {
+      if (driftingSet.has(app.id)) {
+        const replicas = Math.max(0, app.actualReplicas || app.desiredReplicas);
+        sampledReplicaCounts.set(app.id, replicas);
+        return {
+          appId: app.id,
+          predictedBytes: limitFor(app) * BigInt(replicas),
+          confidence: 0,
+          recentOomEvents: predictions[index]?.recentOomEvents ?? 0n,
+        };
+      }
       const generation = generations.get(app.id);
       if (!generation) return null;
       const history = (histories.get(app.id) ?? []).filter(sample => Date.parse(sample.observedAt) > generation.completedAt);
