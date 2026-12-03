@@ -226,6 +226,7 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
   const [capacitySearch, setCapacitySearch] = useState("");
   const [selectedRemote, setSelectedRemote] = useState<Row>();
   const [remoteDetails, setRemoteDetails] = useState<Row>();
+  const [remoteDetailsError, setRemoteDetailsError] = useState<unknown>();
   const remoteDetailsRequestId = useRef(0);
   const [gpuRecovery, setGpuRecovery] = useState<Row>();
   const [capacitySort, setCapacitySort] = useState<"app"|"predicted"|"confidence">("predicted");
@@ -303,6 +304,7 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
     remoteDetailsRequestId.current += 1;
     setSelectedRemote(undefined);
     setRemoteDetails(undefined);
+    setRemoteDetailsError(undefined);
   }
   async function loadLocationDetails(row: Row) {
     const id = idOf(row);
@@ -310,13 +312,14 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
     const requestId = ++remoteDetailsRequestId.current;
     setSelectedRemote(row);
     setRemoteDetails(undefined);
+    setRemoteDetailsError(undefined);
     try {
       const latest = await apiRequest<Row>("/api/platform/remote-locations/"+encodeURIComponent(id));
       if (remoteDetailsRequestId.current !== requestId) return;
       if (idOf(latest) !== id) throw new Error("Remote location details identity mismatch");
       setRemoteDetails(latest);
     } catch (error) {
-      if (remoteDetailsRequestId.current === requestId) toast.error("Location details unavailable: "+readableError(error));
+      if (remoteDetailsRequestId.current === requestId) { setRemoteDetailsError(error); toast.error("Location details unavailable: "+readableError(error)); }
     }
   }
   async function changeLocationMaintenance(row: Row) {
@@ -618,7 +621,7 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
         {label:"Status",value:text(remoteDetails.status,"Unknown")},
         {label:"Availability",value:text(remoteDetails.availability,"Unknown")},
         {label:"Maintenance",value:remoteDetails.maintenance===true?"Enabled":"Disabled"},
-      ]}/>:<p role="status" className="text-sm">Loading verified location details…</p>}
+      ]}/>:remoteDetailsError?<ErrorCard label="Location details" error={remoteDetailsError} retry={() => { if (selectedRemote) void loadLocationDetails(selectedRemote); }}/>:<p role="status" className="text-sm">Loading verified location details…</p>}
     </Dialog>
     <Dialog open={Boolean(gpuRecovery)} onClose={()=>setGpuRecovery(undefined)}
       title="GPU assignment recovery"
