@@ -9,6 +9,7 @@ export type PersistedDeployment = {
   status: string;
   stackConfig: string | null;
   completedAt?: Date | null;
+  rollbackTargetVersion?: number | null;
 };
 
 export type VolumeDeploymentGroup = {
@@ -18,7 +19,9 @@ export type VolumeDeploymentGroup = {
   deployments: PersistedDeployment[];
 };
 
-const IN_FLIGHT = new Set(["Pending", "Deploying", "RollingBack", "RollbackFailed"]);
+// RollbackFailed is terminal but still blocks when its snapshot references the
+// volume, until a later successful deployment supersedes the failure.
+const IN_FLIGHT = new Set(["Pending", "Deploying", "RollingBack"]);
 
 function snapshotReferencesVolume(stackConfig: string | null, volumeId: string): boolean | "unknown" {
   if (!stackConfig) return "unknown";
@@ -53,8 +56,28 @@ export function couldDeploymentStillMountVolume(
   volumeId: string,
 ): boolean {
   for (const group of groups) {
-    if (group.deployments.some((deployment) => IN_FLIGHT.has(deployment.status))) {
-      return true; // concurrent deploy/rollback: never delete
+    // A concurrent deploy/rollback blocks deletion only when its persisted
+    // snapshot could still mount the target volume. An unrelated in-flight
+    // snapshot must not short-circuit deletion of a different volume, while
+    // unknown/malformed snapshots stay fail-closed.
+    if (group.deployments.some((deployment) =>
+      IN_FLIGHT.has(deployment.status) &&
+      snapshotReferencesVolume(deployment.stackConfig, volumeId) !== false
+    )) {
+      return true;
+    }
+    for (const failure of group.deployments.filter((deployment) => deployment.status === "RollbackFailed")) {
+      const rollbackTarget = failure.rollbackTargetVersion == null
+        ? undefined
+        : group.deployments.find((deployment) => deployment.version === failure.rollbackTargetVersion);
+      const mayMount = snapshotReferencesVolume(failure.stackConfig, volumeId) !== false ||
+        (failure.rollbackTargetVersion != null &&
+          (!rollbackTarget || snapshotReferencesVolume(rollbackTarget.stackConfig, volumeId) !== false));
+      if (!mayMount) continue;
+      const superseded = group.deployments.some((deployment) =>
+        deployment.status === "Succeeded" && deployment.version > failure.version
+      );
+      if (!superseded) return true;
     }
     if (group.currentDeploymentVersion === null) continue;
     const current = group.deployments.find((d) => d.version === group.currentDeploymentVersion);
