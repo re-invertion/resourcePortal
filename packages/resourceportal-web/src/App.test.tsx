@@ -105,6 +105,28 @@ describe("Web Console bootstrap", () => {
     expect(screen.getByRole("heading", { name: "Choose a tenant" })).toBeTruthy();
   });
 
+  it("offers tenant list retry when the workspaces request fails", async () => {
+    let tenantAttempts = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/health/upgrade") return json({ updating: false });
+      if (path === "/api/auth/me") return json({ id: "u1", email: "user@example.test", status: "Active" });
+      if (path === "/api/tenants") {
+        tenantAttempts += 1;
+        if (tenantAttempts === 1) return json({ error: { message: "Unavailable" } }, 503);
+        return json([{ id: "t1", name: "Tenant", status: "Active" }]);
+      }
+      return json({ error: { message: "Unexpected" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Unable to load your workspaces" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry loading tenants" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading tenants" }));
+    expect(await screen.findByRole("heading", { name: "Choose a tenant" })).toBeTruthy();
+    expect(tenantAttempts).toBe(2);
+  });
+
   it("shows tenant selection for multiple active tenants", async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(json({ id: "u1", email: "u@example.test", displayName: "User", status: "Active" }))
