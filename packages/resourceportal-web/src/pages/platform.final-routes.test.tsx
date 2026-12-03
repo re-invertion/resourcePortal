@@ -346,6 +346,21 @@ describe("#399 capacity sample evidence never impersonates a measured zero", () 
     expect(screen.getByText("No usable Hybrid admission decision; Strict or fallback rules apply")).toBeTruthy();
   });
 
+  it("shows Unlimited mode as not enforcing RAM admission", async () => {
+    installCapacityApi({
+      predictions: [], observations: "12", telemetryFresh: true,
+      policy: { mode: "Unlimited" },
+      nodes: [{ nodeId: "node-a", nodeMemoryAvailableBytes: "42949672960", nodeMemoryTotalBytes: "68719476736" }],
+      minimumNodeHeadroomBytes: "34359738368", hybridBudget: null,
+    });
+    render(<PlatformInfrastructurePage section="capacity" />);
+    const summary = screen.getByRole("region", {name:"Capacity prediction summary"});
+    expect(await within(summary).findByText("Not enforced")).toBeTruthy();
+    expect(within(summary).getByText(/RAM admission is disabled in Unlimited mode/)).toBeTruthy();
+    expect(await screen.findAllByText("Unlimited")).not.toHaveLength(0);
+    expect(screen.getByText("Not used in Unlimited mode")).toBeTruthy();
+  });
+
   it("shows unavailable prediction and headroom without app samples or node telemetry", async () => {
     installCapacityApi({predictions:[],nodes:[],observations:"0",predictedDemandBytes:"0",minimumNodeHeadroomBytes:"0",nodePredictedP99Bytes:"0"});
     render(<PlatformInfrastructurePage section="capacity" />);

@@ -640,6 +640,38 @@ describe("Stage 15 capacity preflight", () => {
     expect(result.message).toContain("Insufficient platform memory capacity in Hybrid mode");
   });
 
+  it("admits exhausted memory in Unlimited mode without Hybrid telemetry", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 1_000n });
+    const evaluateAdmission = vi.fn();
+    service = new CapacityPreflightService(
+      { evaluateAdmission } as never,
+      { current: () => ({ mode: "Unlimited" }) } as never,
+    );
+    const result = await service.admitDeployment(
+      tx,
+      deploymentSnapshot({ cpu: "1", memoryBytes: "2048" }),
+    );
+    expect(result.success).toBe(true);
+    expect(evaluateAdmission).not.toHaveBeenCalled();
+  });
+
+  it("keeps CPU admission strict in Unlimited mode", async () => {
+    platform({ cpuNano: 1_000_000_000n, memoryBytes: 8_192n });
+    const evaluateAdmission = vi.fn();
+    service = new CapacityPreflightService(
+      { evaluateAdmission } as never,
+      { current: () => ({ mode: "Unlimited" }) } as never,
+    );
+    const result = await service.admitDeployment(
+      tx,
+      deploymentSnapshot({ cpu: "2", memoryBytes: "2048" }),
+    );
+    expect(result).toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
+    if (result.success) return;
+    expect(result.message).toContain("Insufficient platform cpu capacity");
+    expect(evaluateAdmission).not.toHaveBeenCalled();
+  });
+
   it("keeps a stopping workload reserved while actual replicas are still running", async () => {
     platform({ cpuNano: 4_000_000_000n });
     const otherAppGroupId = "00000000-0000-0000-0000-000000000106";

@@ -407,6 +407,7 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
   const pagedCapacityPredictions = visibleCapacityPredictions.slice(currentCapacityPage*capacityPageSize,(currentCapacityPage+1)*capacityPageSize);
 
   const capacityPolicy = asRecord(capacityRow.policy);
+  const capacityMode = text(capacityPolicy.mode,"Hybrid");
   const capacityTelemetryState = asRecord(capacityRow.telemetryState);
   const retainedSamples = numberOf(capacityRow.observations, NaN);
   const hasNodeTelemetry = capacityNodes.some(item => item.nodeMemoryAvailableBytes !== null && item.nodeMemoryAvailableBytes !== undefined);
@@ -442,25 +443,25 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
     </> : null}
     <div className="mt-6 space-y-6">
       {section==="capacity" ? <Card className="overflow-hidden">
-        <SectionTitle eyebrow="Capacity" title="Capacity & Predictions" description="Physical memory, hard limits, predicted demand, deployment reservations and Hybrid safety controls." action={<Button size="sm" onClick={()=>void capacity.reload()}>Refresh capacity</Button>} />
+        <SectionTitle eyebrow="Capacity" title="Capacity & Predictions" description="Physical memory, hard limits, predicted demand, deployment reservations and capacity-mode safety controls. Unlimited disables platform RAM admission while CPU, storage and tenant quotas stay enforced." action={<Button size="sm" onClick={()=>void capacity.reload()}>Refresh capacity</Button>} />
         {capacity.error ? <div className="p-5"><ErrorCard label="Capacity diagnostics" error={capacity.error} retry={capacity.reload}/></div> : <div className="space-y-5 p-5">
           <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5" aria-label="Capacity prediction summary">
             <MetricCard label="Physical RAM available" value={capacityRow.physicalMemoryAvailableBytes ? formatBytes(capacityRow.physicalMemoryAvailableBytes) : "Unavailable"} detail={capacityRow.physicalMemoryTotalBytes ? "of "+formatBytes(capacityRow.physicalMemoryTotalBytes)+" total" : "No fresh node telemetry"} loading={capacity.loading} />
             <MetricCard label="Hard limits" value={formatBytes(capacityRow.hardLimitBytes)} detail="Running container hard-limit total" loading={capacity.loading} />
             <MetricCard label="Predicted demand" value={predictionSummary} detail={predictionExplanation} loading={capacity.loading} />
             <MetricCard label="Pre-growth headroom" value={hasNodeTelemetry ? formatBytes(capacityRow.minimumNodeHeadroomBytes) : "Unavailable"} detail={hasNodeTelemetry ? "Before predicted growth and in-flight demand; not deployable RAM" : "No current node telemetry; zero is not a measured headroom"} loading={capacity.loading} />
-            <MetricCard label="Hybrid deployable budget" value={hybridBudget.deployableHeadroomBytes !== undefined ? formatBytes(hybridBudget.deployableHeadroomBytes) : "Unavailable"} detail={hybridBudget.deployableHeadroomBytes !== undefined ? "Estimated additional predicted demand on the limiting node; not a placement guarantee" : "No usable Hybrid admission decision; Strict or fallback rules apply"} loading={capacity.loading} />
+            <MetricCard label="Hybrid deployable budget" value={capacityMode==="Unlimited"?"Not enforced":hybridBudget.deployableHeadroomBytes !== undefined ? formatBytes(hybridBudget.deployableHeadroomBytes) : "Unavailable"} detail={capacityMode==="Unlimited"?"RAM admission is disabled in Unlimited mode; CPU, storage and tenant quotas still apply":hybridBudget.deployableHeadroomBytes !== undefined ? "Estimated additional predicted demand on the limiting node; not a placement guarantee" : "No usable Hybrid admission decision; Strict or fallback rules apply"} loading={capacity.loading} />
             <MetricCard label="Safety reserve" value={formatBytes(capacityRow.safetyReserveBytes)} detail={String(numberOf(capacityPolicy.nodeSafetyBufferPercent,20))+"% node buffer · "+String(Array.isArray(capacityRow.activeDeploymentReservations)?capacityRow.activeDeploymentReservations.length:0)+" active deployment reservation(s)"} loading={capacity.loading} />
           </section>
           <DetailList columns={3} items={[
-            {label:"Mode",value:<StatusBadge tone={text(capacityPolicy.mode)==="Hybrid"?"success":"warning"}>{text(capacityPolicy.mode,"Unknown")}</StatusBadge>},
+            {label:"Mode",value:<StatusBadge tone={capacityMode==="Hybrid"?"success":capacityMode==="Unlimited"?"info":"warning"}>{text(capacityPolicy.mode,"Unknown")}</StatusBadge>},
             {label:"Telemetry confidence",value:capacityPredictions.length?String(Math.round(Math.min(...capacityPredictions.map((item)=>numberOf(item.confidence,0)))*100))+"% minimum":"No application history"},
             {label:"Samples retained",value:Number.isFinite(retainedSamples) && retainedSamples > 0 ? String(retainedSamples) : "No samples"},
             {label:"Fresh observation",value:formatDate(capacityNode.observedAt)},
             {label:"Worker snapshot",value:formatDate(capacityTelemetryState.lastSuccessAt)},
             {label:"Predicted additional growth",value:hybridBudget.predictedExistingGrowthBytes !== undefined ? formatBytes(hybridBudget.predictedExistingGrowthBytes) : "Unavailable"},
             {label:"In-flight predicted demand",value:hybridBudget.inFlightPredictedBytes !== undefined ? formatBytes(hybridBudget.inFlightPredictedBytes) : "Unavailable"},
-            {label:"Telemetry status",value:capacityRow.telemetryFresh===true?"Fresh published snapshot":capacityRow.telemetryFresh===false?"Unavailable or stale — Hybrid may fall back to Strict":"Unknown"},
+            {label:"Telemetry status",value:capacityMode==="Unlimited"?"Not used in Unlimited mode":capacityRow.telemetryFresh===true?"Fresh published snapshot":capacityRow.telemetryFresh===false?"Unavailable or stale — Hybrid may fall back to Strict":"Unknown"},
           ]}/>
           <div>
             <h3 className="text-sm font-semibold text-[#172033]">Swarm nodes</h3>
@@ -509,9 +510,9 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
           </div>
           <div>
             <h3 className="text-sm font-semibold text-[#172033]">Capacity policy</h3>
-            <p className="mt-1 text-xs text-[#718096]">Settings are validated server-side against safe ranges. Strict remains available as the fail-safe comparison mode.</p>
+            <p className="mt-1 text-xs text-[#718096]">Settings are validated server-side against safe ranges. Strict remains the fail-safe comparison mode. Unlimited removes platform RAM admission; CPU, storage and tenant quotas are never relaxed.</p>
             <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-              <Field label="Mode"><Select value={capacitySettings.mode} onChange={(e)=>setCapacitySettings((v)=>({...v,mode:e.target.value}))}><option value="Hybrid">Hybrid</option><option value="Strict">Strict</option></Select></Field>
+              <Field label="Mode"><Select value={capacitySettings.mode} onChange={(e)=>setCapacitySettings((v)=>({...v,mode:e.target.value}))}><option value="Hybrid">Hybrid</option><option value="Strict">Strict</option><option value="Unlimited">Unlimited</option></Select></Field>
               <Field label="Telemetry (sec)"><NumberInput min={10} max={300} value={capacitySettings.telemetryIntervalSeconds} onChange={(e)=>setCapacitySettings((v)=>({...v,telemetryIntervalSeconds:e.target.value}))}/></Field>
               <Field label="Exact history (days)"><NumberInput min={1} max={7} value={capacitySettings.exactRetentionDays} onChange={(e)=>setCapacitySettings((v)=>({...v,exactRetentionDays:e.target.value}))}/></Field>
               <Field label="Prediction window (days)"><NumberInput min={7} max={30} value={capacitySettings.predictionWindowDays} onChange={(e)=>setCapacitySettings((v)=>({...v,predictionWindowDays:e.target.value}))}/></Field>

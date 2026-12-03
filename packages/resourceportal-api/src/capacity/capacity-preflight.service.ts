@@ -328,6 +328,12 @@ export class CapacityPreflightService {
     }
 
     const configuredMode = this.policy?.current().mode;
+    // Unlimited disables platform RAM admission entirely. CPU, storage, Swarm
+    // health and tenant quotas remain enforced by their own checks.
+    if (configuredMode === "Unlimited") {
+      return { success: true, demand, occupied, supply };
+    }
+
     let strictFallbackReason: string | undefined;
     if (configuredMode === "Hybrid" && !this.telemetry) {
       strictFallbackReason = "TelemetryServiceUnavailable";
@@ -425,6 +431,7 @@ export class CapacityPreflightService {
     if (reason === "schedulable Swarm node identity inventory is invalid") return "InvalidNodeInventory";
     if (reason === "node capacity decision is unavailable") return "NodeDecisionUnavailable";
     if (reason === "capacity mode is Strict") return "EffectivePolicyStrict";
+    if (reason === "capacity mode is Unlimited") return "EffectivePolicyUnlimited";
     return "HybridEvidenceUnavailable";
   }
 

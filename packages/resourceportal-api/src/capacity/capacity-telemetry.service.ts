@@ -381,7 +381,7 @@ export class CapacityTelemetryService {
     await this.restorePolicy();
     const policy = this.policy();
     if (policy.mode !== "Hybrid") {
-      return { usable: false, reason: "capacity mode is Strict" };
+      return { usable: false, reason: `capacity mode is ${policy.mode}` };
     }
 
     // Admission is intentionally driven by the worker-published PostgreSQL

@@ -18,7 +18,12 @@ export class CapacityPolicyService {
     const mode = this.config.get<string>("CAPACITY_MODE", DEFAULT_CAPACITY_POLICY.mode) ?? "Hybrid";
     return this.normalize({
       ...DEFAULT_CAPACITY_POLICY,
-      mode: mode === "Strict" ? "Strict" : "Hybrid",
+      mode:
+        mode === "Strict"
+          ? "Strict"
+          : mode === "Unlimited"
+            ? "Unlimited"
+            : "Hybrid",
       telemetryIntervalSeconds: this.number("CAPACITY_TELEMETRY_INTERVAL_SECONDS", 30),
       predictionPercentile: this.number("CAPACITY_PREDICTION_PERCENTILE", 99) === 95 ? 95 : 99,
       applicationMarginPercent: this.number("CAPACITY_APPLICATION_MARGIN_PERCENT", 15),
@@ -60,8 +65,8 @@ export class CapacityPolicyService {
   }
 
   private normalize(input: CapacityPolicy): CapacityPolicy {
-    if (!["Strict", "Hybrid"].includes(input.mode)) {
-      throw new Error("capacity mode must be Strict or Hybrid");
+    if (!["Strict", "Hybrid", "Unlimited"].includes(input.mode)) {
+      throw new Error("capacity mode must be Strict, Hybrid or Unlimited");
     }
     if (
       input.telemetryIntervalSeconds < 10 ||
