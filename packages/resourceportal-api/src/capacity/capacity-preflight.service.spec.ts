@@ -592,7 +592,7 @@ describe("Stage 15 capacity preflight", () => {
       telemetryState: { lastSuccessAt: new Date(Date.now() - 120_000) },
     });
     service = new CapacityPreflightService(
-      { evaluateAdmission, diagnostics } as never,
+      { evaluateAdmission, diagnostics, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Hybrid" }) } as never,
     );
     const result = await service.admitDeployment(
@@ -628,7 +628,7 @@ describe("Stage 15 capacity preflight", () => {
       reason: "denied",
     });
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Hybrid" }) } as never,
     );
     const result = await service.admitDeployment(
@@ -676,11 +676,30 @@ describe("Stage 15 capacity preflight", () => {
     expect(result).toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
   });
 
+  it("picks up a persisted Unlimited mode while caching Strict", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 1_000n });
+    let mode: "Unlimited" | "Strict" = "Strict";
+    const restorePolicy = vi.fn(() => {
+      mode = "Unlimited";
+      return Promise.resolve();
+    });
+    service = new CapacityPreflightService(
+      { restorePolicy } as never,
+      { current: () => ({ mode }) } as never,
+    );
+    const result = await service.admitDeployment(
+      tx,
+      deploymentSnapshot({ cpu: "1", memoryBytes: "2048" }),
+    );
+    expect(restorePolicy).toHaveBeenCalled();
+    expect(result.success).toBe(true);
+  });
+
   it("keeps CPU admission strict in Unlimited mode", async () => {
     platform({ cpuNano: 1_000_000_000n, memoryBytes: 8_192n });
     const evaluateAdmission = vi.fn();
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Unlimited" }) } as never,
     );
     const result = await service.admitDeployment(
@@ -1051,7 +1070,7 @@ describe("Stage 15 capacity preflight", () => {
       queryRaw.mockResolvedValueOnce([{ health: "Healthy", availableCpuNano: 4_000_000_000n, availableMemoryBytes: 8_192n, schedulableNodeCount: 1n, schedulableNodeIds: ["ku2gbq2sm1b2khra543dtyxfg"] }]);
       const evaluateAdmission = vi.fn().mockResolvedValue({ usable: false, reason: "fresh worker-published Hybrid admission telemetry is unavailable" });
       service = new CapacityPreflightService(
-        { evaluateAdmission } as never,
+        { evaluateAdmission, restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       await expect(service.hybridBudget(tx)).resolves.toBeNull();
@@ -1068,7 +1087,7 @@ describe("Stage 15 capacity preflight", () => {
         allowed: true, reason: "test",
       } });
       service = new CapacityPreflightService(
-        { evaluateAdmission } as never,
+        { evaluateAdmission, restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       await expect(service.hybridBudget(tx)).resolves.toMatchObject({
@@ -1103,7 +1122,7 @@ describe("Stage 15 capacity preflight", () => {
       findDeployments.mockResolvedValueOnce([]).mockResolvedValueOnce([{ stackConfig: invalidSnapshot }]);
       const evaluateAdmission = vi.fn();
       service = new CapacityPreflightService(
-        { evaluateAdmission } as never,
+        { evaluateAdmission, restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       await expect(service.admitDeployment(tx, deploymentSnapshot())).resolves.toMatchObject({
@@ -1130,7 +1149,7 @@ describe("Stage 15 capacity preflight", () => {
         .mockResolvedValueOnce(occupied).mockResolvedValueOnce([]);
       const evaluateAdmission = vi.fn().mockResolvedValueOnce({ usable: true, decision: { allowed: true } })
         .mockResolvedValueOnce({ usable: false, reason: "fresh worker-published Hybrid admission telemetry is unavailable" });
-      service = new CapacityPreflightService({ evaluateAdmission } as never, { current: () => ({ mode: "Hybrid" }) } as never);
+      service = new CapacityPreflightService({ evaluateAdmission, restorePolicy: vi.fn() } as never, { current: () => ({ mode: "Hybrid" }) } as never);
       await expect(service.admitDeployment(tx, candidate)).resolves.toMatchObject({ success: true, demand: { memoryBytes: 10n * GiB } });
       const stale = await service.admitDeployment(tx, candidate);
       expect(stale).toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
@@ -1153,7 +1172,7 @@ describe("Stage 15 capacity preflight", () => {
       const evaluateAdmission = vi.fn().mockResolvedValue(evidence === "healthy"
         ? { usable: true, decision: { allowed: true } }
         : { usable: false, reason: "fresh worker-published Hybrid admission telemetry is unavailable" });
-      service = new CapacityPreflightService({ evaluateAdmission } as never, { current: () => ({ mode: "Hybrid" }) } as never);
+      service = new CapacityPreflightService({ evaluateAdmission, restorePolicy: vi.fn() } as never, { current: () => ({ mode: "Hybrid" }) } as never);
       const result = await service.admitDeployment(tx, old);
       expect(result.success).toBe(evidence === "healthy");
       if (result.success) expect(result.demand.memoryBytes).toBe(4n * GiB);
@@ -1167,7 +1186,7 @@ describe("Stage 15 capacity preflight", () => {
         reason: "fresh worker-published Hybrid admission telemetry is unavailable",
       });
       service = new CapacityPreflightService(
-        { evaluateAdmission } as never,
+        { evaluateAdmission, restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       const result = await service.admitDeployment(tx, deploymentSnapshot({ cpu: "1", memoryBytes: "2000" }));
@@ -1185,7 +1204,7 @@ describe("Stage 15 capacity preflight", () => {
         { evaluateAdmission: vi.fn().mockResolvedValue({
           usable: false,
           reason: "node tenant-id sensitive arbitrary failure",
-        }) } as never,
+        }), restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       const result = await service.admitDeployment(tx, deploymentSnapshot({ cpu: "1", memoryBytes: "2000" }));
@@ -1209,7 +1228,7 @@ describe("Stage 15 capacity preflight", () => {
       nearLimitReservation();
       const evaluateAdmission = vi.fn().mockResolvedValue({ usable: true, decision: { allowed: true } });
       service = new CapacityPreflightService(
-        { evaluateAdmission } as never,
+        { evaluateAdmission, restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       await expect(service.admitDeployment(tx, deploymentSnapshot({ cpu: "1", memoryBytes: "2000" })))
@@ -1221,7 +1240,7 @@ describe("Stage 15 capacity preflight", () => {
       platform({ cpuNano: 1_000_000_000n });
       const evaluateAdmission = vi.fn();
       service = new CapacityPreflightService(
-        { evaluateAdmission } as never,
+        { evaluateAdmission, restorePolicy: vi.fn() } as never,
         { current: () => ({ mode: "Hybrid" }) } as never,
       );
       const result = await service.admitDeployment(tx, deploymentSnapshot());
@@ -1282,7 +1301,7 @@ describe("Stage 15 capacity preflight", () => {
       },
     );
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Hybrid" }) } as never,
     );
 
@@ -1351,7 +1370,7 @@ describe("Stage 15 capacity preflight", () => {
       },
     );
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Hybrid" }) } as never,
     );
 
@@ -1425,7 +1444,7 @@ describe("Stage 15 capacity preflight", () => {
       reason: "test",
     });
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Hybrid" }) } as never,
     );
 
@@ -1468,7 +1487,7 @@ describe("Stage 15 capacity preflight", () => {
       requestedPredictedBytes: 0n, reason: "test",
     });
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy: vi.fn() } as never,
       { current: () => ({ mode: "Hybrid" }) } as never,
     );
     await expect(service.admitDeployment(tx, deploymentSnapshot({ cpu: "1" }))).resolves.toMatchObject({ success: true });
