@@ -478,6 +478,7 @@ const classifiers = [
   [/^scripts\/upgrade-recovery-from-0\.2\.78\.sh$/, ["upgrade-recovery", "platform-release", "installer"]],
   [/^test\/installer\/test-(target-upgrade|upgrade-preflight|upgrade-recovery)\.test\.mjs$/, ["upgrade-recovery"]],
   [/^test\/installer\/test-zitadel-admin-readiness\.test\.mjs$/, ["installer", "workflow", "identity"]],
+  [/^packages\/resourceportal-web\/src\/App\.tsx$/, ["reactive-web-state"]],
   [/^packages\/resourceportal-web\/src\/App\.test\.tsx$/, ["reactive-web-state"]],
   [/^packages\/resourceportal-api\/src\/billing\/(?:billing-preflight\.guard(?:\.spec)?|billing-worker\.service|deployed-compute-allocation(?:\.spec)?)\.ts$/, ["billing-correctness"]],
   [/^packages\/resourceportal-api\/src\/disaster-recovery\/.*\.ts$/, ["recovery-safety"]],
@@ -590,6 +591,7 @@ const classifiers = [
   // public routing could silently disable issuer discovery or expose tokens.
   [/^packages\/resourceportal-api\/src\/config\/global-prefix-config\.ts$/, ["mcp-oauth", "security", "identity", "workflow"]],
   [/^scripts\/run-mcp-oauth-consent-browser-e2e\.mjs$/, ["mcp-oauth", "identity", "security", "workflow"]],
+  [/^packages\/resourceportal-api\/src\/auth\/auth-session\.service(\.spec)?\.ts$/, ["security", "mcp-oauth"]],
   [/^packages\/resourceportal-api\/src\/mcp\//, ["mcp-oauth"]],
   [/^packages\/resourceportal-api\/src\/auth\//, ["mcp-oauth"]],
   [/^packages\/resourceportal-api\/src\/bug-reports\//, ["bug-reports"]],

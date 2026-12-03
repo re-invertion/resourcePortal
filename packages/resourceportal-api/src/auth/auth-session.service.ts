@@ -126,6 +126,16 @@ export class AuthSessionService {
       : this.config.get<string>("RP_NATIVE_LOGIN_ONLY") === "true";
   }
 
+  // A token that cannot be decrypted can never be refreshed, so treating it as
+  // a transient outage would strand the browser on a permanent 503 error screen.
+  private decryptSessionToken(value: string) {
+    try {
+      return this.encryption.decrypt(value);
+    } catch {
+      throw new UnauthorizedException("Session tokens cannot be decrypted");
+    }
+  }
+
   async listActiveSessions(userId: string, currentSessionId?: string) {
     const now = new Date();
     const idleCutoff = new Date(
@@ -386,7 +396,7 @@ export class AuthSessionService {
         if (!current.refreshToken) {
           throw new UnauthorizedException("Session refresh token is missing");
         }
-        const refreshToken = this.encryption.decrypt(current.refreshToken);
+        const refreshToken = this.decryptSessionToken(current.refreshToken);
         const tokens = await this.exchangeRefreshToken(refreshToken);
         const accessTokenTtlSeconds = tokens.expires_in ?? 3600;
         await tx.portalSession.update({
@@ -397,12 +407,12 @@ export class AuthSessionService {
             idToken: this.encryption.encrypt(
               tokens.id_token
                 ? tokens.id_token
-                : this.encryption.decrypt(current.idToken),
+                : this.decryptSessionToken(current.idToken),
             ),
             refreshToken: this.encryption.encrypt(
               tokens.refresh_token
                 ? tokens.refresh_token
-                : this.encryption.decrypt(current.refreshToken),
+                : this.decryptSessionToken(current.refreshToken),
             ),
           },
         });
@@ -442,7 +452,7 @@ export class AuthSessionService {
       });
       const permanentlyInvalid =
         error instanceof UnauthorizedException &&
-        ["OIDC refresh token exchange failed", "Session refresh token is missing", "Session is invalid"]
+        ["OIDC refresh token exchange failed", "Session refresh token is missing", "Session is invalid", "Session tokens cannot be decrypted"]
           .includes(error.message);
       if (!permanentlyInvalid) {
         // An unavailable discovery endpoint can also raise an auth exception.
