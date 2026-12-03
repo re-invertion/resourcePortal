@@ -254,6 +254,9 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
   const selectedUpdateTarget = updateTargets.find((target) => target.version === updateTargetVersion);
   const updateTargetEligible = selectedUpdateTarget ? selectedUpdateTarget.updateEligible === true : updateTargets.length === 0 && release.data?.updateEligible === true;
   const updateStartAvailable = eligibleUpdateTargets.length > 0 || (updateTargets.length === 0 && release.data?.updateEligible === true);
+  const selectedRollbackAvailable = selectedUpdateTarget ? selectedUpdateTarget.automaticRollbackAvailable === true : release.data?.automaticRollbackAvailable === true;
+  const selectedRollbackPolicy = selectedUpdateTarget ? selectedUpdateTarget.rollbackPolicy : release.data?.rollbackPolicy;
+  const selectedRollbackReason = selectedUpdateTarget ? selectedUpdateTarget.rollbackReason : release.data?.rollbackReason;
   useEffect(()=>{if(!updateOperationId)return;const handle=window.setInterval(()=>void updateOperation.reload(),4000);return()=>window.clearInterval(handle);},[updateOperationId,updateOperation.reload]);
   useEffect(()=>{const status=text(updateOperation.data?.status,"");if(!updateOperationId||!["Succeeded","Failed","RolledBack","RollbackFailed"].includes(status))return;if(status==="Succeeded")toast.success("ResourcePortal update completed.");else toast.error(`ResourcePortal update ended with ${status}. Verify the current version and operation events.`);setUpdateOperationId(undefined);void release.reload();},[updateOperationId,updateOperation.data?.status]);
   useEffect(()=>{
@@ -634,10 +637,10 @@ export function PlatformInfrastructurePage({section = "overview"}:{section?:Infr
       actions={<><Button disabled={busy==="Update ResourcePortal"} onClick={()=>{setUpdateOpen(false);setUpdateConfirmation("");}}>Cancel</Button><Button variant="danger" disabled={busy==="Update ResourcePortal"||!updateTargetVersion||!updateTargetEligible||updateConfirmation!=="AKTUALIZUJ"} onClick={()=>void requestPlatformUpdate()}>{busy==="Update ResourcePortal"?"Starting update…":"Start update"}</Button></>}
     >
       <div className="space-y-4">
-        <Callout tone={release.data?.automaticRollbackAvailable===true?"info":"warning"} title={release.data?.automaticRollbackAvailable===true?"Automatic rollback available":"Automatic rollback is not guaranteed"}>
-          {release.data?.automaticRollbackAvailable===true
+        <Callout tone={selectedRollbackAvailable?"info":"warning"} title={selectedRollbackAvailable?"Automatic rollback available":"Automatic rollback is not guaranteed"}>
+          {selectedRollbackAvailable
             ?"This release manifest permits installer rollback if rollout health checks fail."
-            :rollbackExplanation(release.data?.rollbackReason)}
+            :rollbackExplanation(selectedRollbackReason ?? (selectedRollbackPolicy ? "policy-disallows-rollback" : undefined))}
         </Callout>
         {updateTargets.length>0?<Field label="Target version" required hint="Only versions whose release manifest certifies this installation can be selected.">
           <Select aria-label="Target update version" value={updateTargetVersion} onChange={(event)=>setUpdateTargetVersion(event.target.value)}>

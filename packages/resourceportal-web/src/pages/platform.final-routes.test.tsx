@@ -215,6 +215,7 @@ it("lets the operator pick an eligible intermediate target when the latest relea
   expect((update as HTMLButtonElement).disabled).toBe(false);
   fireEvent.click(update);
 
+  expect(await screen.findByText("Automatic rollback is not guaranteed")).toBeTruthy();
   const target = screen.getByLabelText("Target update version") as HTMLSelectElement;
   expect(target.value).toBe("0.2.68");
   fireEvent.change(screen.getByLabelText("Update confirmation"), { target: { value: "AKTUALIZUJ" } });
