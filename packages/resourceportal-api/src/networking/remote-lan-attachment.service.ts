@@ -50,7 +50,13 @@ export class RemoteLanAttachmentService {
       this.prisma.remoteLanAttachment.findUnique({ where: { singleAppId: input.singleAppId } }),
     ]);
     if (!gate || !app || !networkAttachment) throw new NotFoundException("Gate, application or its tenant Network not found");
-    if (existing) throw new ConflictException("Application already has a remote LAN attachment");
+    // Revoked is a terminal tombstone written only after the Gate applied the
+    // removal and every current node proved the grant is gone. Such a row may
+    // be replaced transactionally; live or still-cleaning grants may not.
+    const reattaching = existing?.status === "Revoked";
+    if (existing && !reattaching) throw new ConflictException(existing.status === "Revoking"
+      ? "Remote LAN attachment cleanup is still in progress"
+      : "Application already has a remote LAN attachment");
     if (app.desiredReplicas !== 1) throw new BadRequestException("Remote LAN requires exactly one application replica");
     if (uplinkMode === "ManagedSharedUplink") {
       if (!["gate-l2-v3","gate-l2-v4"].includes(gate.agentVersion ?? ""))
@@ -78,6 +84,13 @@ export class RemoteLanAttachmentService {
     bytes[0] = (bytes[0] & 0xfc) | 0x02;
     const macAddress = Array.from(bytes.subarray(0, 6), byte => byte.toString(16).padStart(2, "0")).join(":");
     return this.prisma.$transaction(async tx => {
+      if (reattaching) {
+        const removed = await tx.remoteLanAttachment.deleteMany({
+          where: { id: existing.id, tenantId, status: "Revoked" },
+        });
+        if (removed.count !== 1)
+          throw new ConflictException("Remote LAN attachment cleanup state changed; retry");
+      }
       const created = await tx.remoteLanAttachment.create({
         data: {
           id, tenantId, gateId: gate.id, singleAppId: app.id, networkId: input.networkId,
@@ -92,12 +105,18 @@ export class RemoteLanAttachmentService {
         data: {
           tenantId, tenantName: tenant?.name ?? "Tenant",
           actor: actor.id, actorName: actor.displayName,
-          action: "remote-lan-attachment.create", resourceType: "RemoteLanAttachment",
+          action: reattaching ? "remote-lan-attachment.reattach" : "remote-lan-attachment.create",
+          resourceType: "RemoteLanAttachment",
           resourceId: created.id, resourceName: app.id, result: "Success",
           correlationId: randomUUID(),
           changes: { gateId: gate.id, singleAppId: app.id, networkId: input.networkId,
             lanCidr: addressing.lanCidr, addressMode: addressing.addressMode,
-            uplinkMode, staticAddress: addressing.staticAddress, staticGateway: addressing.staticGateway },
+            uplinkMode, staticAddress: addressing.staticAddress, staticGateway: addressing.staticGateway,
+            ...(reattaching ? {
+              previousAttachmentId: existing.id,
+              previousConfigurationRevision: existing.configurationRevision,
+              previousStatus: existing.status,
+            } : {}) },
         },
       });
       return created;
@@ -163,6 +182,9 @@ export class RemoteLanAttachmentService {
   async revoke(tenantId: string, id: string, actor: AuthenticatedUser) {
     const row = await this.prisma.remoteLanAttachment.findFirst({ where: { id, tenantId } });
     if (!row) throw new NotFoundException("Remote LAN attachment not found");
+    // DELETE is idempotent once cleanup has started. Resetting updatedAt would
+    // manufacture a newer cutoff and can delay revocation indefinitely.
+    if (row.status === "Revoking" || row.status === "Revoked") return row;
     // Revocation must deny control-plane grants immediately. Runtime cleanup
     // is required before deleting this durable record.
     return this.prisma.$transaction(async tx => {
