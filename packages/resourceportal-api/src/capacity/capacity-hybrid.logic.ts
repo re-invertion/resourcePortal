@@ -1,4 +1,4 @@
-export type CapacityMode = "Strict" | "Hybrid";
+export type CapacityMode = "Strict" | "Hybrid" | "Unlimited";
 
 export type CapacityPolicy = {
   mode: CapacityMode;
