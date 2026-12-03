@@ -452,6 +452,49 @@ describe("session refresh rotation is serialized across worker instances (#222)"
 });
 
 describe("OIDC provider outage retains browser session", () => {
+  it("treats undecryptable stored tokens as an invalid session, not a permanent outage (#551)", async () => {
+    const session = {
+      id: "session-corrupt", revokedAt: null, idToken: "enc:id-token",
+      refreshToken: "corrupt:refresh-token", accessToken: "enc:access-token",
+      expiresAt: new Date(Date.now() + 3600_000),
+      lastSeenAt: new Date(),
+      accessTokenExpiresAt: new Date(Date.now() - 1000),
+      user: { id: "user-1", email: "u@example.com", displayName: "User", status: UserStatus.Active },
+    };
+    const findUnique = vi.fn().mockResolvedValue(session);
+    const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+    const prisma = {
+      auditLogEntry: { create: vi.fn().mockResolvedValue({}) },
+      portalSession: { findUnique, updateMany },
+      $transaction: vi.fn(async (work: (tx: unknown) => Promise<unknown>) =>
+        work({
+          $queryRaw: vi.fn().mockResolvedValue([]),
+          portalSession: { findUnique, update: vi.fn() },
+        })),
+    };
+    const encryption = {
+      encrypt: vi.fn((value: string) => `enc:${value}`),
+      decrypt: vi.fn((value: string) => {
+        if (value.startsWith("corrupt:")) {
+          throw new Error("Unsupported state or unable to authenticate data");
+        }
+        return value.startsWith("enc:") ? value.slice(4) : value;
+      }),
+    } as unknown as EncryptionService;
+    const service = new AuthSessionService(
+      createConfig({ OIDC_CLIENT_ID: "resource-portal" }),
+      prisma as unknown as PrismaService, createOidcAuth(), encryption,
+    );
+
+    await expect(service.authenticateSession(session.id)).rejects.toThrow(
+      "Session tokens cannot be decrypted",
+    );
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { id: session.id, revokedAt: null, refreshToken: session.refreshToken },
+      data: { revokedAt: expect.any(Date) as Date },
+    });
+  });
+
   it("does not revoke a valid session when OIDC discovery temporarily fails with an authentication exception (#215)", async () => {
     const session = {
       id: "session-oidc-down", revokedAt: null, idToken: "enc:id-token",

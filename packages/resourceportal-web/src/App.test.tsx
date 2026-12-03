@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -55,6 +55,55 @@ describe("Web Console bootstrap", () => {
       expect(attempts).toBe(2);
     });
   }
+
+  it("recovers automatically when session verification fails temporarily (#551)", async () => {
+    let attempts = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/health/upgrade") return json({ updating: false });
+      if (path === "/api/auth/me") {
+        attempts += 1;
+        return attempts === 1
+          ? json({ error: { message: "Unavailable" } }, 503)
+          : json({ id: "u1", email: "user@example.test", status: "Active" });
+      }
+      if (path === "/api/tenants") return json([{ id: "t1", name: "Tenant", status: "Active" }]);
+      return json({ error: { message: "Unexpected" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Unable to verify your session" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Choose a tenant" }, { timeout: 4000 })).toBeTruthy();
+    expect(attempts).toBe(2);
+  });
+
+  it("keeps a verified session usable when a background re-check fails (#551)", async () => {
+    let attempts = 0;
+    let unavailable = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/health/upgrade") return json({ updating: false });
+      if (path === "/api/auth/me") {
+        attempts += 1;
+        return unavailable
+          ? json({ error: { message: "Unavailable" } }, 503)
+          : json({ id: "u1", email: "user@example.test", status: "Active" });
+      }
+      if (path === "/api/tenants") return json([{ id: "t1", name: "Tenant", status: "Active" }]);
+      return json({ error: { message: "Unexpected" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Choose a tenant" })).toBeTruthy();
+    unavailable = true;
+    act(() => { window.dispatchEvent(new Event("online")); });
+
+    await waitFor(() => expect(attempts).toBe(2));
+    expect(screen.queryByRole("heading", { name: "Unable to verify your session" })).toBeNull();
+    expect(screen.getByRole("heading", { name: "Choose a tenant" })).toBeTruthy();
+  });
 
   it("shows tenant selection for multiple active tenants", async () => {
     const fetchMock = vi.fn()

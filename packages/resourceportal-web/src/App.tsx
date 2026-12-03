@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, apiRequest } from "./api/client";
 import { AuthWorkspaceLayout } from "./components/auth-workspace";
 import { CreateResourceWorkspace } from "./components/create-resource";
@@ -89,6 +89,9 @@ export function App({ initialPath }: AppProps = {}) {
   const [error, setError] = useState<unknown>();
   const [sessionError, setSessionError] = useState(false);
   const [sessionRetry, setSessionRetry] = useState(0);
+  const sessionAttempt = useRef(0);
+  const verifiedUser = useRef<User | null | undefined>(undefined);
+  useEffect(() => { verifiedUser.current = user; }, [user]);
   const [upgrade, setUpgrade] = useState<{ updating: boolean; status?: string | null; phase?: string | null; version?: string | null } | null>(null);
   useEffect(() => {
     let active = true;
@@ -106,23 +109,55 @@ export function App({ initialPath }: AppProps = {}) {
     const interval = window.setInterval(refresh, 4000);
     return () => { active = false; window.clearInterval(interval); window.removeEventListener("rp-upgrade-started", onStart); };
   }, []);
+  const wasUpdating = useRef(false);
+  useEffect(() => {
+    const updating = upgrade?.updating === true;
+    // After an upgrade/restart the platform is reachable again; re-verify the
+    // session immediately instead of waiting for the next backoff attempt.
+    if (wasUpdating.current && !updating) {
+      sessionAttempt.current = 0;
+      setSessionRetry((count) => count + 1);
+    }
+    wasUpdating.current = updating;
+  }, [upgrade?.updating]);
   useEffect(() => {
     if (route.kind === "public" && route.page === "health") return;
     let active = true;
-    apiRequest<User>("/api/auth/me").then((value) => {
-      if (!active) return;
-      setSessionError(false);
-      setUser(value);
-    }).catch((cause) => {
-      if (!active) return;
-      if (cause instanceof ApiError && cause.status === 401) {
+    let timer: number | undefined;
+    const verify = async () => {
+      try {
+        const value = await apiRequest<User>("/api/auth/me");
+        if (!active) return;
+        sessionAttempt.current = 0;
         setSessionError(false);
-        setUser(null);
-      } else {
-        setSessionError(true);
+        setUser(value);
+      } catch (cause) {
+        if (!active) return;
+        if (cause instanceof ApiError && cause.status === 401) {
+          sessionAttempt.current = 0;
+          setSessionError(false);
+          setUser(null);
+          return;
+        }
+        // A restart, upgrade or short network outage must not strand the tab on
+        // the error screen while the session cookie is still valid, so re-check
+        // automatically with a capped backoff. An already verified session keeps
+        // its content instead of being replaced by the error screen.
+        if (!verifiedUser.current) setSessionError(true);
+        const delay = Math.min(30_000, 1_000 * 2 ** sessionAttempt.current);
+        sessionAttempt.current += 1;
+        timer = window.setTimeout(() => setSessionRetry((count) => count + 1), delay);
       }
-    });
-    return () => { active = false; };
+    };
+    void verify();
+    const onOnline = () => {
+      if (!active) return;
+      if (timer) window.clearTimeout(timer);
+      sessionAttempt.current = 0;
+      setSessionRetry((count) => count + 1);
+    };
+    window.addEventListener("online", onOnline);
+    return () => { active = false; if (timer) window.clearTimeout(timer); window.removeEventListener("online", onOnline); };
   }, [sessionRetry]);
   const reloadTenants = async () => { const result = await apiRequest("/api/tenants"); setTenants(tenantList(result)); };
   useEffect(() => { if (user) void reloadTenants().catch(setError); }, [user]);
@@ -142,8 +177,8 @@ export function App({ initialPath }: AppProps = {}) {
     <Card className="w-full max-w-lg p-7">
       <ResourcePortalLogo />
       <h1 className="mt-6 text-2xl font-semibold text-[#172033]">Unable to verify your session</h1>
-      <p className="mt-3 text-sm leading-6 text-[#5B6678]">The server or network is unavailable. This does not mean you have been signed out.</p>
-      <Button className="mt-5" onClick={() => { setSessionError(false); setSessionRetry((count) => count + 1); }}>Retry session check</Button>
+      <p className="mt-3 text-sm leading-6 text-[#5B6678]">The server or network is unavailable. This does not mean you have been signed out. ResourcePortal keeps reconnecting automatically and restores access as soon as it can.</p>
+      <Button className="mt-5" onClick={() => { sessionAttempt.current = 0; setSessionError(false); setSessionRetry((count) => count + 1); }}>Retry session check</Button>
     </Card>
   </main>;
   if (user === undefined) return <AppLoading route={route} error={error}/>;
