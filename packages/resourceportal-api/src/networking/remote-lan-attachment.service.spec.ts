@@ -19,6 +19,7 @@ function fixture() {
       findMany: vi.fn().mockResolvedValue([]),
       findFirst: vi.fn(),
       findUnique: vi.fn().mockResolvedValue(null),
+      deleteMany: vi.fn().mockResolvedValue({count: 1}),
       create: vi.fn().mockImplementation(({data}: {data: Record<string,unknown>}) => Promise.resolve(data)),
       update: vi.fn().mockImplementation(({data}: {data: Record<string,unknown>}) => Promise.resolve(data)),
     },
@@ -56,6 +57,40 @@ describe("remote LAN control-plane desired state", () => {
     p.remoteLanAttachment.findUnique.mockResolvedValue({id:"already"});
     await expect(service.create(tenantId,input,actor)).rejects.toBeInstanceOf(ConflictException);
   });
+  it("replaces a cleanup-confirmed Revoked tombstone with a fresh pending grant",async()=>{
+    const {p,service}=fixture();
+    const oldId="aaaaaaaa-bbbb-4ccc-8ddd-999999999999";
+    p.remoteLanAttachment.findUnique.mockResolvedValue({id:oldId,tenantId,
+      status:"Revoked",configurationRevision:4,staticAddress:"192.168.50.25/24"});
+    const record=await service.create(tenantId,input,actor);
+    expect(p.remoteLanAttachment.deleteMany).toHaveBeenCalledWith({
+      where:{id:oldId,tenantId,status:"Revoked"},
+    });
+    expect(record).toMatchObject({status:"Pending",singleAppId});
+    expect(record.id).not.toBe(oldId);
+    const audit = p.auditLogEntry.create.mock.calls[0][0] as {
+      data:{action:string;changes:Record<string,unknown>};
+    };
+    expect(audit.data.action).toBe("remote-lan-attachment.reattach");
+    expect(audit.data.changes).toMatchObject({
+      previousAttachmentId:oldId,previousConfigurationRevision:4,previousStatus:"Revoked",
+    });
+  });
+  it("does not replace a tombstone that changed underneath the request",async()=>{
+    const {p,service}=fixture();
+    p.remoteLanAttachment.findUnique.mockResolvedValue({id:"old",tenantId,
+      status:"Revoked",configurationRevision:1});
+    p.remoteLanAttachment.deleteMany.mockResolvedValue({count:0});
+    await expect(service.create(tenantId,input,actor)).rejects.toThrow(
+      "cleanup state changed; retry");
+    expect(p.remoteLanAttachment.create).not.toHaveBeenCalled();
+  });
+  it("keeps Revoking grants blocked until confirmed cleanup",async()=>{
+    const {p,service}=fixture();
+    p.remoteLanAttachment.findUnique.mockResolvedValue({id:"old",tenantId,status:"Revoking"});
+    await expect(service.create(tenantId,input,actor)).rejects.toThrow(
+      "cleanup is still in progress");
+  });
   it("rejects invalid Gate subnet, bridge interface and replicated apps", async () => {
     const {p,service} = fixture();
     await expect(service.create(tenantId,{...input,lanInterface:"rp-gate"},actor)).rejects.toBeInstanceOf(BadRequestException);
@@ -81,6 +116,18 @@ describe("remote LAN control-plane desired state", () => {
     expect(p.remoteLanAttachment.update).toHaveBeenCalledWith({
       where: {id}, data: {status:"Revoking",dhcpAddress:null,leaseExpiresAt:null},
     });
+  });
+  it("treats repeated DELETE as idempotent without refreshing the cleanup cutoff",async()=>{
+    const {p,service}=fixture();
+    const id="aaaaaaaa-bbbb-4ccc-8ddd-dddddddddddd";
+    for(const status of ["Revoking","Revoked"]){
+      p.remoteLanAttachment.findFirst.mockResolvedValue({id,tenantId,status});
+      const result=await service.revoke(tenantId,id,actor);
+      expect(result).toMatchObject({id,status});
+    }
+    expect(p.remoteLanAttachment.update).not.toHaveBeenCalled();
+    expect(p.$transaction).not.toHaveBeenCalled();
+    expect(p.auditLogEntry.create).not.toHaveBeenCalled();
   });
   it("requires fresh authenticated LAN observation before granting managed Static",async()=>{
     const {p,service}=fixture();
