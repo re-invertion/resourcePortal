@@ -327,7 +327,13 @@ export class CapacityPreflightService {
       return this.strictCapacityFailure(fit.resource, supply, occupied, demand);
     }
 
-    const configuredMode = this.policy?.current().mode;
+    let configuredMode = this.policy?.current().mode;
+    // A cached Unlimited mode must not outlive a persisted policy change made by
+    // another API process. Refresh before honouring the RAM bypass.
+    if (configuredMode === "Unlimited" && this.telemetry) {
+      await this.telemetry.restorePolicy();
+      configuredMode = this.policy?.current().mode;
+    }
     // Unlimited disables platform RAM admission entirely. CPU, storage, Swarm
     // health and tenant quotas remain enforced by their own checks.
     if (configuredMode === "Unlimited") {

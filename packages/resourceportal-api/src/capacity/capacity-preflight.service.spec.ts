@@ -643,8 +643,9 @@ describe("Stage 15 capacity preflight", () => {
   it("admits exhausted memory in Unlimited mode without Hybrid telemetry", async () => {
     platform({ cpuNano: 20_000_000_000n, memoryBytes: 1_000n });
     const evaluateAdmission = vi.fn();
+    const restorePolicy = vi.fn();
     service = new CapacityPreflightService(
-      { evaluateAdmission } as never,
+      { evaluateAdmission, restorePolicy } as never,
       { current: () => ({ mode: "Unlimited" }) } as never,
     );
     const result = await service.admitDeployment(
@@ -652,7 +653,27 @@ describe("Stage 15 capacity preflight", () => {
       deploymentSnapshot({ cpu: "1", memoryBytes: "2048" }),
     );
     expect(result.success).toBe(true);
+    expect(restorePolicy).toHaveBeenCalled();
     expect(evaluateAdmission).not.toHaveBeenCalled();
+  });
+
+  it("drops a cached Unlimited mode after the persisted policy changes", async () => {
+    platform({ cpuNano: 20_000_000_000n, memoryBytes: 1_000n });
+    let mode: "Unlimited" | "Strict" = "Unlimited";
+    const restorePolicy = vi.fn(() => {
+      mode = "Strict";
+      return Promise.resolve();
+    });
+    service = new CapacityPreflightService(
+      { restorePolicy } as never,
+      { current: () => ({ mode }) } as never,
+    );
+    const result = await service.admitDeployment(
+      tx,
+      deploymentSnapshot({ cpu: "1", memoryBytes: "2048" }),
+    );
+    expect(restorePolicy).toHaveBeenCalled();
+    expect(result).toMatchObject({ success: false, errorCode: "InsufficientCapacity" });
   });
 
   it("keeps CPU admission strict in Unlimited mode", async () => {
