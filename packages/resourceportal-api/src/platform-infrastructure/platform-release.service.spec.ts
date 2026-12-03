@@ -15,14 +15,14 @@ describe("PlatformReleaseService", () => {
     const operations = { enqueue: vi.fn() };
     vi.stubGlobal("fetch", vi.fn((input: string | URL | Request) => {
       const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
-      if (url.endsWith("/releases/latest")) {
-        return new Response(JSON.stringify({
+      if (url.includes("/releases?per_page=100")) {
+        return new Response(JSON.stringify([{
           tag_name: "v0.2.67",
           assets: [{
             name: "resourceportal-release-manifest.json",
             browser_download_url: "https://github.com/re-invertion/resourcePortal/releases/download/v0.2.67/resourceportal-release-manifest.json",
           }],
-        }), { status: 200 });
+        }]), { status: 200 });
       }
       return new Response(JSON.stringify({
         version: "0.2.67",
@@ -40,6 +40,49 @@ describe("PlatformReleaseService", () => {
       updateAvailable: true,
       rollbackPolicy: "image-only",
       automaticRollbackAvailable: true,
+      availableTargets: [expect.objectContaining({ version: "0.2.67" })],
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("offers an eligible intermediate target when the latest release cannot upgrade this source", async () => {
+    const config = {
+      get: vi.fn((key: string) => key === "RESOURCEPORTAL_VERSION" ? "0.2.66" : undefined),
+    };
+    const assets = (version: string) => [{
+      name: "resourceportal-release-manifest.json",
+      browser_download_url: `https://github.com/re-invertion/resourcePortal/releases/download/v${version}/resourceportal-release-manifest.json`,
+    }];
+    vi.stubGlobal("fetch", vi.fn((input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
+      if (url.includes("/releases?per_page=100")) {
+        return new Response(JSON.stringify([
+          { tag_name: "v0.2.69", assets: assets("0.2.69") },
+          { tag_name: "v0.2.68", assets: assets("0.2.68") },
+          { tag_name: "v0.2.67", assets: assets("0.2.67") },
+          { tag_name: "v0.2.66", assets: assets("0.2.66") },
+        ]), { status: 200 });
+      }
+      const version = /\/v(\d+\.\d+\.\d+)\//.exec(url)?.[1] ?? "0.0.0";
+      const supported = version === "0.2.69" ? ["0.2.68"] : ["0.2.66"];
+      return new Response(JSON.stringify({
+        version,
+        migrations: { rollbackPolicy: "image-only", supportedFromVersions: supported },
+      }), { status: 200 });
+    }));
+    const service = new PlatformReleaseService(
+      config as unknown as ConfigService,
+      { enqueue: vi.fn() } as unknown as OperationsService,
+    );
+
+    const status = await service.status();
+    expect(status).toMatchObject({ currentVersion: "0.2.66", latestVersion: "0.2.69", updateEligible: false });
+    expect(status.availableTargets.map((target) => target.version)).toEqual(["0.2.69", "0.2.68", "0.2.67"]);
+    expect(status.availableTargets.find((target) => target.version === "0.2.68")).toMatchObject({
+      updateEligible: true, sourceSupported: true, supportedFromVersions: ["0.2.66"],
+    });
+    expect(status.availableTargets.find((target) => target.version === "0.2.69")).toMatchObject({
+      updateEligible: false, sourceSupportReason: "unsupported-source-version",
     });
     vi.unstubAllGlobals();
   });
@@ -189,16 +232,16 @@ describe("release rollback safety classification", () => {
     const service = new PlatformReleaseService(config as unknown as ConfigService,
       { enqueue: vi.fn() } as unknown as OperationsService);
     vi.stubGlobal("fetch", vi.fn((input: string) => {
-      if (input.endsWith("/releases/latest")) {
-        return new Response(JSON.stringify({ tag_name: "v0.2.76", assets: [] }), { status: 200 });
+      if (input.includes("/releases?per_page=100")) {
+        return new Response(JSON.stringify([{ tag_name: "v0.2.76", assets: [] }]), { status: 200 });
       }
       return new Response("blocked", { status: 503 });
     }));
     expect(await service.status()).toMatchObject({ rollbackReason: "manifest-missing" });
     vi.stubGlobal("fetch", vi.fn((input: string) => {
-      if (input.endsWith("/releases/latest")) {
-        return new Response(JSON.stringify({ tag_name: "v0.2.76",
-          assets: [{ name: "resourceportal-release-manifest.json", browser_download_url: "https://test.invalid/manifest" }] }), { status: 200 });
+      if (input.includes("/releases?per_page=100")) {
+        return new Response(JSON.stringify([{ tag_name: "v0.2.76",
+          assets: [{ name: "resourceportal-release-manifest.json", browser_download_url: "https://test.invalid/manifest" }] }]), { status: 200 });
       }
       return new Response("blocked", { status: 503 });
     }));

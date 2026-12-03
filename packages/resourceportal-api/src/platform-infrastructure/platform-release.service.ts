@@ -6,8 +6,13 @@ import { RequestPlatformUpdateDto } from "./dto/request-platform-update.dto";
 
 type GithubRelease = {
   tag_name?: string;
+  draft?: boolean;
+  prerelease?: boolean;
   assets?: Array<{ name?: string; browser_download_url?: string }>;
 };
+
+const MAX_AVAILABLE_TARGETS = 30;
+const MANIFEST_CACHE_TTL_MS = 5 * 60 * 1000;
 
 type RollbackCertificate = {
   sourceVersion?: string;
@@ -66,6 +71,17 @@ type RollbackReason =
   | "policy-disallows-rollback"
   | "source-version-not-verified"
   | "tested-evidence-missing";
+
+export type ReleaseTarget = {
+  version: string;
+  updateEligible: boolean;
+  sourceSupported: boolean;
+  supportedFromVersions: string[];
+  sourceSupportReason: string;
+  rollbackPolicy: string | null;
+  automaticRollbackAvailable: boolean;
+  rollbackReason: RollbackReason;
+};
 
 export function classifyReleaseRollback(
   manifest: ReleaseManifest,
@@ -133,6 +149,8 @@ export function classifyReleaseRollback(
 
 @Injectable()
 export class PlatformReleaseService {
+  private readonly manifestCache = new Map<string, { at: number; manifest: ReleaseManifest }>();
+
   constructor(
     private readonly config: ConfigService,
     private readonly operations: OperationsService,
@@ -142,30 +160,32 @@ export class PlatformReleaseService {
     const currentVersion =
       this.config.get<string>("RESOURCEPORTAL_VERSION")?.trim() || "unknown";
     try {
-      const release = await this.latestRelease();
-      const latestVersion = normalizeVersion(release.tag_name);
-      let sourceStatus = upgradeSourceEligibility(null, latestVersion, currentVersion);
-      let rollbackStatus: ReturnType<typeof classifyReleaseRollback> = {
+      const releases = await this.releaseList();
+      if (!Array.isArray(releases)) throw new Error("Release feed returned an invalid response");
+      const published = releases.filter((release) => release.draft !== true && release.prerelease !== true);
+      const latestVersion = published
+        .map((release) => normalizeVersion(release.tag_name))
+        .find((version) => version !== null) ?? null;
+
+      const candidates = currentVersion === "unknown" ? [] : published
+        .map((release) => ({ release, version: normalizeVersion(release.tag_name) }))
+        .filter((entry): entry is { release: GithubRelease; version: string } =>
+          entry.version !== null && compareVersions(entry.version, currentVersion) > 0)
+        .slice(0, MAX_AVAILABLE_TARGETS);
+      const targets: ReleaseTarget[] = [];
+      for (let index = 0; index < candidates.length; index += 6) {
+        targets.push(...await Promise.all(candidates
+          .slice(index, index + 6)
+          .map(({ release, version }) => this.describeTarget(release, version, currentVersion))));
+      }
+
+      const latestTarget = targets.find((target) => target.version === latestVersion) ?? null;
+      const sourceStatus = latestTarget ?? upgradeSourceEligibility(null, latestVersion, currentVersion);
+      const rollbackStatus = latestTarget ?? {
         rollbackPolicy: null,
         automaticRollbackAvailable: false,
-        rollbackReason: "manifest-missing",
+        rollbackReason: "manifest-missing" as const,
       };
-      const manifestUrl = release.assets?.find(
-        (asset) => asset.name === "resourceportal-release-manifest.json",
-      )?.browser_download_url;
-      if (manifestUrl) {
-        try {
-          const manifest = await this.fetchJson<ReleaseManifest>(manifestUrl);
-          rollbackStatus = classifyReleaseRollback(manifest, latestVersion, currentVersion);
-          sourceStatus = upgradeSourceEligibility(manifest, latestVersion, currentVersion);
-        } catch {
-          rollbackStatus = {
-            rollbackPolicy: null,
-            automaticRollbackAvailable: false,
-            rollbackReason: "manifest-unavailable",
-          };
-        }
-      }
       return {
         currentVersion,
         latestVersion,
@@ -174,10 +194,14 @@ export class PlatformReleaseService {
           latestVersion !== null &&
           compareVersions(latestVersion, currentVersion) > 0,
         releaseFeedAvailable: true,
-        ...sourceStatus,
-        updateEligible: currentVersion !== "unknown" && latestVersion !== null &&
-          compareVersions(latestVersion, currentVersion) > 0 && sourceStatus.sourceSupported,
-        ...rollbackStatus,
+        supportedFromVersions: sourceStatus.supportedFromVersions,
+        sourceSupported: latestTarget?.sourceSupported ?? false,
+        sourceSupportReason: sourceStatus.sourceSupportReason,
+        updateEligible: currentVersion !== "unknown" && latestTarget?.updateEligible === true,
+        availableTargets: targets,
+        rollbackPolicy: rollbackStatus.rollbackPolicy,
+        automaticRollbackAvailable: rollbackStatus.automaticRollbackAvailable,
+        rollbackReason: rollbackStatus.rollbackReason,
       };
     } catch (error) {
       return {
@@ -187,6 +211,7 @@ export class PlatformReleaseService {
         releaseFeedAvailable: false,
         supportedFromVersions: [], sourceSupported: false,
         sourceSupportReason: "release-feed-unavailable", updateEligible: false,
+        availableTargets: [] as ReleaseTarget[],
         rollbackPolicy: null,
         automaticRollbackAvailable: false,
         rollbackReason: "release-feed-unavailable" as const,
@@ -194,6 +219,46 @@ export class PlatformReleaseService {
           error instanceof Error ? error.message : "Release feed unavailable",
       };
     }
+  }
+
+  private async describeTarget(
+    release: GithubRelease,
+    version: string,
+    currentVersion: string,
+  ): Promise<ReleaseTarget> {
+    const manifestUrl = release.assets?.find(
+      (asset) => asset.name === "resourceportal-release-manifest.json",
+    )?.browser_download_url;
+    let manifest: ReleaseManifest | null = null;
+    let manifestUnavailable = false;
+    if (manifestUrl) {
+      try {
+        manifest = await this.cachedManifest(manifestUrl);
+      } catch {
+        manifestUnavailable = true;
+      }
+    }
+    const source = upgradeSourceEligibility(manifest, version, currentVersion);
+    const rollback = manifest
+      ? classifyReleaseRollback(manifest, version, currentVersion)
+      : { rollbackPolicy: null, automaticRollbackAvailable: false,
+          rollbackReason: (manifestUnavailable ? "manifest-unavailable" : "manifest-missing") as RollbackReason };
+    return {
+      version,
+      updateEligible: source.sourceSupported,
+      sourceSupported: source.sourceSupported,
+      supportedFromVersions: source.supportedFromVersions,
+      sourceSupportReason: manifestUnavailable ? "manifest-unavailable" : source.sourceSupportReason,
+      ...rollback,
+    };
+  }
+
+  private async cachedManifest(url: string) {
+    const cached = this.manifestCache.get(url);
+    if (cached && Date.now() - cached.at < MANIFEST_CACHE_TTL_MS) return cached.manifest;
+    const manifest = await this.fetchJson<ReleaseManifest>(url);
+    this.manifestCache.set(url, { at: Date.now(), manifest });
+    return manifest;
   }
 
   async requestUpdate(dto: RequestPlatformUpdateDto, actor: AuthenticatedUser) {
@@ -255,9 +320,9 @@ export class PlatformReleaseService {
     );
   }
 
-  private latestRelease() {
-    return this.fetchJson<GithubRelease>(
-      `https://api.github.com/repos/${this.repository()}/releases/latest`,
+  private releaseList() {
+    return this.fetchJson<GithubRelease[]>(
+      `https://api.github.com/repos/${this.repository()}/releases?per_page=100`,
     );
   }
 
