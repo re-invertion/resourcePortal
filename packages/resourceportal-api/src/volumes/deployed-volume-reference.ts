@@ -18,9 +18,8 @@ export type VolumeDeploymentGroup = {
   deployments: PersistedDeployment[];
 };
 
-// RollbackFailed is a terminal failure state, not a live in-flight operation.
-// A rollback that failed is handled by the current/historical snapshot checks
-// below, which remain fail-closed when its stack could still mount the volume.
+// RollbackFailed is terminal but still blocks when its snapshot references the
+// volume, until a later successful deployment supersedes the failure.
 const IN_FLIGHT = new Set(["Pending", "Deploying", "RollingBack"]);
 
 function snapshotReferencesVolume(stackConfig: string | null, volumeId: string): boolean | "unknown" {
@@ -65,6 +64,16 @@ export function couldDeploymentStillMountVolume(
       snapshotReferencesVolume(deployment.stackConfig, volumeId) !== false
     )) {
       return true;
+    }
+    const failedRollbacks = group.deployments.filter((deployment) =>
+      deployment.status === "RollbackFailed" &&
+      snapshotReferencesVolume(deployment.stackConfig, volumeId) !== false
+    );
+    for (const failure of failedRollbacks) {
+      const superseded = group.deployments.some((deployment) =>
+        deployment.status === "Succeeded" && deployment.version > failure.version
+      );
+      if (!superseded) return true;
     }
     if (group.currentDeploymentVersion === null) continue;
     const current = group.deployments.find((d) => d.version === group.currentDeploymentVersion);

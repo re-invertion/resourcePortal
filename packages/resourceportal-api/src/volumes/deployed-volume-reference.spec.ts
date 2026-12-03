@@ -72,6 +72,36 @@ describe("deployed volume deletion protection (#254)", () => {
     }], id)).toBe(false);
   });
 
+  it("blocks a referenced rollback failure even when currentDeploymentVersion still points at an older success", () => {
+    expect(couldDeploymentStillMountVolume([{
+      currentDeploymentVersion: 2,
+      driftStatus: "InSync",
+      lastObservedAt: new Date("2026-10-10T12:30:00Z"),
+      deployments: [
+        { version: 2, status: "Succeeded", stackConfig: snapshot([]),
+          completedAt: new Date("2026-10-10T12:00:00Z") },
+        { version: 3, status: "RollbackFailed", stackConfig: snapshot([id]),
+          completedAt: new Date("2026-10-10T12:10:00Z") },
+      ],
+    }], id)).toBe(true);
+  });
+
+  it("unblocks a referenced rollback failure after a newer successful deployment without the volume", () => {
+    expect(couldDeploymentStillMountVolume([{
+      currentDeploymentVersion: 4,
+      driftStatus: "InSync",
+      lastObservedAt: new Date("2026-10-10T12:40:00Z"),
+      deployments: [
+        { version: 2, status: "Succeeded", stackConfig: snapshot([]),
+          completedAt: new Date("2026-10-10T12:00:00Z") },
+        { version: 3, status: "RollbackFailed", stackConfig: snapshot([id]),
+          completedAt: new Date("2026-10-10T12:10:00Z") },
+        { version: 4, status: "Succeeded", stackConfig: snapshot([]),
+          completedAt: new Date("2026-10-10T12:20:00Z") },
+      ],
+    }], id)).toBe(false);
+  });
+
   it("still blocks deletion when the current deployment is a rollback failure", () => {
     expect(couldDeploymentStillMountVolume([{
       currentDeploymentVersion: 2,
