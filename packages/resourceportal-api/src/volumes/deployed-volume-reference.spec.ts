@@ -102,6 +102,34 @@ describe("deployed volume deletion protection (#254)", () => {
     }], id)).toBe(false);
   });
 
+  it("blocks a rollback failure whose rollback target snapshot mounts the volume", () => {
+    expect(couldDeploymentStillMountVolume([{
+      currentDeploymentVersion: 1,
+      driftStatus: "InSync",
+      lastObservedAt: new Date("2026-10-10T12:30:00Z"),
+      deployments: [
+        { version: 1, status: "Succeeded", stackConfig: snapshot([]),
+          completedAt: new Date("2026-10-10T12:00:00Z") },
+        { version: 2, status: "Succeeded", stackConfig: snapshot([id]),
+          completedAt: new Date("2026-10-10T12:05:00Z") },
+        { version: 4, status: "RollbackFailed", stackConfig: snapshot([]),
+          rollbackTargetVersion: 2, completedAt: new Date("2026-10-10T12:10:00Z") },
+      ],
+    }], id)).toBe(true);
+  });
+
+  it("fails closed when a rollback failure targets an unknown deployment", () => {
+    expect(couldDeploymentStillMountVolume([{
+      currentDeploymentVersion: 1,
+      deployments: [
+        { version: 1, status: "Succeeded", stackConfig: snapshot([]),
+          completedAt: new Date("2026-10-10T12:00:00Z") },
+        { version: 2, status: "RollbackFailed", stackConfig: snapshot([]),
+          rollbackTargetVersion: 99, completedAt: new Date("2026-10-10T12:10:00Z") },
+      ],
+    }], id)).toBe(true);
+  });
+
   it("still blocks deletion when the current deployment is a rollback failure", () => {
     expect(couldDeploymentStillMountVolume([{
       currentDeploymentVersion: 2,

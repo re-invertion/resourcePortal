@@ -9,6 +9,7 @@ export type PersistedDeployment = {
   status: string;
   stackConfig: string | null;
   completedAt?: Date | null;
+  rollbackTargetVersion?: number | null;
 };
 
 export type VolumeDeploymentGroup = {
@@ -65,11 +66,14 @@ export function couldDeploymentStillMountVolume(
     )) {
       return true;
     }
-    const failedRollbacks = group.deployments.filter((deployment) =>
-      deployment.status === "RollbackFailed" &&
-      snapshotReferencesVolume(deployment.stackConfig, volumeId) !== false
-    );
-    for (const failure of failedRollbacks) {
+    for (const failure of group.deployments.filter((deployment) => deployment.status === "RollbackFailed")) {
+      const rollbackTarget = failure.rollbackTargetVersion == null
+        ? undefined
+        : group.deployments.find((deployment) => deployment.version === failure.rollbackTargetVersion);
+      const mayMount = snapshotReferencesVolume(failure.stackConfig, volumeId) !== false ||
+        (failure.rollbackTargetVersion != null &&
+          (!rollbackTarget || snapshotReferencesVolume(rollbackTarget.stackConfig, volumeId) !== false));
+      if (!mayMount) continue;
       const superseded = group.deployments.some((deployment) =>
         deployment.status === "Succeeded" && deployment.version > failure.version
       );

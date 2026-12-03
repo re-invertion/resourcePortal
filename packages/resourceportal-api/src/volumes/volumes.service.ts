@@ -293,6 +293,7 @@ export class VolumesService {
               status: true,
               stackConfig: true,
               completedAt: true,
+              rollbackTargetVersion: true,
             },
           },
         },
