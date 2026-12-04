@@ -269,6 +269,36 @@ describe("Platform Admin CPU quota enforcement switch (#561)", () => {
     expect(audit.changes.quota).toMatchObject({ cpu: "56", cpuUnlimited: true });
   });
 
+  it("does not overwrite the enforcement mode on an unrelated partial update", async () => {
+    const tenantId = "11111111-1111-4111-8111-111111111111";
+    const existing = {
+      id: "quota-1", tenantId, cpu: 56, cpuUnlimited: true,
+      memoryBytes: 64n * 1024n ** 3n, gpu: 0,
+      storageBytes: 1024n * 1024n ** 3n, maxSingleApps: 100, maxVolumes: 100,
+    };
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
+      gpuDevice: { count: vi.fn() },
+      quota: { upsert: vi.fn().mockResolvedValue({ ...existing, cpu: 60 }) },
+      auditLogEntry: { create: vi.fn().mockResolvedValue({}) },
+    };
+    const prisma = {
+      tenant: { findUnique: vi.fn().mockResolvedValue({ id: tenantId, name: "Research" }) },
+      quota: { findUnique: vi.fn().mockResolvedValue(existing) },
+      $transaction: vi.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx)),
+    };
+    const service = new TenantsService(prisma as never, { sendTenantInvitation: vi.fn() } as never);
+
+    await service.updateQuota(tenantId, { cpu: 60 }, {
+      id: "admin", displayName: "Platform Admin",
+    } as never);
+
+    const update = (tx.quota.upsert.mock.calls[0][0] as {
+      update: { cpuUnlimited?: boolean };
+    }).update;
+    expect(update.cpuUnlimited).toBeUndefined();
+  });
+
   it("keeps finite CPU enforcement when a quota is first created", async () => {
     const tenantId = "11111111-1111-4111-8111-111111111111";
     const created = {

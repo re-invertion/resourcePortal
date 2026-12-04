@@ -483,7 +483,9 @@ export class TenantsService {
         },
         update: {
           cpu: dto.cpu,
-          cpuUnlimited: dto.cpuUnlimited ?? existing?.cpuUnlimited ?? false,
+          // Omitted flag must stay untouched so a partial quota edit cannot
+          // race a concurrent platform-admin enforcement toggle.
+          cpuUnlimited: dto.cpuUnlimited,
           memoryBytes:
             dto.memoryBytes === undefined ? undefined : BigInt(dto.memoryBytes),
           gpu: dto.gpu,
