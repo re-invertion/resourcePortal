@@ -972,6 +972,32 @@ describe("RP Gate LAN Attachments-only machine token policy", () => {
       g.attachmentId===secondId);
     expect(carriedRow.expiresAtMs).toBe(persisted.issuedAtMs+600_000);
     expect(freshRow.expiresAtMs).toBe(union.issuedAtMs+600_000);
+
+    // Explicit negative current Gate evidence for A (bridgeOwned:false) must
+    // remove it from the carried set while B's fresh grant survives.
+    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue({
+      ...gate, observedL2Diagnostic:{authorizationLease:union},
+    });
+    const negative=await service.gateHeartbeat("Bearer "+gateToken,{
+      agentVersion:"gate-l2-v4",leaseNonce:"d".repeat(64),lanAttachmentProofs:[{
+        source:"gate-agent",attachmentId:healthy.id,tenantId,gateId,
+        singleAppId:healthy.singleAppId,configurationRevision:2,
+        macAddress:healthy.macAddress,observedAtMs:now-1_000,
+        handshakeAtMs:now-1_000,gatewayTunnelOwned:true,bridgeOwned:false,
+        macLearnedOnTunnel:true,
+      },{
+        source:"gate-agent",attachmentId:secondId,tenantId,gateId,
+        singleAppId:secondAppId,configurationRevision:1,
+        macAddress:"02:11:22:33:44:77",observedAtMs:now-1_000,
+        handshakeAtMs:now-1_000,gatewayTunnelOwned:true,bridgeOwned:true,
+        macLearnedOnTunnel:true,
+      }],
+    });
+    expect(negative.authorizationLease?.grants).toEqual([]);
+    const afterNegative=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
+      .data.observedL2Diagnostic.authorizationLease;
+    expect(afterNegative.grants.map((g:{attachmentId:string})=>g.attachmentId))
+      .toEqual([secondId]);
   });
   it("round-trips an API v4 nonce-bound grant through the shipped Gate Python helper",async()=>{
     const {service,prisma}=fixture();

@@ -183,7 +183,10 @@ export function retainedRemoteLanAuthorization(input: {
  * This is what keeps one stalled `Provisioning` sibling (or a Docker/node-proof
  * outage) from erasing a healthy neighbour's authorization. It deliberately
  * does not require the full topology to be Active; the Gate response still
- * stays all-or-nothing and is computed separately.
+ * stays all-or-nothing and is computed separately. An explicit negative
+ * current Gate proof for a row (`bridgeOwned:false` etc.) means its dataplane
+ * is affirmatively broken, so that row is never carried; only MISSING
+ * observations are tolerated.
  */
 export function carriedRemoteLanAuthorization(input: {
   gate: {
@@ -191,10 +194,13 @@ export function carriedRemoteLanAuthorization(input: {
     revokedAt?: Date | null; observedL2Diagnostic?: unknown;
   };
   candidates: readonly LeaseCandidate[];
+  proofs?: readonly LeaseProof[];
   now?: number;
 }): PersistedRemoteLanAuthorization | null {
   const now = input.now ?? Date.now();
   const { gate, candidates } = input;
+  const proofs = new Map((input.proofs ?? [])
+    .map(item => [item.attachmentId, item]));
   if (gate.agentVersion !== "gate-l2-v4" || gate.revokedAt ||
       candidates.length < 1 || candidates.length > 64) return null;
   const original = gate.observedL2Diagnostic;
@@ -219,6 +225,9 @@ export function carriedRemoteLanAuthorization(input: {
   const out: RemoteLanAuthorizationGrant[] = [];
   for (const candidate of candidates) {
     if (candidate.status !== "Active") continue;
+    const proof = proofs.get(candidate.attachmentId);
+    if (proof && !(proof.gatewayTunnelOwned && proof.bridgeOwned &&
+        proof.macLearnedOnTunnel)) continue;
     const item = stored.get(candidate.attachmentId);
     if (!item || item.tenantId !== candidate.tenantId ||
         item.gateId !== candidate.gateId ||

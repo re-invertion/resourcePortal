@@ -1207,7 +1207,8 @@ export class NetworkingService {
         gate: {gateId:gate.id,tenantId:gate.tenantId,
           agentVersion:gate.agentVersion,revokedAt:gate.revokedAt,
           observedL2Diagnostic:gate.observedL2Diagnostic},
-        candidates:desired.map(a=>({...a,attachmentId:a.id})),now,
+        candidates:desired.map(a=>({...a,attachmentId:a.id})),
+        proofs:bound,now,
       }) : null;
     // Merge per attachment: a fresh grant for B must survive while an older
     // but still unexpired carried deadline for A rides out the same gap.

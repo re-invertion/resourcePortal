@@ -271,7 +271,10 @@ two are unioned **per attachment** and each grant stores its own absolute
 `expiresAtMs`. `remoteLanAuthorizationExpiry` enforces that per-grant deadline
 (missing means the legacy stamp-wide TTL; malformed or over-TTL values fail
 closed), so fresh grants win for the same attachment while carried rows keep
-their original, shorter deadline.
+their original, shorter deadline. Carrying tolerates a **missing** observation
+but never affirmative negative evidence: a current Gate proof for that row
+with `gatewayTunnelOwned`, `bridgeOwned` or `macLearnedOnTunnel` false
+excludes it and falls back to the 45-second live-only scope.
 
 Provisioning failures now map a closed set of activation-proof categories to
 stable tenant-safe reasons (`DHCP lease not observed or expired`,

@@ -132,6 +132,16 @@ describe("bounded offline continuation is independent from DHCP", () => {
     expect(carriedRemoteLanAuthorization({gate:{...gate,observedL2Diagnostic:{
       authorizationLease:{issuedAtMs:now-601_000,grants:[grant]}}},
       candidates:[candidate],now})).toBeNull();
+    // A missing observation is a tolerable gap, but explicit negative current
+    // Gate evidence means the dataplane is affirmatively broken: never carry.
+    expect(carriedRemoteLanAuthorization({gate,candidates:[candidate],now,
+      proofs:[proof]})).not.toBeNull();
+    for(const bad of [
+      {...proof,bridgeOwned:false},
+      {...proof,gatewayTunnelOwned:false},
+      {...proof,macLearnedOnTunnel:false},
+    ]) expect(carriedRemoteLanAuthorization({gate,candidates:[candidate],now,
+      proofs:[bad]})).toBeNull();
   });
   it("merges fresh grants with carried per-attachment deadlines",()=>{
     const oldIssued=now-100_000;
