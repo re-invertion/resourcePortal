@@ -1,0 +1,211 @@
+From eb4fc559784ea1e56fc350ec52c9aecd8b7cf23b Mon Sep 17 00:00:00 2001
+From: openhands <openhands@all-hands.dev>
+Date: Fri, 4 Dec 2026 10:58:22 +0100
+Subject: [PATCH] fix(networking): isolate Remote LAN authorization per
+ attachment (#556)
+
+A heartbeat grant already requires a fresh authenticated owned-L2 proof
+for an unchanged Active row. Persist that grant even when a sibling is stuck
+in Provisioning so a single stalled DHCP attachment no longer clears the
+whole Gate's server-side authorization and demotes healthy neighbours during
+an observation gap. The Gate response stays all-or-nothing: incomplete
+topologies still receive only the 45s live scope, never an offline lease.
+
+Also map activation-proof failures to distinct stable tenant-safe reasons
+(instead of one generic message) so stalled provisioning is diagnosable.
+---
+ docs/remote-lan-authorization-lease-422.md    | 28 +++++++++++++
+ .../src/networking/networking.service.spec.ts | 42 +++++++++++++++++++
+ .../src/networking/networking.service.ts      | 15 +++++--
+ .../remote-lan-lifecycle.service.spec.ts      | 15 +++++++
+ .../remote-lan-lifecycle.service.ts           | 30 ++++++++++---
+ 5 files changed, 121 insertions(+), 9 deletions(-)
+
+diff --git a/docs/remote-lan-authorization-lease-422.md b/docs/remote-lan-authorization-lease-422.md
+index 66eab984..f9bb9b65 100644
+--- a/docs/remote-lan-authorization-lease-422.md
++++ b/docs/remote-lan-authorization-lease-422.md
+@@ -234,6 +234,34 @@ A changed revision, revocation, new attachment, missing/negative proof,
+ expired/rebooted lease, or wrong scope can never inherit the old grant.
+ No caller may manufacture a new authorized lease from a recovery poll.
+ 
++### Per-attachment server authorization (issue #556)
++
++The server-side authorization stamp is persisted **per attachment**, not
++per Gate. A heartbeat grant already requires that one row is `Active`, keeps
++the same revision/MAC/tenant/app/network/Gate and presents a fresh
++authenticated owned-L2 proof. Therefore a sibling stuck in `Provisioning`
++must not clear that healthy row's persisted deadline. Before this change the
++stamp was dropped whenever any desired row was not `Active`, so a single
++stalled DHCP attachment erased the whole Gate's authorization; the next
++Docker/node-proof observation gap then demoted healthy neighbours
++(`Authenticated LAN dataplane evidence expired`). That shared outage is now
++prevented.
++
++The **Gate response stays all-or-nothing**: `grants` is non-empty only for a
++complete active topology, so an incomplete topology receives the 45-second
++live-only scope and never an offline 600-second lease. `retainExisting` is
++still emitted only for the exact original full topology with a stale DB
++activation timestamp. Per-attachment persistence only affects local
++server-side lifecycle decisions (whether a healthy `Active` row may ride out
++an observation gap within its already issued deadline); it never creates a
++new privilege for a `Provisioning` or unproven row.
++
++Provisioning failures now map a closed set of activation-proof categories to
++stable tenant-safe reasons (`DHCP lease not observed or expired`,
++`LAN proof is stale, foreign or from a different revision`,
++`LAN dataplane or independent observer is not ready`, etc.) instead of one
++generic message, so a stalled attachment is diagnosable without host logs.
++
+ ### Real API shutdown and Traefik churn fault injection (CI verified at 4416728c)
+ 
+ The mandatory long LAN smoke additionally runs a runner-guarded experiment
+ diff --git a/packages/resourceportal-api/src/networking/networking.service.spec.ts b/packages/resourceportal-api/src/networking/networking.service.spec.ts
+index 56055c52..caa4c8e0 100644
+--- a/packages/resourceportal-api/src/networking/networking.service.spec.ts
++++ b/packages/resourceportal-api/src/networking/networking.service.spec.ts
+@@ -846,6 +846,48 @@ describe("RP Gate LAN Attachments-only machine token policy", () => {
+       .data.observedL2Diagnostic;
+     expect(diagnostics).not.toHaveProperty("authorizationLease");
+   });
++  it("keeps a healthy grant authorized when a sibling is stuck in Provisioning",async()=>{
++    const {service,prisma}=fixture();
++    const now=Date.now(), healthy=currentGate.remoteLanAttachments[0];
++    const siblingId="aaaaaaaa-bbbb-4ccc-8ddd-999999999999";
++    const siblingNetworkId="aaaaaaaa-bbbb-4ccc-8ddd-888888888888";
++    const gate={...currentGate,agentVersion:"gate-l2-v4"};
++    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue(gate);
++    (prisma.resourcePortalGate.update as any).mockResolvedValue(gate);
++    (prisma.remoteLanAttachment as any)={findMany:vi.fn().mockResolvedValue([{
++      id:healthy.id,tenantId,gateId,singleAppId:healthy.singleAppId,
++      networkId:healthy.networkId,macAddress:healthy.macAddress,
++      configurationRevision:2,status:"Active",lastVerifiedAt:new Date(now-1_000),
++      singleApp:{networkAttachments:[{networkId:healthy.networkId}]},
++    },{
++      id:siblingId,tenantId,gateId,singleAppId:"aaaaaaaa-bbbb-4ccc-8ddd-777777777777",
++      networkId:siblingNetworkId,macAddress:"02:11:22:33:44:66",
++      configurationRevision:1,status:"Provisioning",lastVerifiedAt:null,
++      singleApp:{networkAttachments:[{networkId:siblingNetworkId}]},
++    }])};
++    const response=await service.gateHeartbeat("Bearer "+gateToken,{
++      agentVersion:"gate-l2-v4",leaseNonce:"b".repeat(64),lanAttachmentProofs:[{
++        source:"gate-agent",attachmentId:healthy.id,tenantId,gateId,
++        singleAppId:healthy.singleAppId,configurationRevision:2,
++        macAddress:healthy.macAddress,observedAtMs:now-1_000,
++        handshakeAtMs:now-1_000,gatewayTunnelOwned:true,bridgeOwned:true,
++        macLearnedOnTunnel:true,
++      }],
++    });
++    // The Gate still gets no offline lease for an incomplete topology...
++    expect(response.authorizationLease?.grants).toEqual([]);
++    expect(response.authorizationLease?.retainExisting).toBeUndefined();
++    // ...but the healthy sibling keeps its own server-side authorization so a
++    // transient node-proof gap cannot demote it because of the stalled row.
++    const persisted=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
++      .data.observedL2Diagnostic.authorizationLease;
++    expect(persisted.grants).toEqual([{attachmentId:healthy.id,tenantId,gateId,
++      singleAppId:healthy.singleAppId,networkId:healthy.networkId,
++      macAddress:healthy.macAddress,configurationRevision:2}]);
++    expect(persisted.issuedAtMs).toBeGreaterThanOrEqual(now-5_000);
++    expect(persisted.grants.some((grant:{attachmentId:string})=>grant.attachmentId===siblingId))
++      .toBe(false);
++  });
+   it("round-trips an API v4 nonce-bound grant through the shipped Gate Python helper",async()=>{
+     const {service,prisma}=fixture();
+     const now=Date.now(),original=currentGate.remoteLanAttachments[0];
+ diff --git a/packages/resourceportal-api/src/networking/networking.service.ts b/packages/resourceportal-api/src/networking/networking.service.ts
+index 390229de..60b91f55 100644
+--- a/packages/resourceportal-api/src/networking/networking.service.ts
++++ b/packages/resourceportal-api/src/networking/networking.service.ts
+@@ -1188,9 +1188,18 @@ export class NetworkingService {
+       // A partial change, revocation or negative proof never opts in.
+       ...(complete || !previousStamp ? {} : {retainExisting:true as const}),
+     } : null;
+-    const authorizedLeaseStamp = authorizationLease && authorizationLease.grants.length ?
+-      { issuedAtMs:authorizationLease.issuedAtMs,
+-        grants:authorizationLease.grants } : previousStamp;
++    // Persist server-side authorization per attachment, not per Gate. Each
++    // grant already carries a fresh authenticated proof for one unchanged
++    // Active row, so a sibling stuck in Provisioning must not clear the
++    // healthy rows' deadline. The Gate response above still stays all-or-
++    // nothing: an incomplete topology gets only the 45s live scope, never an
++    // offline lease. This keeps one stalled attachment from demoting a
++    // healthy neighbour during an API/node-proof observation gap.
++    const grantedStamp = proposedLease && proposedLease.grants.length ?
++      { issuedAtMs: proposedLease.issuedAtMs,
++        grants: proposedLease.grants } : null;
++    const authorizedLeaseStamp = complete ?
++      (grantedStamp ?? previousStamp) : (previousStamp ?? grantedStamp);
+     const updated = await this.prisma.resourcePortalGate.update({
+       // CAS against revoke/retirement and config revision. A detach bumps
+       // configRevision in its transaction, so an in-flight heartbeat using
+ diff --git a/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.spec.ts b/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.spec.ts
+index 1346927d..d6b23cb9 100644
+--- a/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.spec.ts
++++ b/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.spec.ts
+@@ -200,6 +200,21 @@ describe("production LAN activation and revocation ingestion",()=>{
+     expect(await service.reconcileActivation()).toMatchObject({degraded:0,activated:0});
+     expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
+   });
++  it("reports a distinct safe category for a missing DHCP lease",async()=>{
++    const now=Date.now();
++    const {prisma,service}=make(now);
++    const short=nodeProof(now);short.leaseExpiresAtMs=now+5_000;
++    const lines=[
++      proofLog(proofTask,"PROOF",short),
++      proofLog(proofTask,"RECONCILE",{observedAtMs:now-1000,attachmentIds:[row.id]}),
++    ].join("\n");
++    vi.spyOn(service as unknown as {docker:(args:string[])=>string},"docker")
++      .mockImplementation(args=>args[1]==="ps"?
++        proofTask+" Running 3 seconds ago":lines);
++    expect(await service.reconcileActivation()).toMatchObject({activated:0});
++    expect(prisma.remoteLanAttachment.updateMany).toHaveBeenCalledWith(
++      expect.objectContaining({data:{lastError:"DHCP lease not observed or expired"}}));
++  });
+   it("demotes Active on missing app proof instead of retaining stale lease",async()=>{
+     const now=Date.now();
+     const {prisma,service}=make(now,"Active",false);
+ diff --git a/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.ts b/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.ts
+index d1be64e1..44590135 100644
+--- a/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.ts
++++ b/packages/resourceportal-api/src/networking/remote-lan-lifecycle.service.ts
+@@ -195,12 +195,30 @@ export class RemoteLanLifecycleService {
+           status:"Provisioning",
+         },proof,matchingGate[0],now);
+       }catch(error){
+-        // Only closed-set categories are persisted: never expose untrusted
+-        // Docker output, tenant identifiers, host paths, tokens or policy JSON.
+-        if(error instanceof Error && [
+-          "Gate L2 proof missing or ambiguous", "Node L2 proof missing or ambiguous",
+-          "Node attachment proof is not in the current cycle",
+-        ].includes(error.message)) reason=error.message;
++        // Only a closed set of stable categories is persisted: never expose
++        // untrusted Docker output, tenant identifiers, host paths, tokens or
++        // policy JSON. Distinct reasons keep a stalled DHCP or node proof
++        // diagnosable instead of collapsing into one generic message.
++        const safeReasons: Record<string,string> = {
++          "Gate L2 proof missing or ambiguous": "Gate L2 proof missing or ambiguous",
++          "Node L2 proof missing or ambiguous": "Node L2 proof missing or ambiguous",
++          "Node attachment proof is not in the current cycle":
++            "Node attachment proof is not in the current cycle",
++          "Stale, foreign or wrong-revision L2 observation":
++            "LAN proof is stale, foreign or from a different revision",
++          "L2 dataplane or independent observer is not ready":
++            "LAN dataplane or independent observer is not ready",
++          "Node address is not a usable host in the granted LAN":
++            "LAN address is not a usable host in the granted subnet",
++          "No fresh independently observed DHCP lease":
++            "DHCP lease not observed or expired",
++          "Static address or source-specific gateway policy not proven":
++            "Static address or gateway policy not proven",
++          "Attachment has no valid activation identity":
++            "LAN attachment activation identity is invalid",
++        };
++        const message = error instanceof Error ? error.message : "";
++        if (safeReasons[message]) reason = safeReasons[message];
+         else if(!nodeProofsReady)reason="Node reconciliation evidence unavailable";
+         else if(!gateFresh)reason="Gate L2 observation missing or stale";
+       }
+-- 
+2.47.3
+
