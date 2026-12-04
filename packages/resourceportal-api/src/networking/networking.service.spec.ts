@@ -887,6 +887,42 @@ describe("RP Gate LAN Attachments-only machine token policy", () => {
     expect(persisted.issuedAtMs).toBeGreaterThanOrEqual(now-5_000);
     expect(persisted.grants.some((grant:{attachmentId:string})=>grant.attachmentId===siblingId))
       .toBe(false);
+
+    // A later heartbeat during the ongoing node-proof observation gap issues
+    // no fresh grant because the healthy row's DB activation timestamp is now
+    // older than the proof age. It must keep its ORIGINAL server-side
+    // deadline instead of the whole stamp being erased because the sibling is
+    // still Provisioning.
+    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue({
+      ...gate, observedL2Diagnostic:{authorizationLease:persisted},
+    });
+    (prisma.remoteLanAttachment as any).findMany.mockResolvedValue([{
+      id:healthy.id,tenantId,gateId,singleAppId:healthy.singleAppId,
+      networkId:healthy.networkId,macAddress:healthy.macAddress,
+      configurationRevision:2,status:"Active",lastVerifiedAt:new Date(now-60_000),
+      singleApp:{networkAttachments:[{networkId:healthy.networkId}]},
+    },{
+      id:siblingId,tenantId,gateId,singleAppId:"aaaaaaaa-bbbb-4ccc-8ddd-777777777777",
+      networkId:siblingNetworkId,macAddress:"02:11:22:33:44:66",
+      configurationRevision:1,status:"Provisioning",lastVerifiedAt:null,
+      singleApp:{networkAttachments:[{networkId:siblingNetworkId}]},
+    }]);
+    const gap=await service.gateHeartbeat("Bearer "+gateToken,{
+      agentVersion:"gate-l2-v4",leaseNonce:"f".repeat(64),lanAttachmentProofs:[{
+        source:"gate-agent",attachmentId:healthy.id,tenantId,gateId,
+        singleAppId:healthy.singleAppId,configurationRevision:2,
+        macAddress:healthy.macAddress,observedAtMs:now-1_000,
+        handshakeAtMs:now-1_000,gatewayTunnelOwned:true,bridgeOwned:true,
+        macLearnedOnTunnel:true,
+      }],
+    });
+    expect(gap.authorizationLease?.grants).toEqual([]);
+    const afterGap=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
+      .data.observedL2Diagnostic.authorizationLease;
+    expect(afterGap).toEqual({issuedAtMs:persisted.issuedAtMs,grants:[{
+      attachmentId:healthy.id,tenantId,gateId,singleAppId:healthy.singleAppId,
+      networkId:healthy.networkId,macAddress:healthy.macAddress,
+      configurationRevision:2}]});
   });
   it("round-trips an API v4 nonce-bound grant through the shipped Gate Python helper",async()=>{
     const {service,prisma}=fixture();

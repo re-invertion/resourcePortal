@@ -1,4 +1,4 @@
-import { REMOTE_LAN_AUTHORIZATION_TTL_MS, issueRemoteLanAuthorizationLease, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
+import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
 import {REMOTE_LAN_PROOF_MAX_AGE_MS} from "./remote-lan-proof-age";
 import {
   BadRequestException,
@@ -1198,8 +1198,19 @@ export class NetworkingService {
     const grantedStamp = proposedLease && proposedLease.grants.length ?
       { issuedAtMs: proposedLease.issuedAtMs,
         grants: proposedLease.grants } : null;
+    // When this cycle issues no fresh grant (DB activation timestamp older
+    // than the proof age, or a Docker/node observation gap), carry each
+    // unchanged Active row's ORIGINAL deadline instead of dropping the whole
+    // stamp because the topology is incomplete.
+    const carriedStamp = !complete && dto.agentVersion === "gate-l2-v4" ?
+      carriedRemoteLanAuthorization({
+        gate: {gateId:gate.id,tenantId:gate.tenantId,
+          agentVersion:gate.agentVersion,revokedAt:gate.revokedAt,
+          observedL2Diagnostic:gate.observedL2Diagnostic},
+        candidates:desired.map(a=>({...a,attachmentId:a.id})),now,
+      }) : null;
     const authorizedLeaseStamp = complete ?
-      (grantedStamp ?? previousStamp) : (previousStamp ?? grantedStamp);
+      (grantedStamp ?? previousStamp) : (carriedStamp ?? grantedStamp);
     const updated = await this.prisma.resourcePortalGate.update({
       // CAS against revoke/retirement and config revision. A detach bumps
       // configRevision in its transaction, so an in-flight heartbeat using

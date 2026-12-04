@@ -254,7 +254,15 @@ still emitted only for the exact original full topology with a stale DB
 activation timestamp. Per-attachment persistence only affects local
 server-side lifecycle decisions (whether a healthy `Active` row may ride out
 an observation gap within its already issued deadline); it never creates a
-new privilege for a `Provisioning` or unproven row.
+new privilege for a `Provisioning` or unproven row. A healthy grant is
+preserved as long as that exact row is still `Active`, its
+revision/MAC/app/network are unchanged and its ORIGINAL 600-second deadline
+has not expired. This also covers a later heartbeat whose DB activation
+timestamp is already older than the 45-second proof bound: the stamp is
+carried forward with its original `issuedAtMs` instead of being erased. An
+observation/reconcile gap therefore never extends a deadline, but it no
+longer demotes a healthy neighbour just because a sibling is still
+`Provisioning`.
 
 Provisioning failures now map a closed set of activation-proof categories to
 stable tenant-safe reasons (`DHCP lease not observed or expired`,

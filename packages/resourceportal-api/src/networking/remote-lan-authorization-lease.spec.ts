@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  issueRemoteLanAuthorizationLease, remoteLanAuthorizationExpiry,
-  retainedRemoteLanAuthorization,
+  carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease,
+  remoteLanAuthorizationExpiry, retainedRemoteLanAuthorization,
   REMOTE_LAN_AUTHORIZATION_TTL_MS,
 } from "./remote-lan-authorization-lease";
 const now = 2_000_000_000_000;
@@ -104,6 +104,33 @@ describe("bounded offline continuation is independent from DHCP", () => {
     expect(retainedRemoteLanAuthorization({...base,gate:{...gate,
       observedL2Diagnostic:{authorizationLease:{issuedAtMs:now-601_000,
       grants:[grant]}}}})).toBeNull();
+  });
+  it("carries each unchanged Active grant across a gap even with a Provisioning sibling",()=>{
+    const issuedAt=now-100_000;
+    const gate={gateId,tenantId,agentVersion:"gate-l2-v4",revokedAt:null,
+      observedL2Diagnostic:{authorizationLease:{issuedAtMs:issuedAt,grants:[grant]}}};
+    const sibling={...candidate,attachmentId:"aaaaaaaa-bbbb-4ccc-8ddd-999999999999",
+      networkId:"aaaaaaaa-bbbb-4ccc-8ddd-888888888888",status:"Provisioning",
+      lastVerifiedAt:null};
+    // No proofs are needed: this is the server keeping an already issued,
+    // unexpired deadline for the exact unchanged Active row, not new privilege.
+    expect(carriedRemoteLanAuthorization({gate,candidates:[candidate,sibling],now}))
+      .toEqual({issuedAtMs:issuedAt,grants:[grant]});
+    // A changed row, another tenant or an expired/revoked stamp never carries.
+    for(const row of [
+      {...candidate,configurationRevision:3},
+      {...candidate,macAddress:"02:ff:ff:ff:ff:ff"},
+      {...candidate,networkId:"other"},
+      {...candidate,singleAppId:"other"},
+      {...candidate,status:"Provisioning"},
+    ]) expect(carriedRemoteLanAuthorization({gate,candidates:[row],now})).toBeNull();
+    expect(carriedRemoteLanAuthorization({gate:{...gate,revokedAt:new Date()},
+      candidates:[candidate],now})).toBeNull();
+    expect(carriedRemoteLanAuthorization({gate:{...gate,agentVersion:"gate-l2-v3"},
+      candidates:[candidate],now})).toBeNull();
+    expect(carriedRemoteLanAuthorization({gate:{...gate,observedL2Diagnostic:{
+      authorizationLease:{issuedAtMs:now-601_000,grants:[grant]}}},
+      candidates:[candidate],now})).toBeNull();
   });
   it("anchors Swarm continuation to a real persisted server decision, never a newer heartbeat",()=>{
     const gate = {gateId, tenantId, agentVersion:"gate-l2-v4",

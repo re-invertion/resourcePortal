@@ -146,6 +146,72 @@ export function retainedRemoteLanAuthorization(input: {
     grants:grants.sort((a,b)=>a.attachmentId.localeCompare(b.attachmentId))};
 }
 
+/**
+ * Persist server-side authorization per attachment even when no fresh grant is
+ * issued this cycle. A stored grant is carried only for the exact unchanged,
+ * still `Active` row it was issued to, and only with its ORIGINAL deadline: an
+ * observation/reconcile gap never creates new privilege or extends a lease.
+ * This is what keeps one stalled `Provisioning` sibling (or a Docker/node-proof
+ * outage) from erasing a healthy neighbour's authorization. It deliberately
+ * does not require the full topology to be Active; the Gate response still
+ * stays all-or-nothing and is computed separately.
+ */
+export function carriedRemoteLanAuthorization(input: {
+  gate: {
+    gateId: string; tenantId: string; agentVersion?: string | null;
+    revokedAt?: Date | null; observedL2Diagnostic?: unknown;
+  };
+  candidates: readonly LeaseCandidate[];
+  now?: number;
+}): PersistedRemoteLanAuthorization | null {
+  const now = input.now ?? Date.now();
+  const { gate, candidates } = input;
+  if (gate.agentVersion !== "gate-l2-v4" || gate.revokedAt ||
+      candidates.length < 1 || candidates.length > 64) return null;
+  const original = gate.observedL2Diagnostic;
+  if (!original || typeof original !== "object" || Array.isArray(original))
+    return null;
+  const old = (original as Record<string, unknown>).authorizationLease;
+  if (!old || typeof old !== "object" || Array.isArray(old)) return null;
+  const stamp = old as { issuedAtMs?: unknown; grants?: unknown };
+  if (typeof stamp.issuedAtMs !== "number" ||
+      !Number.isSafeInteger(stamp.issuedAtMs) ||
+      stamp.issuedAtMs > now + 5_000 ||
+      now >= stamp.issuedAtMs + REMOTE_LAN_AUTHORIZATION_TTL_MS ||
+      !Array.isArray(stamp.grants) || stamp.grants.length > 64) return null;
+  const stored = new Map<string, RemoteLanAuthorizationGrant>();
+  for (const raw of stamp.grants) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const item = raw as Partial<RemoteLanAuthorizationGrant>;
+    if (typeof item.attachmentId !== "string" || stored.has(item.attachmentId))
+      return null;
+    stored.set(item.attachmentId, item as RemoteLanAuthorizationGrant);
+  }
+  const out: RemoteLanAuthorizationGrant[] = [];
+  for (const candidate of candidates) {
+    if (candidate.status !== "Active") continue;
+    const item = stored.get(candidate.attachmentId);
+    if (!item || item.tenantId !== candidate.tenantId ||
+        item.gateId !== candidate.gateId ||
+        item.singleAppId !== candidate.singleAppId ||
+        item.networkId !== candidate.networkId ||
+        item.configurationRevision !== candidate.configurationRevision ||
+        typeof item.macAddress !== "string" ||
+        item.macAddress.toLowerCase() !== candidate.macAddress.toLowerCase())
+      continue;
+    out.push({
+      attachmentId: candidate.attachmentId, tenantId: candidate.tenantId,
+      gateId: candidate.gateId, singleAppId: candidate.singleAppId,
+      networkId: candidate.networkId, macAddress: candidate.macAddress,
+      configurationRevision: candidate.configurationRevision,
+    });
+  }
+  return out.length ? {
+    issuedAtMs: stamp.issuedAtMs,
+    grants: out.sort((a, b) => a.attachmentId.localeCompare(b.attachmentId)),
+  } : null;
+}
+
 /** The worker must never derive a new deadline from updated heartbeat time.
  * Only a successful server-issued grant persisted in the Gate's private DB
  * diagnostic field creates an offline authorization; the exact revision,
