@@ -1188,9 +1188,18 @@ export class NetworkingService {
       // A partial change, revocation or negative proof never opts in.
       ...(complete || !previousStamp ? {} : {retainExisting:true as const}),
     } : null;
-    const authorizedLeaseStamp = authorizationLease && authorizationLease.grants.length ?
-      { issuedAtMs:authorizationLease.issuedAtMs,
-        grants:authorizationLease.grants } : previousStamp;
+    // Persist server-side authorization per attachment, not per Gate. Each
+    // grant already carries a fresh authenticated proof for one unchanged
+    // Active row, so a sibling stuck in Provisioning must not clear the
+    // healthy rows' deadline. The Gate response above still stays all-or-
+    // nothing: an incomplete topology gets only the 45s live scope, never an
+    // offline lease. This keeps one stalled attachment from demoting a
+    // healthy neighbour during an API/node-proof observation gap.
+    const grantedStamp = proposedLease && proposedLease.grants.length ?
+      { issuedAtMs: proposedLease.issuedAtMs,
+        grants: proposedLease.grants } : null;
+    const authorizedLeaseStamp = complete ?
+      (grantedStamp ?? previousStamp) : (previousStamp ?? grantedStamp);
     const updated = await this.prisma.resourcePortalGate.update({
       // CAS against revoke/retirement and config revision. A detach bumps
       // configRevision in its transaction, so an in-flight heartbeat using

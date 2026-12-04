@@ -846,6 +846,48 @@ describe("RP Gate LAN Attachments-only machine token policy", () => {
       .data.observedL2Diagnostic;
     expect(diagnostics).not.toHaveProperty("authorizationLease");
   });
+  it("keeps a healthy grant authorized when a sibling is stuck in Provisioning",async()=>{
+    const {service,prisma}=fixture();
+    const now=Date.now(), healthy=currentGate.remoteLanAttachments[0];
+    const siblingId="aaaaaaaa-bbbb-4ccc-8ddd-999999999999";
+    const siblingNetworkId="aaaaaaaa-bbbb-4ccc-8ddd-888888888888";
+    const gate={...currentGate,agentVersion:"gate-l2-v4"};
+    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue(gate);
+    (prisma.resourcePortalGate.update as any).mockResolvedValue(gate);
+    (prisma.remoteLanAttachment as any)={findMany:vi.fn().mockResolvedValue([{
+      id:healthy.id,tenantId,gateId,singleAppId:healthy.singleAppId,
+      networkId:healthy.networkId,macAddress:healthy.macAddress,
+      configurationRevision:2,status:"Active",lastVerifiedAt:new Date(now-1_000),
+      singleApp:{networkAttachments:[{networkId:healthy.networkId}]},
+    },{
+      id:siblingId,tenantId,gateId,singleAppId:"aaaaaaaa-bbbb-4ccc-8ddd-777777777777",
+      networkId:siblingNetworkId,macAddress:"02:11:22:33:44:66",
+      configurationRevision:1,status:"Provisioning",lastVerifiedAt:null,
+      singleApp:{networkAttachments:[{networkId:siblingNetworkId}]},
+    }])};
+    const response=await service.gateHeartbeat("Bearer "+gateToken,{
+      agentVersion:"gate-l2-v4",leaseNonce:"b".repeat(64),lanAttachmentProofs:[{
+        source:"gate-agent",attachmentId:healthy.id,tenantId,gateId,
+        singleAppId:healthy.singleAppId,configurationRevision:2,
+        macAddress:healthy.macAddress,observedAtMs:now-1_000,
+        handshakeAtMs:now-1_000,gatewayTunnelOwned:true,bridgeOwned:true,
+        macLearnedOnTunnel:true,
+      }],
+    });
+    // The Gate still gets no offline lease for an incomplete topology...
+    expect(response.authorizationLease?.grants).toEqual([]);
+    expect(response.authorizationLease?.retainExisting).toBeUndefined();
+    // ...but the healthy sibling keeps its own server-side authorization so a
+    // transient node-proof gap cannot demote it because of the stalled row.
+    const persisted=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
+      .data.observedL2Diagnostic.authorizationLease;
+    expect(persisted.grants).toEqual([{attachmentId:healthy.id,tenantId,gateId,
+      singleAppId:healthy.singleAppId,networkId:healthy.networkId,
+      macAddress:healthy.macAddress,configurationRevision:2}]);
+    expect(persisted.issuedAtMs).toBeGreaterThanOrEqual(now-5_000);
+    expect(persisted.grants.some((grant:{attachmentId:string})=>grant.attachmentId===siblingId))
+      .toBe(false);
+  });
   it("round-trips an API v4 nonce-bound grant through the shipped Gate Python helper",async()=>{
     const {service,prisma}=fixture();
     const now=Date.now(),original=currentGate.remoteLanAttachments[0];

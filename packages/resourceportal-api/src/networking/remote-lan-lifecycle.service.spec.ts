@@ -200,6 +200,21 @@ describe("production LAN activation and revocation ingestion",()=>{
     expect(await service.reconcileActivation()).toMatchObject({degraded:0,activated:0});
     expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
   });
+  it("reports a distinct safe category for a missing DHCP lease",async()=>{
+    const now=Date.now();
+    const {prisma,service}=make(now);
+    const short=nodeProof(now);short.leaseExpiresAtMs=now+5_000;
+    const lines=[
+      proofLog(proofTask,"PROOF",short),
+      proofLog(proofTask,"RECONCILE",{observedAtMs:now-1000,attachmentIds:[row.id]}),
+    ].join("\n");
+    vi.spyOn(service as unknown as {docker:(args:string[])=>string},"docker")
+      .mockImplementation(args=>args[1]==="ps"?
+        proofTask+" Running 3 seconds ago":lines);
+    expect(await service.reconcileActivation()).toMatchObject({activated:0});
+    expect(prisma.remoteLanAttachment.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({data:{lastError:"DHCP lease not observed or expired"}}));
+  });
   it("demotes Active on missing app proof instead of retaining stale lease",async()=>{
     const now=Date.now();
     const {prisma,service}=make(now,"Active",false);
