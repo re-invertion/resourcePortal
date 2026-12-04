@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease,
-  remoteLanAuthorizationExpiry, retainedRemoteLanAuthorization,
-  REMOTE_LAN_AUTHORIZATION_TTL_MS,
+  mergedRemoteLanAuthorization, remoteLanAuthorizationExpiry,
+  retainedRemoteLanAuthorization, REMOTE_LAN_AUTHORIZATION_TTL_MS,
 } from "./remote-lan-authorization-lease";
 const now = 2_000_000_000_000;
 const gateId = "aaaaaaaa-bbbb-4ccc-8ddd-bbbbbbbbbbbb";
@@ -115,7 +115,8 @@ describe("bounded offline continuation is independent from DHCP", () => {
     // No proofs are needed: this is the server keeping an already issued,
     // unexpired deadline for the exact unchanged Active row, not new privilege.
     expect(carriedRemoteLanAuthorization({gate,candidates:[candidate,sibling],now}))
-      .toEqual({issuedAtMs:issuedAt,grants:[grant]});
+      .toEqual({issuedAtMs:issuedAt,grants:[{...grant,
+        expiresAtMs:issuedAt+REMOTE_LAN_AUTHORIZATION_TTL_MS}]});
     // A changed row, another tenant or an expired/revoked stamp never carries.
     for(const row of [
       {...candidate,configurationRevision:3},
@@ -131,6 +132,51 @@ describe("bounded offline continuation is independent from DHCP", () => {
     expect(carriedRemoteLanAuthorization({gate:{...gate,observedL2Diagnostic:{
       authorizationLease:{issuedAtMs:now-601_000,grants:[grant]}}},
       candidates:[candidate],now})).toBeNull();
+  });
+  it("merges fresh grants with carried per-attachment deadlines",()=>{
+    const oldIssued=now-100_000;
+    const gate={gateId,tenantId,agentVersion:"gate-l2-v4",revokedAt:null,
+      observedL2Diagnostic:{authorizationLease:{issuedAtMs:oldIssued,
+        grants:[grant]}}};
+    const freshGrant={...grant,attachmentId:"aaaaaaaa-bbbb-4ccc-8ddd-999999999999",
+      singleAppId:"aaaaaaaa-bbbb-4ccc-8ddd-888888888888",
+      networkId:"aaaaaaaa-bbbb-4ccc-8ddd-777777777777",
+      macAddress:"02:11:22:33:44:66",configurationRevision:1};
+    const carried=carriedRemoteLanAuthorization({gate,candidates:[candidate],now});
+    const merged=mergedRemoteLanAuthorization({carried,
+      fresh:{issuedAtMs:now,grants:[freshGrant]},now});
+    expect(merged).toEqual({issuedAtMs:now,grants:[
+      {...freshGrant,expiresAtMs:now+REMOTE_LAN_AUTHORIZATION_TTL_MS},
+      {...grant,expiresAtMs:oldIssued+REMOTE_LAN_AUTHORIZATION_TTL_MS},
+    ]});
+    // Each attachment keeps its own enforced deadline after persistence.
+    const persisted={gateId,tenantId,agentVersion:"gate-l2-v4",revokedAt:null,
+      observedL2Diagnostic:{authorizationLease:merged}};
+    expect(remoteLanAuthorizationExpiry(persisted,grant,now+1_000))
+      .toBe(oldIssued+REMOTE_LAN_AUTHORIZATION_TTL_MS);
+    expect(remoteLanAuthorizationExpiry(persisted,freshGrant,now+1_000))
+      .toBe(now+REMOTE_LAN_AUTHORIZATION_TTL_MS);
+    expect(remoteLanAuthorizationExpiry(persisted,grant,
+      oldIssued+REMOTE_LAN_AUTHORIZATION_TTL_MS)).toBeNull();
+    expect(remoteLanAuthorizationExpiry(persisted,freshGrant,
+      oldIssued+REMOTE_LAN_AUTHORIZATION_TTL_MS))
+      .toBe(now+REMOTE_LAN_AUTHORIZATION_TTL_MS);
+    // Malformed or over-TTL per-attachment deadlines fail closed.
+    expect(remoteLanAuthorizationExpiry({...persisted,observedL2Diagnostic:{
+      authorizationLease:{issuedAtMs:now,grants:[{...freshGrant,
+        expiresAtMs:now+REMOTE_LAN_AUTHORIZATION_TTL_MS+1}]}}},
+      freshGrant,now)).toBeNull();
+    expect(carriedRemoteLanAuthorization({gate:{...gate,observedL2Diagnostic:{
+      authorizationLease:{issuedAtMs:oldIssued,grants:[{...grant,
+        expiresAtMs:oldIssued+REMOTE_LAN_AUTHORIZATION_TTL_MS+1}]}}},
+      candidates:[candidate],now})).toBeNull();
+    // Fresh wins for the same attachment and an already expired carried row
+    // is not revived by a union.
+    expect(mergedRemoteLanAuthorization({carried,
+      fresh:{issuedAtMs:now,grants:[{...grant,configurationRevision:2}]},now})
+      ?.grants).toEqual([{...grant,expiresAtMs:now+REMOTE_LAN_AUTHORIZATION_TTL_MS}]);
+    expect(mergedRemoteLanAuthorization({carried,fresh:null,
+      now:oldIssued+REMOTE_LAN_AUTHORIZATION_TTL_MS})).toBeNull();
   });
   it("anchors Swarm continuation to a real persisted server decision, never a newer heartbeat",()=>{
     const gate = {gateId, tenantId, agentVersion:"gate-l2-v4",

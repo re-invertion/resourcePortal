@@ -264,6 +264,15 @@ observation/reconcile gap therefore never extends a deadline, but it no
 longer demotes a healthy neighbour just because a sibling is still
 `Provisioning`.
 
+A single cycle can mix both cases: attachment A is carried from an earlier
+stamp while attachment B currently has a fresh proof. Persisting either whole
+stamp would drop B's new grant or shorten/erase A's healthy deadline, so the
+two are unioned **per attachment** and each grant stores its own absolute
+`expiresAtMs`. `remoteLanAuthorizationExpiry` enforces that per-grant deadline
+(missing means the legacy stamp-wide TTL; malformed or over-TTL values fail
+closed), so fresh grants win for the same attachment while carried rows keep
+their original, shorter deadline.
+
 Provisioning failures now map a closed set of activation-proof categories to
 stable tenant-safe reasons (`DHCP lease not observed or expired`,
 `LAN proof is stale, foreign or from a different revision`,

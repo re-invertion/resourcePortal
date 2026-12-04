@@ -1,4 +1,4 @@
-import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
+import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, mergedRemoteLanAuthorization, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
 import {REMOTE_LAN_PROOF_MAX_AGE_MS} from "./remote-lan-proof-age";
 import {
   BadRequestException,
@@ -1209,8 +1209,12 @@ export class NetworkingService {
           observedL2Diagnostic:gate.observedL2Diagnostic},
         candidates:desired.map(a=>({...a,attachmentId:a.id})),now,
       }) : null;
+    // Merge per attachment: a fresh grant for B must survive while an older
+    // but still unexpired carried deadline for A rides out the same gap.
     const authorizedLeaseStamp = complete ?
-      (grantedStamp ?? previousStamp) : (carriedStamp ?? grantedStamp);
+      (grantedStamp ?? previousStamp) : mergedRemoteLanAuthorization({
+        carried: carriedStamp, fresh: grantedStamp, now,
+      });
     const updated = await this.prisma.resourcePortalGate.update({
       // CAS against revoke/retirement and config revision. A detach bumps
       // configRevision in its transaction, so an in-flight heartbeat using

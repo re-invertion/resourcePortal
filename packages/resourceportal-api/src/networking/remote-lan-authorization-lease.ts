@@ -13,6 +13,10 @@ export type RemoteLanAuthorizationGrant = {
   networkId: string;
   macAddress: string;
   configurationRevision: number;
+  /** Absolute per-attachment deadline. Only set on a persisted stamp so a
+   * mixed fresh/carried union can carry each row's own deadline. Never
+   * emitted to the Gate and never later than its source stamp's TTL. */
+  expiresAtMs?: number;
 };
 export type RemoteLanAuthorizationLease = {
   protocol: 1;
@@ -41,6 +45,19 @@ export type LeaseCandidate = RemoteLanAuthorizationGrant & {
   status: string;
   lastVerifiedAt: Date | null;
 };
+/** A persisted grant may carry its own absolute deadline so a union of fresh
+ * and carried grants keeps each row's deadline. Missing means the legacy
+ * stamp-wide TTL; a malformed or over-TTL value fails closed (null). */
+function attachmentDeadline(
+  item: Partial<RemoteLanAuthorizationGrant> | undefined, issuedAtMs: number,
+): number | null {
+  if (!item || item.expiresAtMs === undefined)
+    return issuedAtMs + REMOTE_LAN_AUTHORIZATION_TTL_MS;
+  const value = item.expiresAtMs;
+  return typeof value === "number" && Number.isSafeInteger(value) &&
+    value > 0 && value <= issuedAtMs + REMOTE_LAN_AUTHORIZATION_TTL_MS ?
+    value : null;
+}
 /**
  * A prior successful authenticated Gate/Node activation and this heartbeat's
  * authenticated local L2 observation are both mandatory. New attachments,
@@ -122,6 +139,14 @@ export function retainedRemoteLanAuthorization(input: {
   if (byId.size !== candidates.length ||
       new Set(candidates.map(item=>item.attachmentId)).size !== candidates.length)
     return null;
+  const storedById = new Map<string, Partial<RemoteLanAuthorizationGrant>>();
+  for (const raw of stamp.grants) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const item = raw as Partial<RemoteLanAuthorizationGrant>;
+    if (typeof item.attachmentId !== "string" || storedById.has(item.attachmentId))
+      return null;
+    storedById.set(item.attachmentId, item);
+  }
   const grants: RemoteLanAuthorizationGrant[] = [];
   for(const candidate of candidates) {
     const proof = byId.get(candidate.attachmentId);
@@ -133,11 +158,15 @@ export function retainedRemoteLanAuthorization(input: {
         proof.macAddress.toLowerCase() !== candidate.macAddress.toLowerCase() ||
         !proof.gatewayTunnelOwned || !proof.bridgeOwned ||
         !proof.macLearnedOnTunnel) return null;
+    const old = storedById.get(candidate.attachmentId);
+    const deadline = attachmentDeadline(old, stamp.issuedAtMs);
+    if (old?.expiresAtMs !== undefined && deadline === null) return null;
     const grant:RemoteLanAuthorizationGrant = {
       attachmentId:candidate.attachmentId,tenantId:candidate.tenantId,
       gateId:candidate.gateId,singleAppId:candidate.singleAppId,
       networkId:candidate.networkId,macAddress:candidate.macAddress,
       configurationRevision:candidate.configurationRevision,
+      ...(old?.expiresAtMs === undefined ? {} : {expiresAtMs:deadline!}),
     };
     if (remoteLanAuthorizationExpiry(gate,grant,now) === null) return null;
     grants.push(grant);
@@ -199,17 +228,53 @@ export function carriedRemoteLanAuthorization(input: {
         typeof item.macAddress !== "string" ||
         item.macAddress.toLowerCase() !== candidate.macAddress.toLowerCase())
       continue;
+    const deadline = attachmentDeadline(item, stamp.issuedAtMs);
+    if (deadline === null) return null;
+    if (deadline <= now) continue;
     out.push({
       attachmentId: candidate.attachmentId, tenantId: candidate.tenantId,
       gateId: candidate.gateId, singleAppId: candidate.singleAppId,
       networkId: candidate.networkId, macAddress: candidate.macAddress,
       configurationRevision: candidate.configurationRevision,
+      expiresAtMs: deadline,
     });
   }
   return out.length ? {
     issuedAtMs: stamp.issuedAtMs,
     grants: out.sort((a, b) => a.attachmentId.localeCompare(b.attachmentId)),
   } : null;
+}
+
+/**
+ * A cycle can simultaneously have fresh grants for some attachments (whose
+ * proof is still current) and carried deadlines for others (whose proof is
+ * not current this cycle). Selecting one whole stamp would either drop the
+ * fresh attachment's new grant or shorten/erase a healthy carried deadline.
+ * Union per attachment instead: fresh grants win for the same attachment and
+ * every grant keeps its own absolute deadline.
+ */
+export function mergedRemoteLanAuthorization(input: {
+  carried: PersistedRemoteLanAuthorization | null;
+  fresh?: PersistedRemoteLanAuthorization | null;
+  now?: number;
+}): PersistedRemoteLanAuthorization | null {
+  const now = input.now ?? Date.now();
+  const freshAt = input.fresh?.issuedAtMs;
+  const grants = new Map<string, RemoteLanAuthorizationGrant>();
+  for (const grant of input.carried?.grants ?? []) {
+    const deadline = grant.expiresAtMs ??
+      input.carried!.issuedAtMs + REMOTE_LAN_AUTHORIZATION_TTL_MS;
+    if (deadline > now) grants.set(grant.attachmentId, { ...grant, expiresAtMs: deadline });
+  }
+  for (const grant of input.fresh?.grants ?? []) {
+    const deadline = freshAt! + REMOTE_LAN_AUTHORIZATION_TTL_MS;
+    grants.set(grant.attachmentId, { ...grant, expiresAtMs: deadline });
+  }
+  if (!grants.size) return null;
+  return {
+    issuedAtMs: freshAt ?? input.carried!.issuedAtMs,
+    grants: [...grants.values()].sort((a, b) => a.attachmentId.localeCompare(b.attachmentId)),
+  };
 }
 
 /** The worker must never derive a new deadline from updated heartbeat time.
@@ -249,6 +314,8 @@ export function remoteLanAuthorizationExpiry(input: {
       typeof item.macAddress === "string" &&
       item.macAddress.toLowerCase() === attachment.macAddress.toLowerCase();
   });
-  return matches.length === 1 ?
-    issuedAtMs + REMOTE_LAN_AUTHORIZATION_TTL_MS : null;
+  if (matches.length !== 1) return null;
+  const deadline = attachmentDeadline(
+    matches[0] as Partial<RemoteLanAuthorizationGrant>, issuedAtMs);
+  return deadline !== null && now < deadline ? deadline : null;
 }
