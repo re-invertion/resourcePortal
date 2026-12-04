@@ -45,8 +45,8 @@ const commands: Command[] = [
   command("tenant", "quota", "<tenantId>", "Show tenant quota.", (p, c) =>
     c.tenants.quota(arg(p, 0, "tenantId")),
   ),
-  command("tenant", "quota-update", "<tenantId> [quota flags]", "Update tenant quota.", (p, c) =>
-    c.tenants.updateQuota(arg(p, 0, "tenantId"), bodyFromFlags(p.flags, [], ["cpu", "memoryBytes", "gpu", "storageBytes", "maxSingleApps", "maxVolumes"])),
+  command("tenant", "quota-update", "<tenantId> [quota flags]", "Update tenant quota. Use --cpu-unlimited true to disable aggregate CPU enforcement.", (p, c) =>
+    c.tenants.updateQuota(arg(p, 0, "tenantId"), bodyFromFlags(p.flags, [], ["cpu", "cpuUnlimited", "memoryBytes", "gpu", "storageBytes", "maxSingleApps", "maxVolumes"])),
   ),
   command("tenant", "auth-policy", "<tenantId>", "Show tenant auth policy.", (p, c) =>
     c.tenants.authPolicy(arg(p, 0, "tenantId")),

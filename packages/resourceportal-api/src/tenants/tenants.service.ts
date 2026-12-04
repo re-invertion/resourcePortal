@@ -31,6 +31,7 @@ import { validatedTenantLogo } from "./tenant-logo";
 import { UpdateTenantBrandingDto } from "./dto/update-tenant-branding.dto";
 import { UpdateTenantAuthPolicyDto } from "./dto/update-tenant-auth-policy.dto";
 import { UpdateTenantGroupDto } from "./dto/update-tenant-group.dto";
+import { lockTenantQuota } from "./quota-concurrency";
 import {
   mapBillingAccount,
   mapBillingTransaction,
@@ -420,6 +421,24 @@ export class TenantsService {
     return quota ? mapQuota(quota) : null;
   }
 
+  async getPlatformQuota(tenantId: string) {
+    const quota = await this.getQuota(tenantId);
+    if (!quota) {
+      return null;
+    }
+
+    const apps = await this.prisma.singleApp.findMany({
+      where: { pendingDeletion: false, appGroup: { tenantId } },
+      select: { cpu: true, desiredReplicas: true },
+    });
+    const cpuAllocated = apps.reduce(
+      (total, app) => total + Number(app.cpu) * app.desiredReplicas,
+      0,
+    );
+
+    return { ...quota, cpuAllocated: Number(cpuAllocated.toFixed(4)) };
+  }
+
   async updateQuota(
     tenantId: string,
     dto: UpdateQuotaDto,
@@ -435,6 +454,9 @@ export class TenantsService {
     }
 
     const quota = await this.prisma.$transaction(async (tx) => {
+      // Serialize quota changes with workload admission so a re-enabled finite
+      // limit and a concurrent CPU allocation cannot both commit unnoticed.
+      await lockTenantQuota(tx, tenantId);
       // Share global GPU reservation lock: quota cannot shrink below usage.
       if (dto.gpu !== undefined) {
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
@@ -449,17 +471,21 @@ export class TenantsService {
         where: { tenantId },
         create: {
           tenantId,
-          cpu: dto.cpu!,
-          memoryBytes: BigInt(dto.memoryBytes!),
-          gpu: dto.gpu!,
-          storageBytes: BigInt(dto.storageBytes!),
-          maxSingleApps: dto.maxSingleApps!,
-          maxVolumes: dto.maxVolumes!,
+          cpu: dto.cpu ?? Number(existing?.cpu ?? 0),
+          cpuUnlimited: dto.cpuUnlimited ?? false,
+          memoryBytes: BigInt(dto.memoryBytes ?? existing?.memoryBytes ?? 0),
+          gpu: dto.gpu ?? existing?.gpu ?? 0,
+          storageBytes: BigInt(dto.storageBytes ?? existing?.storageBytes ?? 0),
+          maxSingleApps: dto.maxSingleApps ?? existing?.maxSingleApps ?? 0,
+          maxVolumes: dto.maxVolumes ?? existing?.maxVolumes ?? 0,
           createdBy: actor.id,
           updatedBy: actor.id,
         },
         update: {
           cpu: dto.cpu,
+          // Omitted flag must stay untouched so a partial quota edit cannot
+          // race a concurrent platform-admin enforcement toggle.
+          cpuUnlimited: dto.cpuUnlimited,
           memoryBytes:
             dto.memoryBytes === undefined ? undefined : BigInt(dto.memoryBytes),
           gpu: dto.gpu,
@@ -486,6 +512,7 @@ export class TenantsService {
             previousQuota: existing
               ? {
                   cpu: existing.cpu.toString(),
+                  cpuUnlimited: existing.cpuUnlimited ?? false,
                   memoryBytes: existing.memoryBytes.toString(),
                   gpu: existing.gpu,
                   storageBytes: existing.storageBytes.toString(),

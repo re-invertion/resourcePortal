@@ -63,6 +63,40 @@ describe("SingleApp quota drift admission (#370)", () => {
     }, appId)).rejects.toBeInstanceOf(ForbiddenException);
   });
 
+  it("allows CPU growth beyond the finite limit when aggregate CPU enforcement is disabled", async () => {
+    const { tx, existing, check } = quotaFixture();
+    tx.quota.findUnique.mockResolvedValue({
+      cpu: 16, cpuUnlimited: true, memoryBytes: 60n * BigInt(GiB), gpu: 1, maxSingleApps: 100,
+    });
+    await expect(check(tx, tenantId, {
+      ...existing[0], cpu: 18,
+    }, appId)).resolves.toBeUndefined();
+  });
+
+  it("after re-enabling a limit below allocation blocks CPU increases but not reductions", async () => {
+    const { tx, existing, check } = quotaFixture();
+    tx.quota.findUnique.mockResolvedValue({
+      cpu: 2, cpuUnlimited: false, memoryBytes: 60n * BigInt(GiB), gpu: 1, maxSingleApps: 100,
+    });
+    await expect(check(tx, tenantId, existing[0], appId)).resolves.toBeUndefined();
+    await expect(check(tx, tenantId, {
+      ...existing[0], cpu: 3,
+    }, appId)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it("still rejects memory and GPU growth when CPU enforcement is disabled", async () => {
+    const { tx, existing, check } = quotaFixture();
+    tx.quota.findUnique.mockResolvedValue({
+      cpu: 16, cpuUnlimited: true, memoryBytes: 60n * BigInt(GiB), gpu: 1, maxSingleApps: 100,
+    });
+    await expect(check(tx, tenantId, {
+      ...existing[0], memoryBytes: 4 * GiB,
+    }, appId)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(check(tx, tenantId, {
+      ...existing[0], gpu: 2,
+    }, appId)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
   it("blocks updates when the previous reservation baseline disappeared", async () => {
     const { tx, existing, check } = quotaFixture();
     await expect(check(tx, tenantId, existing[0], "unknown-id")).rejects.toThrow(

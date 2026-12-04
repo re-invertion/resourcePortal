@@ -2642,7 +2642,9 @@ export class AppGroupsService {
     };
 
     const violations = [
-      this.quotaViolation("cpu", requested.cpu, Number(quota.cpu)),
+      quota.cpuUnlimited
+        ? undefined
+        : this.quotaViolation("cpu", requested.cpu, Number(quota.cpu)),
       this.quotaViolation(
         "memory",
         requested.memoryBytes,

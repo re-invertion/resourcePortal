@@ -138,12 +138,14 @@ export function TenantBilling({tenantId}:{tenantId:string}) {
   const state=text(billing.data?.billingState,text(billing.data?.state,"Unknown"));
   const showQuota = (value: unknown, unit = "") => quota.loading ? "Loading…" : quota.error ? "Unavailable" : quotaDisplay(value, unit);
   const showQuotaBytes = (value: unknown) => quota.loading ? "Loading…" : quota.error ? "Unavailable" : quotaBytesDisplay(value);
+  const cpuUnlimited = quota.data?.cpuUnlimited === true;
+  const showCpuQuota = () => quota.loading ? "Loading…" : quota.error ? "Unavailable" : cpuUnlimited ? "Unlimited" : quotaDisplay(quota.data?.cpu, "cores");
 
   return <main>
     <PageHeader eyebrow="Tenant finance" title="Billing" description="Balance, quota and usage over time."/>
     <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
       <BillingMetricCard icon={<BillingIcon/>} label="Balance" value={billing.loading ? "Loading…" : billing.error ? "Unavailable" : <span title={`${formatPlnAmount(billing.data?.balancePln)} PLN`}>{formatPlnAmount(billing.data?.balancePln)} PLN</span>} detail={billing.error ? "Account data unavailable — not a zero balance" : billing.loading ? "Loading credits…" : <span title={`${formatCreditAmount(billing.data?.balanceCredits ?? billing.data?.balance)} credits`}>{formatCreditAmount(billing.data?.balanceCredits ?? billing.data?.balance)} credits</span>} badge={!billing.error && !billing.loading ? <StatusBadge tone={statusTone(state)}>{state}</StatusBadge> : undefined}/>
-      <BillingMetricCard icon={<CpuIcon/>} label="CPU quota" value={showQuota(quota.data?.cpu, "cores")} detail="CPU limit"/>
+      <BillingMetricCard icon={<CpuIcon/>} label="CPU quota" value={showCpuQuota()} detail={cpuUnlimited ? "No tenant CPU cap; per-workload CPU limits still apply" : "CPU limit"}/>
       <BillingMetricCard icon={<MemoryIcon/>} label="Memory quota" value={showQuotaBytes(quota.data?.memoryBytes)} detail="memory limit"/>
       <BillingMetricCard icon={<VolumeIcon/>} label="Storage quota" value={showQuotaBytes(quota.data?.storageBytes)} detail="storage limit"/>
     </div>
@@ -151,10 +153,10 @@ export function TenantBilling({tenantId}:{tenantId:string}) {
     <div className="mt-6 grid gap-6 xl:grid-cols-[1fr_.8fr]">
       <Card className="p-5">
         <h2 className="font-semibold">Quota</h2>
-        <p className="mt-1 text-sm text-[#5B6678]">Allocated by Platform Admin. Quotas are read-only for tenant members; contact your platform administrator to request changes. Memory and storage limits are displayed in GiB. Not configured means no quota was assigned; 0 (no capacity) means an enforced zero limit, not unlimited access.</p>
+        <p className="mt-1 text-sm text-[#5B6678]">Allocated by Platform Admin. Quotas are read-only for tenant members; contact your platform administrator to request changes. Memory and storage limits are displayed in GiB. Not configured means no quota was assigned; 0 (no capacity) means an enforced zero limit, not unlimited access. Unlimited CPU disables only the aggregate tenant CPU allocation limit; per-workload CPU limits and physical capacity still apply.</p>
         <dl className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {([
-            ["CPU cores", showQuota(quota.data?.cpu, "cores")],
+            ["CPU cores", showCpuQuota()],
             ["Memory", showQuotaBytes(quota.data?.memoryBytes)],
             ["GPU", showQuota(quota.data?.gpu)],
             ["Storage", showQuotaBytes(quota.data?.storageBytes)],

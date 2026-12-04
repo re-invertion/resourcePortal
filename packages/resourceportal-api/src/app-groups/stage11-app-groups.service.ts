@@ -297,7 +297,9 @@ export class Stage11AppGroupsService extends Stage3AppGroupsService {
       requested[resource] > usage[resource];
 
     const violations = [
-      this.stage11QuotaViolation("cpu", requested.cpu, Number(quota.cpu)),
+      quota.cpuUnlimited
+        ? undefined
+        : this.stage11QuotaViolation("cpu", requested.cpu, Number(quota.cpu)),
       this.stage11QuotaViolation(
         "memory",
         requested.memoryBytes,

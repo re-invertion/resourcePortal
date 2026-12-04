@@ -105,6 +105,63 @@ describe("AppGroupManifestService", () => {
 });
 
 
+describe("AppGroupManifestService CPU enforcement switch (#561)", () => {
+  const manifest = `
+apiVersion: resourceportal.io/v1alpha1
+kind: AppGroup
+metadata:
+  name: demo
+spec:
+  apps:
+    - name: web
+      image: nginx:latest
+      resources:
+        cpu: 2
+        memoryBytes: 134217728
+`;
+
+  it("rejects manifest CPU above the finite tenant limit", async () => {
+    const { service, prisma } = fixture();
+    prisma.quota.findUnique.mockResolvedValue({
+      cpu: 1, cpuUnlimited: false, memoryBytes: 1073741824n, gpu: 0,
+      maxSingleApps: 10, maxVolumes: 10,
+    });
+    const result = await service.validateManifest(
+      "22222222-2222-4222-8222-222222222222", manifest,
+      ["appgroup.create", "singleapp.create"],
+    );
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((error) => error.code === "QuotaExceeded" && error.message.includes("cpu"))).toBe(true);
+  });
+
+  it("skips CPU rejection but preserves other quota checks when Unlimited CPU is enabled", async () => {
+    const { service, prisma } = fixture();
+    prisma.quota.findUnique.mockResolvedValue({
+      cpu: 1, cpuUnlimited: true, memoryBytes: 1073741824n, gpu: 0,
+      maxSingleApps: 10, maxVolumes: 10,
+    });
+    const result = await service.validateManifest(
+      "22222222-2222-4222-8222-222222222222", manifest,
+      ["appgroup.create", "singleapp.create"],
+    );
+    expect(result.valid).toBe(true);
+
+    prisma.quota.findUnique.mockResolvedValue({
+      cpu: 1, cpuUnlimited: true, memoryBytes: 1073741824n, gpu: 0,
+      maxSingleApps: 10, maxVolumes: 10,
+    });
+    prisma.singleApp.findMany.mockResolvedValue([{
+      cpu: 1, memoryBytes: 1073741824n, gpu: 0, desiredReplicas: 1,
+    }]);
+    const overMemory = await service.validateManifest(
+      "22222222-2222-4222-8222-222222222222", manifest,
+      ["appgroup.create", "singleapp.create"],
+    );
+    expect(overMemory.valid).toBe(false);
+    expect(overMemory.errors.some((error) => error.code === "QuotaExceeded" && error.message.includes("memory"))).toBe(true);
+  });
+});
+
 describe("AppGroupManifestService quota concurrency (#253)", () => {
   it("rechecks the quota while holding the tenant lock before any import write", async () => {
     const { service, prisma, tx } = fixture();

@@ -63,6 +63,26 @@ describe("billing funding UI", () => {
     ).toBe(false);
   });
 
+  it("shows Unlimited CPU without a misleading finite limit", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/tenants/t1/billing") return json({ balanceCredits: "25", balancePln: "0.25", billingState: "Active" });
+      if (url === "/api/tenants/t1/quota") return json({
+        cpu: "56", cpuUnlimited: true, memoryBytes: 1073741824, gpu: 0,
+        storageBytes: 10737418240, maxSingleApps: 5, maxVolumes: 5,
+      });
+      return json([]);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<TenantBilling tenantId="t1" />);
+
+    expect(await screen.findByText("No tenant CPU cap; per-workload CPU limits still apply")).toBeTruthy();
+    expect(screen.getAllByText("Unlimited").length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText("56 cores")).toBeNull();
+    expect(screen.getByText(/Unlimited CPU disables only the aggregate tenant CPU allocation limit/)).toBeTruthy();
+  });
+
   it("renders usage amounts, range controls, and no tenant Transactions table", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

@@ -1405,6 +1405,7 @@ export class DeploymentExecutionService {
     snapshot: StackConfigSnapshot,
     quota: {
       cpu: Prisma.Decimal;
+      cpuUnlimited: boolean | null;
       memoryBytes: bigint;
       gpu: number;
       storageBytes: bigint;
@@ -1437,7 +1438,7 @@ export class DeploymentExecutionService {
       ),
     );
 
-    if (requested.cpu > Number(quota.cpu)) {
+    if (!quota.cpuUnlimited && requested.cpu > Number(quota.cpu)) {
       return this.validationFailure("QuotaExceeded", "CPU quota exceeded");
     }
 

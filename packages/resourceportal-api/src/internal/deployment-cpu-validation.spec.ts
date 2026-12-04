@@ -35,3 +35,43 @@ describe("deployment CPU safety (#252)", () => {
     },
   );
 });
+
+describe("deployment aggregate CPU quota switch (#561)", () => {
+  const snapshot = {
+    appGroup: { id: "group-1", tenantId: "tenant-1", runtimeState: "Running" },
+    singleApps: [{
+      id: "app-1", name: "web", image: "nginx",
+      desiredReplicas: 1, runtimeState: "Running",
+      resources: { cpu: 2, memoryBytes: "134217728", gpu: 0 },
+      volumes: [],
+    }],
+  };
+  const quota = {
+    cpu: 1, cpuUnlimited: false, memoryBytes: 1073741824n, gpu: 0,
+    storageBytes: 1073741824n, maxSingleApps: 10, maxVolumes: 10,
+  };
+
+  function validate(quotaValue: typeof quota) {
+    const service = new DeploymentExecutionService(
+      {} as never,
+      undefined as never, undefined as never, undefined as never,
+      undefined as never, undefined as never, undefined as never,
+      undefined as never, undefined as never, undefined as never,
+    );
+    return (service as unknown as {
+      validateQuota: (candidate: typeof snapshot, limits: typeof quota) => unknown;
+    }).validateQuota(snapshot, quotaValue);
+  }
+
+  it("rejects CPU above the finite aggregate limit", () => {
+    expect(validate(quota)).toMatchObject({ success: false, errorCode: "QuotaExceeded", message: "CPU quota exceeded" });
+  });
+
+  it("allows CPU above the finite limit when enforcement is disabled while memory still rejects", () => {
+    expect(validate({ ...quota, cpuUnlimited: true })).toBeNull();
+    expect(validate({
+      ...quota, cpuUnlimited: true,
+      memoryBytes: 100n,
+    })).toMatchObject({ success: false, errorCode: "QuotaExceeded", message: "Memory quota exceeded" });
+  });
+});

@@ -549,12 +549,12 @@ export class AppGroupManifestService {
       usage,
     );
 
-    const checks = [
+    const checks = ([
       ["cpu", requested.cpu, Number(quota.cpu)],
       ["memory", requested.memoryBytes, Number(quota.memoryBytes)],
       ["gpu", requested.gpu, quota.gpu],
       ["maxSingleApps", requested.singleApps, quota.maxSingleApps],
-    ] as const;
+    ] as const).filter(([resource]) => !(quota.cpuUnlimited && resource === "cpu"));
 
     for (const [resource, value, limit] of checks) {
       if (value > limit) {
