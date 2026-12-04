@@ -234,6 +234,54 @@ A changed revision, revocation, new attachment, missing/negative proof,
 expired/rebooted lease, or wrong scope can never inherit the old grant.
 No caller may manufacture a new authorized lease from a recovery poll.
 
+### Per-attachment server authorization (issue #556)
+
+The server-side authorization stamp is persisted **per attachment**, not
+per Gate. A heartbeat grant already requires that one row is `Active`, keeps
+the same revision/MAC/tenant/app/network/Gate and presents a fresh
+authenticated owned-L2 proof. Therefore a sibling stuck in `Provisioning`
+must not clear that healthy row's persisted deadline. Before this change the
+stamp was dropped whenever any desired row was not `Active`, so a single
+stalled DHCP attachment erased the whole Gate's authorization; the next
+Docker/node-proof observation gap then demoted healthy neighbours
+(`Authenticated LAN dataplane evidence expired`). That shared outage is now
+prevented.
+
+The **Gate response stays all-or-nothing**: `grants` is non-empty only for a
+complete active topology, so an incomplete topology receives the 45-second
+live-only scope and never an offline 600-second lease. `retainExisting` is
+still emitted only for the exact original full topology with a stale DB
+activation timestamp. Per-attachment persistence only affects local
+server-side lifecycle decisions (whether a healthy `Active` row may ride out
+an observation gap within its already issued deadline); it never creates a
+new privilege for a `Provisioning` or unproven row. A healthy grant is
+preserved as long as that exact row is still `Active`, its
+revision/MAC/app/network are unchanged and its ORIGINAL 600-second deadline
+has not expired. This also covers a later heartbeat whose DB activation
+timestamp is already older than the 45-second proof bound: the stamp is
+carried forward with its original `issuedAtMs` instead of being erased. An
+observation/reconcile gap therefore never extends a deadline, but it no
+longer demotes a healthy neighbour just because a sibling is still
+`Provisioning`.
+
+A single cycle can mix both cases: attachment A is carried from an earlier
+stamp while attachment B currently has a fresh proof. Persisting either whole
+stamp would drop B's new grant or shorten/erase A's healthy deadline, so the
+two are unioned **per attachment** and each grant stores its own absolute
+`expiresAtMs`. `remoteLanAuthorizationExpiry` enforces that per-grant deadline
+(missing means the legacy stamp-wide TTL; malformed or over-TTL values fail
+closed), so fresh grants win for the same attachment while carried rows keep
+their original, shorter deadline. Carrying tolerates a **missing** observation
+but never affirmative negative evidence: a current Gate proof for that row
+with `gatewayTunnelOwned`, `bridgeOwned` or `macLearnedOnTunnel` false
+excludes it and falls back to the 45-second live-only scope.
+
+Provisioning failures now map a closed set of activation-proof categories to
+stable tenant-safe reasons (`DHCP lease not observed or expired`,
+`LAN proof is stale, foreign or from a different revision`,
+`LAN dataplane or independent observer is not ready`, etc.) instead of one
+generic message, so a stalled attachment is diagnosable without host logs.
+
 ### Real API shutdown and Traefik churn fault injection (CI verified at 4416728c)
 
 The mandatory long LAN smoke additionally runs a runner-guarded experiment

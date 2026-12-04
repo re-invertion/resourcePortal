@@ -195,12 +195,30 @@ export class RemoteLanLifecycleService {
           status:"Provisioning",
         },proof,matchingGate[0],now);
       }catch(error){
-        // Only closed-set categories are persisted: never expose untrusted
-        // Docker output, tenant identifiers, host paths, tokens or policy JSON.
-        if(error instanceof Error && [
-          "Gate L2 proof missing or ambiguous", "Node L2 proof missing or ambiguous",
-          "Node attachment proof is not in the current cycle",
-        ].includes(error.message)) reason=error.message;
+        // Only a closed set of stable categories is persisted: never expose
+        // untrusted Docker output, tenant identifiers, host paths, tokens or
+        // policy JSON. Distinct reasons keep a stalled DHCP or node proof
+        // diagnosable instead of collapsing into one generic message.
+        const safeReasons: Record<string,string> = {
+          "Gate L2 proof missing or ambiguous": "Gate L2 proof missing or ambiguous",
+          "Node L2 proof missing or ambiguous": "Node L2 proof missing or ambiguous",
+          "Node attachment proof is not in the current cycle":
+            "Node attachment proof is not in the current cycle",
+          "Stale, foreign or wrong-revision L2 observation":
+            "LAN proof is stale, foreign or from a different revision",
+          "L2 dataplane or independent observer is not ready":
+            "LAN dataplane or independent observer is not ready",
+          "Node address is not a usable host in the granted LAN":
+            "LAN address is not a usable host in the granted subnet",
+          "No fresh independently observed DHCP lease":
+            "DHCP lease not observed or expired",
+          "Static address or source-specific gateway policy not proven":
+            "Static address or gateway policy not proven",
+          "Attachment has no valid activation identity":
+            "LAN attachment activation identity is invalid",
+        };
+        const message = error instanceof Error ? error.message : "";
+        if (safeReasons[message]) reason = safeReasons[message];
         else if(!nodeProofsReady)reason="Node reconciliation evidence unavailable";
         else if(!gateFresh)reason="Gate L2 observation missing or stale";
       }
