@@ -1,10 +1,14 @@
-import { IsInt, IsNumber, IsOptional, Min } from "class-validator";
+import { IsBoolean, IsInt, IsNumber, IsOptional, Min } from "class-validator";
 
 export class UpdateQuotaDto {
   @IsOptional()
   @IsNumber()
   @Min(0)
   cpu?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  cpuUnlimited?: boolean;
 
   @IsOptional()
   @IsInt()

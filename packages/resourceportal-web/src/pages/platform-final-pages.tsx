@@ -23,9 +23,11 @@ import {
   StatusBadge,
   Textarea,
   TextInput,
+  Toggle,
   UsersIcon,
   statusTone,
 } from "../components/design-system";
+import { buildQuotaMutation } from "./quota-payload";
 import { asRecord, formatBytes, formatDate, idOf, items, numberOf, text, useApi } from "../hooks/use-api";
 import { toast } from "../components/toast";
 
@@ -116,6 +118,141 @@ export function PlatformOverviewPage() {
   </main>;
 }
 
+const GiB = 1024 ** 3;
+
+type QuotaForm = {
+  cpu: string;
+  cpuUnlimited: boolean;
+  memoryGiB: string;
+  gpu: string;
+  storageGiB: string;
+  maxSingleApps: string;
+  maxVolumes: string;
+};
+
+const emptyQuotaForm = (): QuotaForm => ({
+  cpu: "", cpuUnlimited: false, memoryGiB: "", gpu: "",
+  storageGiB: "", maxSingleApps: "", maxVolumes: "",
+});
+
+function quotaFormFrom(quota: Row): QuotaForm {
+  return {
+    cpu: text(quota.cpu, ""),
+    cpuUnlimited: bool(quota.cpuUnlimited),
+    memoryGiB: String(Number(quota.memoryBytes) / GiB),
+    gpu: text(quota.gpu, "0"),
+    storageGiB: String(Number(quota.storageBytes) / GiB),
+    maxSingleApps: text(quota.maxSingleApps, "0"),
+    maxVolumes: text(quota.maxVolumes, "0"),
+  };
+}
+
+function PlatformTenantQuotaEditor({ tenants, onSaved }: { tenants: Row[]; onSaved: () => Promise<unknown> }) {
+  const [tenantId, setTenantId] = useState("");
+  const quota = useApi<Row | null>(tenantId ? `/api/platform/tenants/${encodeURIComponent(tenantId)}/quota` : undefined);
+  const [form, setForm] = useState<QuotaForm | undefined>();
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    if (!tenantId) {
+      setForm(undefined);
+      return;
+    }
+    setForm(quota.data ? quotaFormFrom(quota.data) : emptyQuotaForm());
+  }, [quota.data, tenantId]);
+
+  function update<K extends keyof QuotaForm>(key: K, value: QuotaForm[K]) {
+    setForm((current) => current ? { ...current, [key]: value } : current);
+  }
+
+  async function save() {
+    if (!tenantId || !form) return;
+    if (quota.data === null && Object.values(form).some((value) =>
+      typeof value === "string" && value.trim() === "")) {
+      setError("Set all initial limits before creating the tenant quota.");
+      return;
+    }
+    const values = {
+      cpu: Number(form.cpu),
+      memoryBytes: Math.round(Number(form.memoryGiB) * GiB),
+      gpu: Number(form.gpu),
+      storageBytes: Math.round(Number(form.storageGiB) * GiB),
+      maxSingleApps: Number(form.maxSingleApps),
+      maxVolumes: Number(form.maxVolumes),
+    };
+    const finite = Object.values(values).every((value) => Number.isFinite(value) && value >= 0)
+      && [values.gpu, values.maxSingleApps, values.maxVolumes].every(Number.isInteger);
+    if (!finite) {
+      setError("Enter non-negative limits. GPU, application and volume limits must be whole numbers.");
+      return;
+    }
+    setWorking(true);
+    setError(undefined);
+    try {
+      await apiRequest(`/api/platform/tenants/${tenantId}/quota`, {
+        method: "PATCH",
+        body: buildQuotaMutation(quota.data, { ...values, cpuUnlimited: form.cpuUnlimited }),
+      });
+      toast.success(form.cpuUnlimited ? "Tenant CPU quota enforcement disabled." : "Tenant quota updated.");
+      await quota.reload();
+      await onSaved();
+    } catch (cause) {
+      setError(readableError(cause));
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  const allocated = numberOf(quota.data?.cpuAllocated, 0);
+  const finiteLimit = Number(form?.cpu);
+  const overLimit = form && !form.cpuUnlimited && Number.isFinite(finiteLimit) && allocated > finiteLimit;
+
+  return <Card className="mt-6 p-5">
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h2 className="font-semibold">Tenant resource quota</h2>
+        <p className="mt-1 text-sm text-[#5B6678]">Choose a tenant to edit its quota. Unlimited CPU disables only the aggregate tenant CPU allocation limit; memory, GPU, storage, application and volume limits plus per-workload CPU limits still apply.</p>
+      </div>
+    </div>
+    <div className="mt-4 max-w-xl">
+      <Field label="Tenant">
+        <Select aria-label="Quota tenant" value={tenantId} onChange={(event) => { setTenantId(event.target.value); setError(undefined); }}>
+          <option value="">Select a tenant</option>
+          {tenants.map((tenant) => {
+            const id = idOf(tenant);
+            const name = text(valueOf(tenant, "displayName", "name"), id || "Unnamed tenant");
+            return <option key={id} value={id}>{`${name} (${id.slice(0, 8)})`}</option>;
+          })}
+        </Select>
+      </Field>
+    </div>
+    {tenantId && quota.loading ? <p className="mt-4 text-sm text-[#718096]">Loading quota…</p> : null}
+    {tenantId && quota.error ? <div className="mt-4"><ErrorCard label="Tenant quota" error={quota.error} retry={quota.reload} /></div> : null}
+    {form && quota.data !== undefined && !quota.error ? <div className="mt-5 space-y-4">
+      {quota.data === null ? <Callout tone="info" title="No quota configured">Set all initial limits. CPU enforcement is enabled unless you explicitly choose Unlimited CPU.</Callout> : null}
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <Field label="CPU limit (cores)"><NumberInput aria-label="CPU limit (cores)" min={0} step="0.01" disabled={form.cpuUnlimited} value={form.cpu} onChange={(event) => update("cpu", event.target.value)} /></Field>
+        <Field label="Memory limit (GiB)"><NumberInput aria-label="Memory limit (GiB)" min={0} step="0.01" value={form.memoryGiB} onChange={(event) => update("memoryGiB", event.target.value)} /></Field>
+        <Field label="GPU limit"><NumberInput aria-label="GPU limit" min={0} step={1} value={form.gpu} onChange={(event) => update("gpu", event.target.value)} /></Field>
+        <Field label="Storage limit (GiB)"><NumberInput aria-label="Storage limit (GiB)" min={0} step="0.01" value={form.storageGiB} onChange={(event) => update("storageGiB", event.target.value)} /></Field>
+        <Field label="Maximum applications"><NumberInput aria-label="Maximum applications" min={0} step={1} value={form.maxSingleApps} onChange={(event) => update("maxSingleApps", event.target.value)} /></Field>
+        <Field label="Maximum volumes"><NumberInput aria-label="Maximum volumes" min={0} step={1} value={form.maxVolumes} onChange={(event) => update("maxVolumes", event.target.value)} /></Field>
+      </div>
+      <div className="rounded-lg border border-[#E1E7F0] p-4">
+        <Toggle checked={form.cpuUnlimited} onChange={(checked) => update("cpuUnlimited", checked)} label="Unlimited CPU" description="Disable the aggregate tenant CPU allocation quota. The finite CPU limit is retained and restored when enforcement is re-enabled." />
+        {quota.data !== null ? <p className="mt-3 text-xs text-[#718096]">Currently allocated: {allocated.toLocaleString(undefined, { maximumFractionDigits: 4 })} CPU cores.</p> : null}
+      </div>
+      {form.cpuUnlimited ? <Callout tone="warning" title="Unlimited CPU allocation">Tenant workloads are not capped by the aggregate CPU quota. Physical capacity, scheduler admission and per-application CPU limits still apply. Usage and billing continue to record actual CPU.</Callout> : null}
+      {overLimit ? <Callout tone="warning" title="Current allocation exceeds this limit">Changing the tenant back to {finiteLimit} cores does not stop or throttle running workloads. CPU-increasing operations will be rejected until allocation is at or below the limit; reductions remain allowed.</Callout> : null}
+      {error ? <Callout tone="danger" title="Quota update failed">{error}</Callout> : null}
+      <Button variant="primary" disabled={working} onClick={() => void save()}>{working ? "Saving…" : "Save quota"}</Button>
+    </div> : null}
+  </Card>;
+}
+
+
+
 export function PlatformTenantsPage() {
   const tenants = useApi<unknown>("/api/platform/tenants", []);
   const rows = items<Row>(tenants.data);
@@ -147,6 +284,7 @@ export function PlatformTenantsPage() {
       </div>
       {tenants.error ? <div className="p-5"><ErrorCard label="Tenants" error={tenants.error} retry={tenants.reload} /></div> : <DataTable embedded className="rounded-none border-0" loading={tenants.loading} columns={[{ key: "tenant", label: "Tenant" },{ key: "status", label: "Status" },{ key: "created", label: "Created" },{ key: "updated", label: "Updated" }]} rows={visible.map((row) => { const id = idOf(row); const name = text(valueOf(row, "displayName", "name"), "Unnamed tenant"); return { key: id || name, cells: { tenant: <div><strong className="block text-[#172033]">{name}</strong><span className="text-xs text-[#718096]">{text(row.name, id || "Tenant")}</span></div>, status: <StatusBadge tone={statusTone(row.status)}>{titleCase(row.status)}</StatusBadge>, created: formatDate(row.createdAt), updated: formatDate(row.updatedAt) } }; })} empty={<EmptyState icon={<UsersIcon />} title={rows.length ? "No tenants match the filters" : "No tenants"} description={rows.length ? "Change the search, status or sort controls to inspect other tenants." : "No tenant workspaces are registered."} />} footer={`${visible.length} of ${rows.length} tenant${rows.length === 1 ? "" : "s"}`} />}
     </Card>
+    <PlatformTenantQuotaEditor tenants={rows} onSaved={tenants.reload} />
   </main>;
 }
 

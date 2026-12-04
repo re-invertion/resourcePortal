@@ -1,5 +1,6 @@
 const quotaKeys = [
   "cpu",
+  "cpuUnlimited",
   "memoryBytes",
   "gpu",
   "storageBytes",
@@ -9,6 +10,7 @@ const quotaKeys = [
 
 const emptyQuota = {
   cpu: 0,
+  cpuUnlimited: false,
   memoryBytes: 0,
   gpu: 0,
   storageBytes: 0,

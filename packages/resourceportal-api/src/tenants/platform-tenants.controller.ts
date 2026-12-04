@@ -15,6 +15,11 @@ export class PlatformTenantsController {
     return this.tenantsService.listPlatformTenants();
   }
 
+  @Get(":tenantId/quota")
+  getQuota(@Param("tenantId", ParseUUIDPipe) tenantId: string) {
+    return this.tenantsService.getPlatformQuota(tenantId);
+  }
+
   @Patch(":tenantId/quota")
   updateQuota(
     @Param("tenantId", ParseUUIDPipe) tenantId: string,

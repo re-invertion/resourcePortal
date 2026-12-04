@@ -5,6 +5,7 @@ describe("quota mutation mapping", () => {
   it("fills required fields when quota does not exist yet", () => {
     expect(buildQuotaMutation(null, { maxSingleApps: 100, maxVolumes: 100 })).toEqual({
       cpu: 0,
+      cpuUnlimited: false,
       memoryBytes: 0,
       gpu: 0,
       storageBytes: 0,
@@ -19,9 +20,16 @@ describe("quota mutation mapping", () => {
     });
   });
 
+  it("carries the CPU enforcement switch without changing the finite limit", () => {
+    expect(buildQuotaMutation({ id: "quota-1", cpu: "56" }, {
+      cpu: 56, cpuUnlimited: true,
+    })).toEqual({ cpu: 56, cpuUnlimited: true });
+  });
+
   it("drops non-quota fields from user JSON", () => {
     expect(buildQuotaMutation(null, { maxVolumes: 5, tenantId: "other", id: "quota-2" })).toEqual({
       cpu: 0,
+      cpuUnlimited: false,
       memoryBytes: 0,
       gpu: 0,
       storageBytes: 0,

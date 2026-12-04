@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PlatformPage } from "./platform";
 import { PlatformInfrastructurePage } from "./platform-final-pages";
@@ -7,12 +7,13 @@ function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 }
 
-function installApi(releaseOverride?: unknown) {
+function installApi(releaseOverride?: unknown, tenantList: unknown[] = [], tenantQuota?: unknown) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url === "/api/health") return json({ status: "ok", service: "resource-portal-api", dependencies: { postgres: "ok" } });
     if (url === "/api/tenants") return json([]);
-    if (url === "/api/platform/tenants") return json([]);
+    if (url === "/api/platform/tenants") return json(tenantList);
+    if (url.endsWith("/quota") && tenantQuota !== undefined) return json(tenantQuota);
     if (url === "/api/platform/users") return json([]);
     if (url === "/api/platform/swarm-cluster") return json({ health: "Healthy", nodeCount: 3, managerCount: 1, lastSyncedAt: "2026-09-13T18:00:00.000Z" });
     if (url === "/api/platform/remote-locations") return json([]);
@@ -85,6 +86,33 @@ describe("Platform Admin final routes", () => {
     expect(await screen.findByRole("heading", { name: "Identity providers", level: 1 })).toBeTruthy();
     rerender(<PlatformPage section="storage-backends" />);
     expect(await screen.findByRole("heading", { name: "Infrastructure", level: 1 })).toBeTruthy();
+  });
+
+  it("lets a platform administrator disable tenant CPU quota enforcement without changing the finite limit", async () => {
+    const tenantId = "11111111-1111-4111-8111-111111111111";
+    const fetchMock = installApi(undefined, [{
+      id: tenantId, name: "p4tkry", displayName: "P4TKRY", status: "Active",
+    }], {
+      id: "quota-1", tenantId, cpu: "56", cpuUnlimited: false, cpuAllocated: 55.99,
+      memoryBytes: "68719476736", gpu: 0, storageBytes: "1099511627776",
+      maxSingleApps: 100, maxVolumes: 100,
+    });
+    render(<PlatformPage section="tenants" />);
+    await screen.findByRole("option", { name: /P4TKRY \(11111111\)/ });
+    fireEvent.change(screen.getByLabelText("Quota tenant"), { target: { value: tenantId } });
+    expect(await screen.findByText(/Currently allocated: 55\.99 CPU cores/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: /Unlimited CPU/ }));
+    expect((screen.getByLabelText("CPU limit (cores)") as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByText(/Physical capacity, scheduler admission and per-application CPU limits still apply/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save quota" }));
+    await waitFor(() => {
+      const call = fetchMock.mock.calls.find(([input, init]) =>
+        String(input).endsWith(`/tenants/${tenantId}/quota`) && init?.method === "PATCH");
+      expect(call).toBeTruthy();
+      expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ cpu: 56, cpuUnlimited: true });
+    });
   });
 
   it("does not expose raw JSON editors as the primary Platform Admin UI", async () => {

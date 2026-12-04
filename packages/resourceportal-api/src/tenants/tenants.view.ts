@@ -167,6 +167,7 @@ export function mapQuota(quota: Quota) {
     id: quota.id,
     tenantId: quota.tenantId,
     cpu: quota.cpu.toString(),
+    cpuUnlimited: quota.cpuUnlimited ?? false,
     memoryBytes: quota.memoryBytes.toString(),
     gpu: quota.gpu,
     storageBytes: quota.storageBytes.toString(),
