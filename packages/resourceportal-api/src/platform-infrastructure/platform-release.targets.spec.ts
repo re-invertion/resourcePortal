@@ -4,6 +4,8 @@ import type { OperationsService } from "../operations/operations.service";
 import { PlatformReleaseService } from "./platform-release.service";
 
 describe("PlatformReleaseService available targets", () => {
+  // 38 newer releases guarantee that the only source-compatible target for
+  // 0.2.200 (0.2.201) would be dropped by a naive newest-30 window.
   it("keeps the nearest eligible target when many newer releases exist", async () => {
     const config = {
       get: vi.fn((key: string) => key === "RESOURCEPORTAL_VERSION" ? "0.2.200" : undefined),
