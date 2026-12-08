@@ -45,6 +45,29 @@ export type LeaseCandidate = RemoteLanAuthorizationGrant & {
   status: string;
   lastVerifiedAt: Date | null;
 };
+/**
+ * IDs of the exact persisted stamp, or null when the diagnostic is malformed.
+ * Used only to prove that retention would not hide a removed/added attachment.
+ */
+export function persistedRemoteLanAuthorizationIds(
+  diagnostic: unknown,
+): Set<string> | null {
+  if (!diagnostic || typeof diagnostic !== "object" || Array.isArray(diagnostic))
+    return null;
+  const lease = (diagnostic as Record<string, unknown>).authorizationLease;
+  if (!lease || typeof lease !== "object" || Array.isArray(lease)) return null;
+  const grants = (lease as Record<string, unknown>).grants;
+  if (!Array.isArray(grants) || grants.length > 64) return null;
+  const ids = new Set<string>();
+  for (const raw of grants) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const id = (raw as Record<string, unknown>).attachmentId;
+    if (typeof id !== "string" || !id || ids.has(id)) return null;
+    ids.add(id);
+  }
+  return ids;
+}
+
 /** A persisted grant may carry its own absolute deadline so a union of fresh
  * and carried grants keeps each row's deadline. Missing means the legacy
  * stamp-wide TTL; a malformed or over-TTL value fails closed (null). */

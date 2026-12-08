@@ -1,4 +1,4 @@
-import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, mergedRemoteLanAuthorization, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
+import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, mergedRemoteLanAuthorization, persistedRemoteLanAuthorizationIds, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
 import {REMOTE_LAN_PROOF_MAX_AGE_MS} from "./remote-lan-proof-age";
 import {
   BadRequestException,
@@ -1208,6 +1208,15 @@ export class NetworkingService {
         candidates:desired.map(a=>({...a,attachmentId:a.id})),
         proofs:bound,now,
       }) : null;
+    // Retention is valid only for the exact topology that produced the local
+    // lease. A revoked sibling is absent from both the current candidates and
+    // the carried subset, so a length check alone would still tell the Gate to
+    // retain a stamp that no longer matches its local lease.
+    const persistedIds = persistedRemoteLanAuthorizationIds(
+      gate.observedL2Diagnostic);
+    const exactOriginalTopology = persistedIds !== null &&
+      persistedIds.size === desired.length &&
+      desired.every(attachment => persistedIds.has(attachment.id));
     const authorizationLease = proposedLease ? {
       ...proposedLease, grants:complete ? proposedLease.grants : [],
       // Only a fresh, complete L2 proof and the exact original server
@@ -1216,7 +1225,7 @@ export class NetworkingService {
       // complete Active topology with no fresh proof may still retain the
       // persisted grant while an observation gap lasts; that is bounded by
       // each stored grant's original deadline and never extends it.
-      ...(complete || !carriedStamp ||
+      ...(complete || !carriedStamp || !exactOriginalTopology ||
         carriedStamp.grants.length !== desired.length ? {} :
         {retainExisting:true as const}),
     } : null;

@@ -920,6 +920,41 @@ describe("RP Gate LAN Attachments-only machine token policy", () => {
     expect(persisted).toEqual({issuedAtMs,grants:[{...grant,
       expiresAtMs:issuedAtMs+600_000}]});
   });
+  it("does not retain a lease when a stored grant belongs to a revoked sibling",async()=>{
+    const {service,prisma}=fixture();
+    const now=Date.now(), issuedAtMs=now-30_000;
+    const kept=currentGate.remoteLanAttachments[0];
+    const revokedId="aaaaaaaa-bbbb-4ccc-8ddd-999999999999";
+    const revokedNetworkId="aaaaaaaa-bbbb-4ccc-8ddd-888888888888";
+    const grants=[{attachmentId:kept.id,tenantId,gateId,
+      singleAppId:kept.singleAppId,networkId:kept.networkId,
+      macAddress:kept.macAddress,configurationRevision:2},{
+      attachmentId:revokedId,tenantId,gateId,
+      singleAppId:"aaaaaaaa-bbbb-4ccc-8ddd-777777777777",
+      networkId:revokedNetworkId,macAddress:"02:11:22:33:44:66",
+      configurationRevision:1}];
+    const gate={...currentGate,agentVersion:"gate-l2-v4",
+      observedL2Diagnostic:{authorizationLease:{issuedAtMs,grants}}};
+    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue(gate);
+    (prisma.resourcePortalGate.update as any).mockResolvedValue(gate);
+    (prisma.remoteLanAttachment as any)={findMany:vi.fn().mockResolvedValue([{
+      id:kept.id,tenantId,gateId,singleAppId:kept.singleAppId,
+      networkId:kept.networkId,macAddress:kept.macAddress,
+      configurationRevision:2,status:"Active",lastVerifiedAt:new Date(now-60_000),
+      singleApp:{networkAttachments:[{networkId:kept.networkId}]},
+    }])};
+    const response=await service.gateHeartbeat("Bearer "+gateToken,{
+      agentVersion:"gate-l2-v4",leaseNonce:"a".repeat(64),lanAttachmentProofs:[],
+    });
+    // The Gate still has both attachments locally, so asking it to retain the
+    // old lease would fail validation and tear down the healthy attachment.
+    expect(response.authorizationLease?.grants).toEqual([]);
+    expect(response.authorizationLease?.retainExisting).toBeUndefined();
+    const persisted=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
+      .data.observedL2Diagnostic.authorizationLease;
+    expect(persisted.grants).toHaveLength(1);
+    expect(persisted.grants[0].attachmentId).toBe(kept.id);
+  });
   it("never retains an authorization without a persisted server stamp",async()=>{
     const {service,prisma}=fixture();
     const old=currentGate.remoteLanAttachments[0];
