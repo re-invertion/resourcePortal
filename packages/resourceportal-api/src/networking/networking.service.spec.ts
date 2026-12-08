@@ -76,6 +76,9 @@ function fixture(overrides: Record<string, any> = {}, maintenance = false) {
       findMany: vi.fn().mockResolvedValue([]),
       findFirst: vi.fn(),
     },
+    remoteLanAttachment: {
+      findMany: vi.fn().mockResolvedValue([]),
+    },
     singleApp: {
       findFirst: vi.fn(),
     },
@@ -595,6 +598,41 @@ describe("NetworkingService control plane", () => {
     );
   });
 
+  it("explains the Gate authorization lease state with a safe reason code", async () => {
+    const { service, prisma } = fixture();
+    const now = Date.now();
+    const grant = {
+      attachmentId: "aaaaaaaa-bbbb-4ccc-8ddd-111111111111",
+      tenantId: "11111111-1111-4111-8111-111111111111",
+      gateId: "22222222-2222-4222-8222-222222222222",
+      singleAppId: "33333333-3333-4333-8333-333333333333",
+      networkId: "44444444-4444-4444-8444-444444444444",
+      macAddress: "02:aa:bb:cc:dd:ee", configurationRevision: 1,
+    };
+    const base = {
+      tenantId: "11111111-1111-4111-8111-111111111111",
+      status: "Ready", configRevision: 1, agentVersion: "gate-l2-v4",
+      lastSeenAt: new Date(now), observedLanAt: null, observedL2At: null,
+    };
+    (prisma.resourcePortalGate.findMany as any).mockResolvedValue([
+      { ...base, id: "no-stamp", name: "none", observedL2Diagnostic: null },
+      { ...base, id: "expired", name: "expired",
+        observedL2Diagnostic: {
+          authorizationLease: { issuedAtMs: now - 700_000, grants: [grant] } },
+        remoteLanAttachments: [{ status: "Provisioning" }] },
+      { ...base, id: "valid", name: "valid", observedL2Diagnostic: {
+        authorizationLease: { issuedAtMs: now - 1_000, grants: [grant] } } },
+    ]);
+
+    const gates = await service.listGates(base.tenantId);
+
+    expect(gates[0].authorizationLease?.reasonCode).toBe("no_authorization_stamp");
+    expect(gates[1].authorizationLease?.reasonCode).toBe("authorization_expired");
+    expect(gates[1].authorizationLease?.incompleteAttachments).toBe(1);
+    expect(gates[2].authorizationLease?.reasonCode).toBe("authorized");
+    expect(gates[2].authorizationLease?.authorizedAttachments).toBe(1);
+  });
+
   it("rejects application attachment when the app is outside the Network tenant", async () => {
     const { service, prisma } = fixture();
     (prisma.network.findFirst as any).mockResolvedValue({
@@ -846,6 +884,55 @@ describe("RP Gate LAN Attachments-only machine token policy", () => {
     const diagnostics=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
       .data.observedL2Diagnostic;
     expect(diagnostics).not.toHaveProperty("authorizationLease");
+  });
+  it("retains a persisted authorization when proof collection returns no observations",async()=>{
+    const {service,prisma}=fixture();
+    const now=Date.now(), issuedAtMs=now-30_000;
+    const old=currentGate.remoteLanAttachments[0];
+    const grant={attachmentId:old.id,tenantId,gateId,
+      singleAppId:old.singleAppId,networkId:old.networkId,
+      macAddress:old.macAddress,configurationRevision:2};
+    const gate={...currentGate,agentVersion:"gate-l2-v4",
+      observedL2Diagnostic:{authorizationLease:{issuedAtMs,grants:[grant]}}};
+    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue(gate);
+    (prisma.resourcePortalGate.update as any).mockResolvedValue(gate);
+    (prisma.remoteLanAttachment as any)={findMany:vi.fn().mockResolvedValue([{
+      id:old.id,tenantId,gateId,singleAppId:old.singleAppId,
+      networkId:old.networkId,macAddress:old.macAddress,
+      configurationRevision:2,status:"Active",lastVerifiedAt:new Date(now-60_000),
+      singleApp:{networkAttachments:[{networkId:old.networkId}]},
+    }])};
+    const response=await service.gateHeartbeat("Bearer "+gateToken,{
+      agentVersion:"gate-l2-v4",leaseNonce:"e".repeat(64),lanAttachmentProofs:[],
+    });
+    // No fresh proof means no NEW grant, but a healthy complete topology may
+    // keep the Gate's exact previous local deadline during the observation gap.
+    expect(response.authorizationLease?.grants).toEqual([]);
+    expect(response.authorizationLease?.retainExisting).toBe(true);
+    const persisted=(prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
+      .data.observedL2Diagnostic.authorizationLease;
+    expect(persisted).toEqual({issuedAtMs,grants:[{...grant,
+      expiresAtMs:issuedAtMs+600_000}]});
+  });
+  it("never retains an authorization without a persisted server stamp",async()=>{
+    const {service,prisma}=fixture();
+    const old=currentGate.remoteLanAttachments[0];
+    const gate={...currentGate,agentVersion:"gate-l2-v4"};
+    (prisma.resourcePortalGate.findUnique as any).mockResolvedValue(gate);
+    (prisma.resourcePortalGate.update as any).mockResolvedValue(gate);
+    (prisma.remoteLanAttachment as any)={findMany:vi.fn().mockResolvedValue([{
+      id:old.id,tenantId,gateId,singleAppId:old.singleAppId,
+      networkId:old.networkId,macAddress:old.macAddress,
+      configurationRevision:2,status:"Active",lastVerifiedAt:new Date(),
+      singleApp:{networkAttachments:[{networkId:old.networkId}]},
+    }])};
+    const response=await service.gateHeartbeat("Bearer "+gateToken,{
+      agentVersion:"gate-l2-v4",leaseNonce:"f".repeat(64),lanAttachmentProofs:[],
+    });
+    expect(response.authorizationLease?.grants).toEqual([]);
+    expect(response.authorizationLease?.retainExisting).toBeUndefined();
+    expect((prisma.resourcePortalGate.update as any).mock.calls.at(-1)[0]
+      .data.observedL2Diagnostic).not.toHaveProperty("authorizationLease");
   });
   it("keeps a healthy grant authorized when a sibling is stuck in Provisioning",async()=>{
     const {service,prisma}=fixture();
