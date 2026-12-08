@@ -157,6 +157,7 @@ export class NetworkingService {
       this.prisma.resourcePortalGate.findMany({
         where: { tenantId, revokedAt: null },
         orderBy: { name: "asc" },
+        include: { remoteLanAttachments: { select: { status: true } } },
       }),
       this.prisma.appGroup.findMany({
         where: { tenantId },
@@ -569,6 +570,7 @@ export class NetworkingService {
     const gates = await this.prisma.resourcePortalGate.findMany({
       where: { tenantId, revokedAt: null },
       orderBy: { name: "asc" },
+      include: { remoteLanAttachments: { select: { status: true } } },
     });
     return gates.map((gate) => this.publicGate(gate));
   }

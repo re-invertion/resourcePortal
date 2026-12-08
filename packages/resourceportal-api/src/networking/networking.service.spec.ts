@@ -193,6 +193,11 @@ describe("NetworkingService control plane", () => {
         { id: "44444444-4444-4444-8444-444444444444" },
       ],
     });
+    expect(prisma.resourcePortalGate.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        include: { remoteLanAttachments: { select: { status: true } } },
+      }),
+    );
   });
 
 
@@ -594,6 +599,7 @@ describe("NetworkingService control plane", () => {
           tenantId: "11111111-1111-4111-8111-111111111111",
           revokedAt: null,
         },
+        include: { remoteLanAttachments: { select: { status: true } } },
       }),
     );
   });
