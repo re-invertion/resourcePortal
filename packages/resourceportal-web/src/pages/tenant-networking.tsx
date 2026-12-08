@@ -310,8 +310,10 @@ export function TenantNetworkingPage({tenantId, section = "networks"}:{tenantId:
             {gate.authorizationLease ? <p className="mt-1 text-xs text-[#52637A]">
               Control-plane: {gate.authorizationLease.controlPlane}.
               Authorization lease (not DHCP): {gate.authorizationLease.state},
+              reason {gate.authorizationLease.reasonCode},
               remaining {gate.authorizationLease.remainingSeconds}s,
-              {gate.authorizationLease.authorizedAttachments} authorized attachment(s).
+              {gate.authorizationLease.authorizedAttachments} authorized attachment(s),
+              {gate.authorizationLease.incompleteAttachments} still provisioning/revoking.
               Last renewal: {formatDate(gate.authorizationLease.lastRenewedAt)}.
               Data-plane traffic requires separate verification.
             </p> : null}

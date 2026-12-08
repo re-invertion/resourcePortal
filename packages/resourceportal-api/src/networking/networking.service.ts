@@ -1,4 +1,4 @@
-import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, mergedRemoteLanAuthorization, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
+import { REMOTE_LAN_AUTHORIZATION_TTL_MS, carriedRemoteLanAuthorization, issueRemoteLanAuthorizationLease, mergedRemoteLanAuthorization, persistedRemoteLanAuthorizationIds, retainedRemoteLanAuthorization } from "./remote-lan-authorization-lease";
 import {REMOTE_LAN_PROOF_MAX_AGE_MS} from "./remote-lan-proof-age";
 import {
   BadRequestException,
@@ -157,6 +157,7 @@ export class NetworkingService {
       this.prisma.resourcePortalGate.findMany({
         where: { tenantId, revokedAt: null },
         orderBy: { name: "asc" },
+        include: { remoteLanAttachments: { select: { status: true } } },
       }),
       this.prisma.appGroup.findMany({
         where: { tenantId },
@@ -569,6 +570,7 @@ export class NetworkingService {
     const gates = await this.prisma.resourcePortalGate.findMany({
       where: { tenantId, revokedAt: null },
       orderBy: { name: "asc" },
+      include: { remoteLanAttachments: { select: { status: true } } },
     });
     return gates.map((gate) => this.publicGate(gate));
   }
@@ -1125,7 +1127,10 @@ export class NetworkingService {
     // lag a revision change. Do not ingest old/foreign claims as current
     // activation evidence. Still return the desired policy so the Gate can
     // revoke obsolete kernel links instead of deadlocking its heartbeat.
-    const authorized = supplied.length && gate.status === "Ready" ?
+    // Query rows independently of the current proof count: a temporary
+    // collector failure must tolerate MISSING observations by carrying the
+    // already persisted server authorization, never revoke a healthy tunnel.
+    const authorized = gate.status === "Ready" ?
       await this.prisma.remoteLanAttachment.findMany({
         where:{gateId:gate.id,tenantId:gate.tenantId,
           status:{in:["Provisioning","Active","Revoking"]},
@@ -1181,13 +1186,6 @@ export class NetworkingService {
         candidates:desired.map(a=>({...a,attachmentId:a.id})),
         proofs:bound,now,
       }) : null;
-    const authorizationLease = proposedLease ? {
-      ...proposedLease, grants:complete ? proposedLease.grants : [],
-      // Only a fresh, complete L2 proof and the exact original server
-      // authorization permit the Gate to retain its *local* old deadline.
-      // A partial change, revocation or negative proof never opts in.
-      ...(complete || !previousStamp ? {} : {retainExisting:true as const}),
-    } : null;
     // Persist server-side authorization per attachment, not per Gate. Each
     // grant already carries a fresh authenticated proof for one unchanged
     // Active row, so a sibling stuck in Provisioning must not clear the
@@ -1210,6 +1208,27 @@ export class NetworkingService {
         candidates:desired.map(a=>({...a,attachmentId:a.id})),
         proofs:bound,now,
       }) : null;
+    // Retention is valid only for the exact topology that produced the local
+    // lease. A revoked sibling is absent from both the current candidates and
+    // the carried subset, so a length check alone would still tell the Gate to
+    // retain a stamp that no longer matches its local lease.
+    const persistedIds = persistedRemoteLanAuthorizationIds(
+      gate.observedL2Diagnostic);
+    const exactOriginalTopology = persistedIds !== null &&
+      persistedIds.size === desired.length &&
+      desired.every(attachment => persistedIds.has(attachment.id));
+    const authorizationLease = proposedLease ? {
+      ...proposedLease, grants:complete ? proposedLease.grants : [],
+      // Only a fresh, complete L2 proof and the exact original server
+      // authorization permit the Gate to retain its *local* old deadline.
+      // A partial change, revocation or negative proof never opts in. A
+      // complete Active topology with no fresh proof may still retain the
+      // persisted grant while an observation gap lasts; that is bounded by
+      // each stored grant's original deadline and never extends it.
+      ...(complete || !carriedStamp || !exactOriginalTopology ||
+        carriedStamp.grants.length !== desired.length ? {} :
+        {retainExisting:true as const}),
+    } : null;
     // Merge per attachment: a fresh grant for B must survive while an older
     // but still unexpired carried deadline for A rides out the same gap.
     const authorizedLeaseStamp = complete ?
@@ -1782,6 +1801,7 @@ export class NetworkingService {
     observedLanAt?: Date | null;
     observedL2Diagnostic?: Prisma.JsonValue;
     observedL2At?: Date | null;
+    remoteLanAttachments?: Array<{ status?: string }>;
   }) {
     // Lease is derived exclusively from the previously persisted server
     // authorization, never from the latest (possibly failed) heartbeat.
@@ -1799,8 +1819,19 @@ export class NetworkingService {
       Math.max(0,Math.floor((expires-Date.now())/1000));
     const grants = auth && typeof auth === "object" && !Array.isArray(auth) ?
       (auth as Record<string,unknown>).grants : null;
+    const authorizedAttachments = Array.isArray(grants) ?
+      Math.min(64, grants.length) : 0;
+    const incompleteAttachments = (gate.remoteLanAttachments ?? []).filter(
+      attachment => attachment.status === "Provisioning" ||
+        attachment.status === "Revoking").length;
     const age = gate.lastSeenAt ? Date.now() - gate.lastSeenAt.getTime() : Infinity;
     const controlPlane = age <= 75_000 ? "Connected" : "Degraded";
+    const leaseReason = !auth || typeof auth !== "object" ||
+      Array.isArray(auth) ? "no_authorization_stamp" :
+      issued === null ? "invalid_authorization_stamp" :
+      remainingSeconds === 0 ? "authorization_expired" :
+      authorizedAttachments === 0 ? "no_authorized_attachments" :
+      controlPlane === "Degraded" ? "control_plane_degraded" : "authorized";
     // Explicit allow-list prevents old Site VPN policy columns from leaking
     // back into the active tenant API during migration.
     return {
@@ -1824,8 +1855,9 @@ export class NetworkingService {
           controlPlane === "Degraded" ? "Degraded" : "Authorized",
         lastRenewedAt: issued === null ? null : new Date(issued),
         expiresAt: expires === null ? null : new Date(expires),
-        remainingSeconds, authorizedAttachments: Array.isArray(grants) ?
-          Math.min(64, grants.length) : 0,
+        remainingSeconds, authorizedAttachments,
+        reasonCode: leaseReason,
+        incompleteAttachments,
         // An authorized grant does not prove traffic actually flowed.
         dataPlane: "NotDirectlyVerified",
       } : null,

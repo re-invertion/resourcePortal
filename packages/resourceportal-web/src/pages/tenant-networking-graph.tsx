@@ -32,6 +32,8 @@ export type GateResource={
     state:"Authorized"|"Degraded"|"ExpiredOrUnavailable";
     lastRenewedAt?:string|null;expiresAt?:string|null;
     remainingSeconds:number;authorizedAttachments:number;
+    reasonCode:"authorized"|"no_authorization_stamp"|"invalid_authorization_stamp"|"authorization_expired"|"no_authorized_attachments"|"control_plane_degraded";
+    incompleteAttachments:number;
     dataPlane:"NotDirectlyVerified";
   }|null;
   observedLan?:{
