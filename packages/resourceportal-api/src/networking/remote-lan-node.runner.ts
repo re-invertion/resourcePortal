@@ -324,7 +324,7 @@ function observeNodeProof(entry:Running):NodeLanProof {
 }
 
 function keepLanObservation(entry: Running, proof: NodeLanProof, now=Date.now()) {
-  const key = entry.target.id + ":" + entry.device;
+  const key = entry.target.id + ":" + entry.target.attachment.attachmentId;
   if (!lanKeepaliveDue(now, lastLanKeepaliveAt.get(key))) return;
   const peer = lanKeepalivePeer(proof);
   if (!peer) return;
@@ -336,7 +336,7 @@ function keepLanObservation(entry: Running, proof: NodeLanProof, now=Date.now())
 }
 
 function detach(entry: Running) {
-  lastLanKeepaliveAt.delete(entry.target.id + ":" + entry.device);
+  lastLanKeepaliveAt.delete(entry.target.id + ":" + entry.target.attachment.attachmentId);
   entry.dhcp?.kill("SIGTERM");
   if(entry.dhcp) {
     try { unlinkSync("/run/resourceportal-remote-lan/"+entry.device); }
