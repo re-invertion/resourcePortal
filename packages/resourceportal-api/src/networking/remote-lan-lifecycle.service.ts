@@ -150,8 +150,8 @@ export class RemoteLanLifecycleService {
           gate.observedL2AppliedAt.getTime()>=cutoff&&
           gate.observedL2At!.getTime()>=gate.observedL2AppliedAt.getTime()&&
           !gateProofs.some(p=>p.attachmentId===row.id);
-        const nodesRemoved=nodeProofsReady&&nodes.every(n=>n.observedAtMs>=cutoff&&
-          !n.attachmentIds.includes(row.id));
+        const nodesRemoved=nodeProofsReady&&nodes.every(n=>n.cleanupComplete&&
+          n.observedAtMs>=cutoff&&!n.attachmentIds.includes(row.id));
         if(gateRemoved&&nodesRemoved){
           const claimed=await this.prisma.remoteLanAttachment.updateMany({
             where:{id:row.id,tenantId:row.tenantId,status:"Revoking",

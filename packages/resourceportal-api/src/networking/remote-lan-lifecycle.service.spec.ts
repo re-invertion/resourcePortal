@@ -99,7 +99,7 @@ describe("production LAN activation and revocation ingestion",()=>{
     observedAtMs:now-2000,gatewayTunnelOwned:true,bridgeOwned:true,
     macLearnedOnTunnel:true,handshakeAtMs:now-5000,
   });
-  function make(now:number,status="Provisioning",nodePresent=true){
+  function make(now:number,status="Provisioning",nodePresent=true,cleanupComplete=true){
     const n=nodeProof(now);
     const g=gateProof(now);
     const data={
@@ -118,7 +118,7 @@ describe("production LAN activation and revocation ingestion",()=>{
       ...(nodePresent?[proofLog(proofTask,"PROOF",n)]:[]),
       proofLog(proofTask,"RECONCILE",{
         observedAtMs:now-1000,
-        attachmentIds:nodePresent?[row.id]:[],
+        attachmentIds:nodePresent?[row.id]:[],cleanupComplete,
       }),
     ].join("\n");
     const {prisma,service}=fixture("true",[data]);
@@ -149,6 +149,12 @@ describe("production LAN activation and revocation ingestion",()=>{
   it("never acknowledges revocation while node still reports a grant",async()=>{
     const now=Date.now();
     const {prisma,service}=make(now,"Revoking",true);
+    expect(await service.reconcileActivation()).toMatchObject({revoked:0});
+    expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
+  });
+  it("never acknowledges revocation from an incomplete node cleanup cycle",async()=>{
+    const now=Date.now();
+    const {prisma,service}=make(now,"Revoking",false,false);
     expect(await service.reconcileActivation()).toMatchObject({revoked:0});
     expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
   });
@@ -206,7 +212,8 @@ describe("production LAN activation and revocation ingestion",()=>{
     const short=nodeProof(now);short.leaseExpiresAtMs=now+5_000;
     const lines=[
       proofLog(proofTask,"PROOF",short),
-      proofLog(proofTask,"RECONCILE",{observedAtMs:now-1000,attachmentIds:[row.id]}),
+      proofLog(proofTask,"RECONCILE",{observedAtMs:now-1000,attachmentIds:[row.id],
+        cleanupComplete:true}),
     ].join("\n");
     vi.spyOn(service as unknown as {docker:(args:string[])=>string},"docker")
       .mockImplementation(args=>args[1]==="ps"?

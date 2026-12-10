@@ -420,6 +420,7 @@ function reconcile() {
     nodeTaskId:process.env.RESOURCEPORTAL_LAN_NODE_TASK_ID??"",
     attachmentIds:[...managed.values()].map(x=>x.target.attachment.attachmentId).sort(),
     attachFailures,
+    cleanupComplete: reconcileFailure === null || reconcileFailure instanceof AggregateError,
     reconcileFailure: reconcileFailure instanceof Error ?
       redact(reconcileFailure.message) : reconcileFailure ? "unavailable" : null,
   }));
