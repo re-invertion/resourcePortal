@@ -146,6 +146,12 @@ describe("LAN DHCP process recovery", () => {
     expect(source).toContain("LAN grant failed for attachment");
     expect(source).toContain("attachFailures");
     expect(source).toContain("reconcileFailure");
+    expect(source).toContain("keepLanObservation(entry, proof)");
+    expect(source).toContain("lanKeepaliveDue");
+    expect(source).toContain("lan-keepalive");
+    expect(source).toContain("lastLanKeepaliveAt");
+    expect(source).toContain(
+      'entry.target.id + ":" + entry.target.attachment.attachmentId');
   });
 });
 

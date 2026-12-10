@@ -8,6 +8,7 @@ import {
   reconcileNodeLanDhcp,
 } from "./remote-lan-dhcp-recovery";
 import {inspectStaticRoutingClaim,readRpStaticTable,staticConnectedPrefix,type StaticRoutingClaim} from "./remote-lan-static-routing";
+import {lanKeepaliveArgs,lanKeepaliveDue,lanKeepalivePeer} from "./remote-lan-l2-keepalive";
 import type {NodeLanProof} from "./remote-lan-activation-proof";
 import {
   assertCreatedNodeLanLink, assertOwnedNodeLanLink,
@@ -26,6 +27,7 @@ type Running = { target: NodeLanTarget; device: string; dhcp: ChildProcess | nul
 const managed = new Map<string, Running>();
 const lastDhcpRestartAt = new Map<string, number>();
 const lastMissingProofLogAt = new Map<string, number>();
+const lastLanKeepaliveAt = new Map<string, number>();
 let stopping = false;
 
 function redact(value: string): string {
@@ -321,7 +323,20 @@ function observeNodeProof(entry:Running):NodeLanProof {
   return result;
 }
 
+function keepLanObservation(entry: Running, proof: NodeLanProof, now=Date.now()) {
+  const key = entry.target.id + ":" + entry.target.attachment.attachmentId;
+  if (!lanKeepaliveDue(now, lastLanKeepaliveAt.get(key))) return;
+  const peer = lanKeepalivePeer(proof);
+  if (!peer) return;
+  lastLanKeepaliveAt.set(key, now);
+  // Refresh the Gate's dynamic bridge FDB even when the tenant application is
+  // idle. DHCP clients can be silent for the whole lease after the initial ACK.
+  run("nsenter", lanKeepaliveArgs(namespacePath(entry.target.pid), entry.device,
+    proof.address, peer), true, "lan-keepalive");
+}
+
 function detach(entry: Running) {
+  lastLanKeepaliveAt.delete(entry.target.id + ":" + entry.target.attachment.attachmentId);
   entry.dhcp?.kill("SIGTERM");
   if(entry.dhcp) {
     try { unlinkSync("/run/resourceportal-remote-lan/"+entry.device); }
@@ -368,6 +383,9 @@ function reconcile() {
   for (const [key] of lastMissingProofLogAt) {
     if (!desired.has(key)) lastMissingProofLogAt.delete(key);
   }
+  for (const [key] of lastLanKeepaliveAt) {
+    if (!desired.has(key)) lastLanKeepaliveAt.delete(key);
+  }
   const attachFailures: Array<{ attachmentId: string; message: string }> = [];
   let reconcileFailure: unknown = null;
   try {
@@ -400,7 +418,9 @@ function reconcile() {
   // resulting proof to running task identity, Gate and current revision.
   for(const [key, entry] of managed){
     try {
-      logger.log("RP_LAN_NODE_PROOF_V1 "+JSON.stringify(observeNodeProof(entry)));
+      const proof = observeNodeProof(entry);
+      keepLanObservation(entry, proof);
+      logger.log("RP_LAN_NODE_PROOF_V1 "+JSON.stringify(proof));
       lastMissingProofLogAt.delete(key);
     } catch (error) {
       // Retain the fail-closed proof requirement, but report WHY it is
