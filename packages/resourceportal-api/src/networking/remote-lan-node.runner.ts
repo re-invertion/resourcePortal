@@ -28,10 +28,28 @@ const lastDhcpRestartAt = new Map<string, number>();
 const lastMissingProofLogAt = new Map<string, number>();
 let stopping = false;
 
-function run(program: string, args: string[], allowFailure = false): string {
+function redact(value: string): string {
+  return value
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "<ip>")
+    .replace(/\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b/gi, "<mac>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+function ipOperation(args: string[]): string {
+  const words = args.filter(arg => !arg.startsWith("-")).slice(0, 2);
+  return words.length ? words.join(" ") : "ip";
+}
+function run(
+  program: string, args: string[], allowFailure = false, label?: string,
+): string {
   const child = spawnSync(program, args, { encoding: "utf8", timeout: 12_000 });
   if ((child.status ?? 1) !== 0 && !allowFailure) {
-    throw new Error(program + " failed: " + (child.stderr || child.error?.message || "exit " + child.status));
+    const detail = redact(child.stderr || child.error?.message || "");
+    // Never echo addresses, MACs or full command lines. The stable operation
+    // name is enough to identify the failing reconciliation stage.
+    throw new Error((label ? label + ": " : "") + program + " failed (exit " +
+      (child.status ?? "unknown") + ")" + (detail ? ": " + detail : ""));
   }
   return (child.stdout ?? "").trim();
 }
@@ -41,7 +59,8 @@ function namespacePath(pid: number): string {
   return HOST_PROC + "/" + pid + "/ns/net";
 }
 function nsrun(pid: number, args: string[], allowFailure = false): string {
-  return run("nsenter", ["--net=" + namespacePath(pid), "--", "ip", ...args], allowFailure);
+  return run("nsenter", ["--net=" + namespacePath(pid), "--", "ip", ...args],
+    allowFailure, "ip " + ipOperation(args));
 }
 function nsjson<T>(pid: number, args: string[]): T {
   return JSON.parse(nsrun(pid, args) || "[]") as T;
@@ -60,9 +79,10 @@ function snapshot() {
 }
 function runningTenantContainers(): TenantContainer[] {
   const ids = run("docker", ["ps", "-q", "--no-trunc", "--filter",
-    "label=resourceportal.workload=tenant"]).split(/\s+/).filter(Boolean);
+    "label=resourceportal.workload=tenant"], false, "container-discovery").split(/\s+/).filter(Boolean);
   if (!ids.length) return [];
-  const inspected = JSON.parse(run("docker", ["inspect", ...ids])) as unknown;
+  const inspected = JSON.parse(run("docker", ["inspect", ...ids], false,
+    "container-inspect")) as unknown;
   if (!Array.isArray(inspected) || inspected.length !== ids.length)
     throw new Error("Docker inspect did not return all tenant workloads");
   return inspected as TenantContainer[];
@@ -208,7 +228,8 @@ function attach(target: NodeLanTarget): Running {
       // assignment. A missing BusyBox feature is an explicit failure.
       const ip=target.attachment.staticAddress!.split("/")[0];
       run("nsenter",["--net="+namespacePath(target.pid),"--","/bin/busybox",
-        "arping","-D","-f","-c","3","-w","5","-I",device,ip]);
+        "arping","-D","-f","-c","3","-w","5","-I",device,ip], false,
+        "static-address-probe");
       for(const args of staticNodeLanCommands(target,device))
         nsrun(target.pid,[...args]);
       if(nsrun(target.pid,["-4","route","show","default"])!==oldDefault)
@@ -347,20 +368,33 @@ function reconcile() {
   for (const [key] of lastMissingProofLogAt) {
     if (!desired.has(key)) lastMissingProofLogAt.delete(key);
   }
-  reconcileNodeLanDhcp(managed, desired, pids, detach, links, (pid, ifname) => {
-    cleanupOrphanStaticPolicy(pid, ifname);
-    nsrun(pid, ["link", "delete", ifname]);
-  }, attach, lastDhcpRestartAt, Date.now(), attachmentId => {
-    logger.warn("Stopped LAN DHCP client for attachment " + attachmentId +
-      "; reattachment delayed to prevent restart loops");
-  }, entry => {
-    const current = links(entry.target.pid).filter(link => link.ifname === entry.device);
-    if (current.length === 0) return false;
-    if (current.length !== 1) throw new Error("Ambiguous RP LAN endpoint in tenant namespace");
-    assertOwnedNodeLanLink(current[0], entry.device, entry.target.attachment.attachmentId);
-    return nodeLanTransportMatches(current[0], entry.target);
-  });
-  if (denied) throw denied instanceof Error ? denied : new Error("Invalid node LAN policy");
+  const attachFailures: Array<{ attachmentId: string; message: string }> = [];
+  let reconcileFailure: unknown = null;
+  try {
+    reconcileNodeLanDhcp(managed, desired, pids, detach, links, (pid, ifname) => {
+      cleanupOrphanStaticPolicy(pid, ifname);
+      nsrun(pid, ["link", "delete", ifname]);
+    }, attach, lastDhcpRestartAt, Date.now(), attachmentId => {
+      logger.warn("Stopped LAN DHCP client for attachment " + attachmentId +
+        "; reattachment delayed to prevent restart loops");
+    }, entry => {
+      const current = links(entry.target.pid).filter(link => link.ifname === entry.device);
+      if (current.length === 0) return false;
+      if (current.length !== 1) throw new Error("Ambiguous RP LAN endpoint in tenant namespace");
+      assertOwnedNodeLanLink(current[0], entry.device, entry.target.attachment.attachmentId);
+      return nodeLanTransportMatches(current[0], entry.target);
+    }, (target, error) => {
+      const message = redact(error instanceof Error ? error.message : "unavailable");
+      attachFailures.push({ attachmentId: target.attachment.attachmentId, message });
+      logger.warn("LAN grant failed for attachment " +
+        target.attachment.attachmentId + ": " + message);
+    });
+  } catch (error) {
+    // Independent successful attachments keep their proof. Only the failed
+    // target remains unmanaged, so a sibling repair never requires clearing
+    // otherwise healthy tunnels.
+    reconcileFailure = error;
+  }
   // Docker Swarm service logs come from a privileged, RP-owned node agent,
   // never from tenant container stdout. Worker independently binds the
   // resulting proof to running task identity, Gate and current revision.
@@ -385,7 +419,14 @@ function reconcile() {
     observedAtMs:Date.now(),
     nodeTaskId:process.env.RESOURCEPORTAL_LAN_NODE_TASK_ID??"",
     attachmentIds:[...managed.values()].map(x=>x.target.attachment.attachmentId).sort(),
+    attachFailures,
+    reconcileFailure: reconcileFailure instanceof Error ?
+      redact(reconcileFailure.message) : reconcileFailure ? "unavailable" : null,
   }));
+  if (denied) throw denied instanceof Error ? denied : new Error("Invalid node LAN policy");
+  if (reconcileFailure)
+    throw reconcileFailure instanceof Error ? reconcileFailure :
+      new Error("LAN reconciliation failed");
   return managed.size;
 }
 async function main() {
