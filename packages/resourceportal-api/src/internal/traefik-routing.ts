@@ -5,6 +5,7 @@ export type TraefikProtocolMode =
   | "HTTP_REDIRECT_TO_HTTPS";
 
 export type TraefikEndpoint = {
+  id: string;
   name: string;
   containerPort: number;
   protocolMode: string;
@@ -12,6 +13,7 @@ export type TraefikEndpoint = {
 };
 
 export type TraefikSingleApp = {
+  id: string;
   name: string;
   httpEndpoints: TraefikEndpoint[];
 };
@@ -25,6 +27,29 @@ export function protocolModeRequiresTls(protocolMode: string) {
   return protocolMode !== "HTTP";
 }
 
+const TRAEFIK_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function normalizeTraefikId(value: string, label: string) {
+  const id = value?.trim().toLowerCase();
+  if (!id || !TRAEFIK_UUID_PATTERN.test(id)) {
+    throw new Error(`Invalid ${label} id for Traefik routing`);
+  }
+  return id;
+}
+
+/**
+ * Traefik objects live in one provider-wide namespace. Display names are only
+ * unique inside an App Group, so every managed object must be derived from the
+ * immutable Single App and HTTP endpoint UUIDs.
+ */
+export function traefikEndpointObjectName(
+  singleAppId: string,
+  endpointId: string,
+) {
+  return `rp-${normalizeTraefikId(singleAppId, "Single App")}-${normalizeTraefikId(endpointId, "HTTP endpoint")}`;
+}
+
 export function renderTraefikLabels(
   singleApp: TraefikSingleApp,
   options: TraefikRoutingOptions = {
@@ -34,7 +59,7 @@ export function renderTraefikLabels(
   const labels: Record<string, string> = {};
 
   for (const endpoint of singleApp.httpEndpoints) {
-    const serviceName = `${singleApp.name}-${endpoint.name}`;
+    const serviceName = traefikEndpointObjectName(singleApp.id, endpoint.id);
     const domains = endpoint.domains.map((domain) => domain.hostname);
     if (domains.length === 0) {
       continue;
@@ -47,7 +72,7 @@ export function renderTraefikLabels(
 
     switch (endpoint.protocolMode as TraefikProtocolMode) {
       case "HTTP":
-        addRouter(labels, serviceName, serviceName, rule, false);
+        addRouter(labels, `${serviceName}-http`, serviceName, rule, false);
         break;
       case "HTTP_AND_HTTPS":
         addRouter(labels, `${serviceName}-http`, serviceName, rule, false);
@@ -88,7 +113,7 @@ export function renderTraefikLabels(
       default:
         addRouter(
           labels,
-          serviceName,
+          `${serviceName}-https`,
           serviceName,
           rule,
           true,
