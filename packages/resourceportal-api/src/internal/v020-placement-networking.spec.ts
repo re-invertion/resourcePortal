@@ -133,7 +133,7 @@ describe("v0.2 tenant placement and App Group network rendering", () => {
             name: "public-web",
             httpEndpoints: [
               {
-                id: "endpoint-1",
+                id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
                 name: "http",
                 containerPort: 8080,
                 protocolMode: "HTTPS",
@@ -223,7 +223,7 @@ describe("v0.2 tenant placement and App Group network rendering", () => {
             name: "internal-web",
             httpEndpoints: [
               {
-                id: "endpoint-2",
+                id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
                 name: "http",
                 containerPort: 8080,
                 protocolMode: "HTTP",

@@ -13,7 +13,7 @@ function snapshot() {
       runtimeState: "Stopped", runtimeDraftRevision: 1,
     },
     singleApps: [{
-      id: "app-1", name: "web", image: "nginx:alpine",
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "web", image: "nginx:alpine",
       registryId: null, desiredReplicas: 1, runtimeState: "Running",
       resources: { cpu: "0.5", memoryBytes: "2147483648", gpu: 0 },
       environment: {}, variables: [], secrets: [], configs: [],
@@ -21,7 +21,7 @@ function snapshot() {
       workingDir: null, user: null, readOnlyRootFilesystem: false,
       stopGracePeriodSeconds: 30, restartPolicy: {}, updatePolicy: {},
       httpEndpoints: [{
-        id: "endpoint-1", name: "public", containerPort: 8080,
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "public", containerPort: 8080,
         protocolMode: "HTTPS",
         domains: [{
           id: DOMAIN, hostname: "app.example.com", tlsEnabled: true,

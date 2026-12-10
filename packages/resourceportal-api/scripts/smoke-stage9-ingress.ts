@@ -7,6 +7,7 @@ import { StackRuntimeService } from "../src/internal/stack-runtime.service";
 import {
   appGroupNetworkName,
   legacyAppGroupIngressNetworkName,
+  traefikEndpointObjectName,
 } from "../src/internal/traefik-routing";
 import { WorkerModule } from "../src/worker.module";
 
@@ -127,6 +128,9 @@ async function main() {
     { method: "POST", userId, body: { name: "public-http", containerPort: 80, protocolMode: "HTTP" } },
   );
   const httpEndpointId = stringField(httpEndpoint, "id");
+  const httpsRouter = `${traefikEndpointObjectName(singleAppId, endpointId)}-https`;
+  const httpRouter = `${traefikEndpointObjectName(singleAppId, httpEndpointId)}-http`;
+  const serviceObject = traefikEndpointObjectName(singleAppId, endpointId);
   const customRoot = await api<JsonObject>(
     `/tenants/${tenantId}/domains/custom-root-domains`,
     {
@@ -201,21 +205,21 @@ async function main() {
   const deployedLabels = await serviceLabels(serviceName);
   expectLabel(
     deployedLabels,
-    "traefik.http.routers.nginx-public.rule",
+    `traefik.http.routers.${httpsRouter}.rule`,
     `Host(\`${hostname}\`)`,
   );
-  expectLabel(deployedLabels, "traefik.http.routers.nginx-public.tls", "true");
+  expectLabel(deployedLabels, `traefik.http.routers.${httpsRouter}.tls`, "true");
   expectLabel(
     deployedLabels,
-    "traefik.http.routers.nginx-public.tls.certresolver",
+    `traefik.http.routers.${httpsRouter}.tls.certresolver`,
     resolver,
   );
   expectLabel(
     deployedLabels,
-    "traefik.http.services.nginx-public.loadbalancer.server.port",
+    `traefik.http.services.${serviceObject}.loadbalancer.server.port`,
     "80",
   );
-  expectLabel(deployedLabels, "traefik.http.routers.nginx-public-http.rule", `Host(\`${httpHostname}\`)`);
+  expectLabel(deployedLabels, `traefik.http.routers.${httpRouter}.rule`, `Host(\`${httpHostname}\`)`);
 
   // The CI runner uses a real Traefik process, not the zero-replica anchor
   // used by other Swarm checks. This extra service is never deployed outside
@@ -254,7 +258,7 @@ async function main() {
   await changeRuntime(appGroupRuntimePath, "start", userId);
   await reconcileIngressOnce();
   await expectReplicas(serviceName, 1);
-  expectLabel(await serviceLabels(serviceName), "traefik.http.routers.nginx-public.rule", `Host(\`${hostname}\`)`);
+  expectLabel(await serviceLabels(serviceName), `traefik.http.routers.${httpsRouter}.rule`, `Host(\`${hostname}\`)`);
   await expectRealTraefikHttp(httpHostname, 200, "restored running app");
 
   await changeRuntime(singleAppRuntimePath, "stop", userId);
@@ -266,7 +270,7 @@ async function main() {
   await changeRuntime(singleAppRuntimePath, "start", userId);
   await reconcileIngressOnce();
   await expectReplicas(serviceName, 1);
-  expectLabel(await serviceLabels(serviceName), "traefik.http.routers.nginx-public.rule", `Host(\`${hostname}\`)`);
+  expectLabel(await serviceLabels(serviceName), `traefik.http.routers.${httpsRouter}.rule`, `Host(\`${hostname}\`)`);
   await expectRealTraefikHttp(httpHostname, 200, "restored running app");
 
   // A runtime start/stop is not a new deployment revision. Stage9 must
@@ -295,7 +299,7 @@ async function main() {
   await expectDeploymentStatus(userId, redeploymentId, "Succeeded");
   await reconcileIngressOnce();
   await expectReplicas(serviceName, 1);
-  expectLabel(await serviceLabels(serviceName), "traefik.http.routers.nginx-public.rule", `Host(\`${hostname}\`)`);
+  expectLabel(await serviceLabels(serviceName), `traefik.http.routers.${httpsRouter}.rule`, `Host(\`${hostname}\`)`);
   await expectRealTraefikHttp(httpHostname, 200, "restored running app");
 
   await api(`/tenants/${tenantId}/domains/${domainId}`, {

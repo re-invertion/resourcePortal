@@ -223,7 +223,7 @@ const commands = {
     ["node", "--check", "scripts/run-mcp-oauth-consent-browser-e2e.mjs"],
   ],
   "domains": [
-    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/domains/domains.service.spec.ts", "src/domains/domains-certificate-diagnostics.spec.ts", "src/domains/domains-certificate-controller.spec.ts", "src/domains/domain-publication.spec.ts", "src/internal/deployment-domain-ownership.spec.ts", "src/internal/deployment-tls-recovery.spec.ts", "src/internal/deployment-stopped-resource-domain.spec.ts", "src/internal/ingress-reconciler.service.spec.ts", "src/internal/domain-certificate-reconciler.service.spec.ts", "src/internal/traefik-certificate-observer.service.spec.ts", "src/operations/executors/domain-operation.executors.spec.ts", "src/platform-dns/cloudflare-tenant-oauth.service.spec.ts"],
+    ["npm", "--workspace", "@resource-portal/api", "test", "--", "src/domains/domains.service.spec.ts", "src/domains/domains-certificate-diagnostics.spec.ts", "src/domains/domains-certificate-controller.spec.ts", "src/domains/domain-publication.spec.ts", "src/internal/deployment-domain-ownership.spec.ts", "src/internal/deployment-tls-recovery.spec.ts", "src/internal/deployment-stopped-resource-domain.spec.ts", "src/internal/traefik-routing.spec.ts", "src/internal/stack-runtime-traefik.spec.ts", "src/internal/ingress-reconciler.service.spec.ts", "src/internal/domain-certificate-reconciler.service.spec.ts", "src/internal/traefik-certificate-observer.service.spec.ts", "src/operations/executors/domain-operation.executors.spec.ts", "src/platform-dns/cloudflare-tenant-oauth.service.spec.ts"],
     ["npm", "--workspace", "@resource-portal/web", "test", "--", "src/pages/tenant-storage-pages.test.tsx", "src/pages/tenant-domain-tls-recovery.test.tsx", "src/pages/app-group/domain-preflight.test.tsx", "src/pages/section12-domain-workspaces.test.tsx"],
   ],
   "applications": [
@@ -521,6 +521,7 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/internal\/deployment-tls-recovery\.spec\.ts$/, ["domains", "security", "deployment-rollout"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/domain-operation\.executors(?:\.spec)?\.ts$/, ["domains", "operations", "security"]],
   [/^packages\/resourceportal-web\/src\/pages\/tenant-domain-tls-recovery\.test\.tsx$/, ["domains", "tenant-ux-patch", "security"]],
+  [/^packages\/resourceportal-api\/src\/internal\/(?:traefik-routing(?:\.spec)?|stack-runtime-traefik\.spec)\.ts$/, ["domains", "deployment-rollout", "security"]],
   [/^packages\/resourceportal-api\/src\/internal\/deployment-execution\.service\.ts$/, ["deployment-rollout", "domains", "gpu-security", "quota-security", "registry-auth", "worker"]],
   [/^packages\/resourceportal-api\/src\/internal\/deployment-stopped-resource-domain\.spec\.ts$/, ["domains"]],
   [/^packages\/resourceportal-api\/src\/internal\/deployment-cpu-validation\.spec\.ts$/, ["quota-security", "registry-auth", "worker"]],

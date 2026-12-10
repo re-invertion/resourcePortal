@@ -44,10 +44,12 @@ function deployedAppGroup(
     ],
     singleApps: [
       {
+        id: "44444444-4444-4444-8444-444444444444",
         name: "web-app",
         pendingDeletion: false,
         httpEndpoints: [
           {
+            id: "55555555-5555-4555-8555-555555555555",
             name: "public",
             containerPort: 8080,
             protocolMode: "HTTP_REDIRECT_TO_HTTPS",
@@ -190,7 +192,7 @@ describe("IngressReconcilerService v0.2 single App Group network", () => {
       serviceName: "rp_11111111_1111_4111_8111_111111111111_web_app",
       desiredLabels: {
         "traefik.swarm.network": networkName,
-        "traefik.http.routers.web-app-public-http.rule":
+        "traefik.http.routers.rp-44444444-4444-4444-8444-444444444444-55555555-5555-4555-8555-555555555555-http.rule":
           "Host(`app.example.com`)",
       },
     });
@@ -199,6 +201,34 @@ describe("IngressReconcilerService v0.2 single App Group network", () => {
       required: false,
     });
     expect(result).toEqual({ checked: 1, changed: 1, failed: 0 });
+  });
+
+  it("does not share Traefik object names for identical display names across App Groups", async () => {
+    const first = deployedAppGroup("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    const second = deployedAppGroup("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    second.singleApps[0] = {
+      ...second.singleApps[0],
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      httpEndpoints: [{
+        ...second.singleApps[0].httpEndpoints[0],
+        id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      }],
+    };
+    const { runtime, service } = serviceFor([first, second]);
+
+    await service.reconcileBatch();
+
+    const [firstCall, secondCall] = runtime.reconcileTraefikLabels.mock.calls.map(
+      (call) => call[0],
+    );
+    expect(firstCall.serviceName).not.toBe(secondCall.serviceName);
+    const traefikKeys = (labels: Record<string, string>) =>
+      Object.keys(labels).filter((key) => key.startsWith("traefik.http"));
+    expect(
+      traefikKeys(firstCall.desiredLabels).filter((key) =>
+        traefikKeys(secondCall.desiredLabels).includes(key),
+      ),
+    ).toEqual([]);
   });
 
   it("keeps the shared App Group overlay for a private group but removes Traefik routing and legacy ingress", async () => {
@@ -232,6 +262,7 @@ describe("IngressReconcilerService v0.2 single App Group network", () => {
   it("keeps private siblings on the same App Group network without publishing them through Traefik", async () => {
     const appGroup = deployedAppGroup();
     appGroup.singleApps.push({
+      id: "66666666-6666-4666-8666-666666666666",
       name: "internal-api",
       pendingDeletion: false,
       httpEndpoints: [],
@@ -380,7 +411,7 @@ describe("#394 stopped/running/redeploy ingress lifecycle", () => {
     await service.reconcileBatch({ appGroupId: group.id });
     const published = runtime.reconcileTraefikLabels.mock.lastCall?.[0];
     expect(published?.serviceName).toBe(serviceName);
-    expect(published?.desiredLabels["traefik.http.routers.web-app-public-http.rule"]).toBe("Host(`app.example.com`)");
+    expect(published?.desiredLabels["traefik.http.routers.rp-44444444-4444-4444-8444-444444444444-55555555-5555-4555-8555-555555555555-http.rule"]).toBe("Host(`app.example.com`)");
     expect(runtime.reconcileAppGroupNetwork).toHaveBeenLastCalledWith({ networkName, traefikRequired: true });
 
     // Once the app is stopped, the reconciler revokes its router again.

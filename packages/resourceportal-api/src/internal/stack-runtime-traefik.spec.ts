@@ -10,6 +10,7 @@ vi.mock("node:child_process", () => ({
 }));
 
 import { StackRuntimeService } from "./stack-runtime.service";
+import { renderTraefikLabels } from "./traefik-routing";
 
 function dockerProcess(stdout = "", exitCode = 0, stderr = "") {
   const child = new EventEmitter() as EventEmitter & {
@@ -194,6 +195,56 @@ describe("StackRuntimeService v0.2 App Group networking", () => {
         "rp_stack_web",
       ],
       { stdio: ["ignore", "pipe", "pipe"] },
+    );
+  });
+
+  it("migrates legacy name-based router and service labels to immutable-ID labels", async () => {
+    const appId = "11111111-1111-4111-8111-111111111111";
+    const endpointId = "22222222-2222-4222-8222-222222222222";
+    const objectName = `rp-${appId}-${endpointId}`;
+    const desiredLabels = renderTraefikLabels({
+      id: appId,
+      name: "web",
+      httpEndpoints: [{
+        id: endpointId,
+        name: "public",
+        containerPort: 8080,
+        protocolMode: "HTTPS",
+        domains: [{ hostname: "app.example.com" }],
+      }],
+    });
+
+    spawnMock
+      .mockImplementationOnce(() =>
+        dockerProcess(
+          JSON.stringify({
+            "traefik.enable": "true",
+            "traefik.http.services.web-public.loadbalancer.server.port": "8080",
+            "traefik.http.routers.web-public.rule":
+              "Host(`old.example.com`)",
+            "traefik.http.routers.web-public.service": "web-public",
+            "traefik.http.routers.web-public.tls": "true",
+          }),
+        ),
+      )
+      .mockImplementationOnce(() => dockerProcess());
+
+    const result = await service().reconcileTraefikLabels({
+      serviceName: "rp_stack_web",
+      desiredLabels: desiredLabels ?? {},
+    });
+
+    expect(result).toEqual({ success: true, changed: true });
+    const args = spawnMock.mock.calls[1]?.[1] as string[];
+    expect(args).toContain("traefik.http.services.web-public.loadbalancer.server.port");
+    expect(args).toContain("traefik.http.routers.web-public.rule");
+    expect(args).toContain("traefik.http.routers.web-public.service");
+    expect(args).toContain("traefik.http.routers.web-public.tls");
+    expect(args).toContain(
+      `traefik.http.services.${objectName}.loadbalancer.server.port=8080`,
+    );
+    expect(args).toContain(
+      `traefik.http.routers.${objectName}-https.rule=Host(\`app.example.com\`)`,
     );
   });
 
