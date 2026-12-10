@@ -4,7 +4,8 @@ import type {NodeLanProof} from "./remote-lan-activation-proof";
 const taskId=/^[a-z0-9]{12,64}$/;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const maxAge=REMOTE_LAN_PROOF_MAX_AGE_MS;
-export type NodeLanSnapshot={taskId:string;observedAtMs:number;attachmentIds:string[];proofs:NodeLanProof[]};
+export type NodeLanSnapshot={taskId:string;observedAtMs:number;attachmentIds:string[];
+  cleanupComplete:boolean;proofs:NodeLanProof[]};
 
 /**
  * Docker service logs are authenticated by the manager's Docker API, not
@@ -19,7 +20,8 @@ export function parseNodeLanServiceLogs(logs:string, expectedTasks:readonly stri
     new Set(expectedTasks).size!==expectedTasks.length)
     throw new Error("No unambiguous running global node agents");
   if(logs.length>2_000_000)throw new Error("Oversized node proof log");
-  const states=new Map<string,{observedAtMs:number;attachmentIds:string[];proofs:NodeLanProof[]}>();
+  const states=new Map<string,{observedAtMs:number;attachmentIds:string[];
+    cleanupComplete:boolean;proofs:NodeLanProof[]}>();
   const pending=new Map<string,NodeLanProof[]>();
   const expected=new Set(expectedTasks);
   const shortIds=new Map<string,string|null>();
@@ -57,7 +59,8 @@ export function parseNodeLanServiceLogs(logs:string, expectedTasks:readonly stri
       const existing=states.get(task);
       if(!existing||(obj.observedAtMs as number)>=existing.observedAtMs)
         states.set(task,{observedAtMs:obj.observedAtMs as number,
-          attachmentIds:obj.attachmentIds as string[],proofs:(pending.get(task)??[])
+          attachmentIds:obj.attachmentIds as string[],cleanupComplete:obj.cleanupComplete===true,
+          proofs:(pending.get(task)??[])
             .filter(p=>Number.isSafeInteger(p.observedAtMs)&&
               p.observedAtMs>=(obj.observedAtMs as number)-10_000&&
               p.observedAtMs<=(obj.observedAtMs as number)+1000)});

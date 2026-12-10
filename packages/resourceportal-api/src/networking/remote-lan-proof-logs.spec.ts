@@ -7,7 +7,8 @@ const log=(task:string,marker:string,data:unknown)=>
   `resourceportal-control-plane_remote-lan-node.0.${task}@node1 | 2026-10-25T09:00:00Z [Nest] LOG [RemoteLanNode] RP_LAN_NODE_${marker}_V1 ${JSON.stringify({nodeTaskId:task,...(data as object)})}`;
 const cycle=(task:string,attachments:string[],proofs:unknown[]=[])=>[
   ...proofs.map(p=>log(task,"PROOF",p)),
-  log(task,"RECONCILE",{observedAtMs:now-1000,attachmentIds:attachments})
+  log(task,"RECONCILE",{observedAtMs:now-1000,attachmentIds:attachments,
+    cleanupComplete:true})
 ].join("\n");
 describe("Docker Swarm authenticated global node observations",()=>{
   it("accepts fresh markers from every current agent and pairs proof to its cycle",()=>{
@@ -28,7 +29,8 @@ describe("Docker Swarm authenticated global node observations",()=>{
       JSON.stringify({nodeTaskId:full,...payload});
     const proof={attachmentId,observedAtMs:now-1100,source:"node-agent"};
     const logs=line("PROOF",proof)+"\n"+
-      line("RECONCILE",{observedAtMs:now-1000,attachmentIds:[attachmentId]});
+      line("RECONCILE",{observedAtMs:now-1000,attachmentIds:[attachmentId],
+        cleanupComplete:true});
     const parsed=parseNodeLanServiceLogs(logs,[full],now);
     expect(parsed[0].taskId).toBe(full);
     expect(parsed[0].proofs).toEqual([{nodeTaskId:full,...proof}]);
@@ -67,7 +69,15 @@ describe("Docker Swarm authenticated global node observations",()=>{
   });
   it("latest successful reconcile supersedes earlier attached state",()=>{
     const data=cycle(task1,[attachmentId])+"\n"+
-      log(task1,"RECONCILE",{observedAtMs:now,attachmentIds:[]});
+      log(task1,"RECONCILE",{observedAtMs:now,attachmentIds:[],
+        cleanupComplete:true});
     expect(parseNodeLanServiceLogs(data,[task1],now)[0].attachmentIds).toEqual([]);
+  });
+  it("fails closed when the node reports an incomplete cleanup cycle",()=>{
+    const data=log(task1,"RECONCILE",{observedAtMs:now-1000,attachmentIds:[]});
+    expect(parseNodeLanServiceLogs(data,[task1],now)[0].cleanupComplete).toBe(false);
+    const complete=log(task1,"RECONCILE",{observedAtMs:now-1000,attachmentIds:[],
+      cleanupComplete:true});
+    expect(parseNodeLanServiceLogs(complete,[task1],now)[0].cleanupComplete).toBe(true);
   });
 });

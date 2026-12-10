@@ -51,6 +51,7 @@ export function reconcileNodeLanDhcp<T extends {
   nowMs: number,
   onStopped: (attachmentId: string) => void,
   transportMatches?: (entry: T) => boolean,
+  onAttachFailure?: (target: NodeLanTarget, error: unknown) => void,
 ): void {
   revokeNodeLanState(managed, desired, pids, (entry) => {
     const key = entry.target.id + ":" + entry.target.attachment.attachmentId;
@@ -66,12 +67,26 @@ export function reconcileNodeLanDhcp<T extends {
       onStopped(entry.target.attachment.attachmentId);
     }
   }, links, remove, transportMatches);
+  const failures: Array<{ target: NodeLanTarget; error: unknown }> = [];
   for (const [key, target] of desired) {
     if (managed.has(key)) continue;
     const last = restartAt.get(key);
     if ((target.attachment.addressMode ?? "DHCP") === "DHCP" &&
         last !== undefined &&
         !shouldRestartDhcp("DHCP", null, last, nowMs)) continue;
-    managed.set(key, attach(target));
+    try {
+      managed.set(key, attach(target));
+    } catch (error) {
+      // One broken attachment must not prevent independent siblings from
+      // reaching their own verified proof. Fail closed only for this target.
+      onAttachFailure?.(target, error);
+      failures.push({ target, error });
+    }
   }
+  if (failures.length)
+    throw new AggregateError(
+      failures.map(failure => failure.error),
+      "LAN attachment grants failed for " + failures.map(({ target }) =>
+        target.attachment.attachmentId).join(", "),
+    );
 }

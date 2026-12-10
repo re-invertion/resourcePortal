@@ -93,6 +93,39 @@ describe("LAN DHCP process recovery", () => {
     expect(managed.has(key)).toBe(true);
   });
 
+  it("isolates one failed grant from independently healthy siblings", () => {
+    const ids = [
+      "11111111-1111-4111-8111-111111111111",
+      "22222222-2222-4222-8222-222222222222",
+      "33333333-3333-4333-8333-333333333333",
+    ];
+    const targets = ids.map((id, index) => ({
+      id: "container" + index, pid: 50 + index,
+      attachment: { attachmentId: id, addressMode: "Static" },
+      tunnel: {},
+    })) as NodeLanTarget[];
+    const desired = new Map(targets.map(target =>
+      [target.id + ":" + target.attachment.attachmentId, target]));
+    const managed = new Map<string, {
+      target: NodeLanTarget; device: string; dhcp: null;
+    }>();
+    const failed = targets[1];
+    const attached = vi.fn((target: NodeLanTarget) => {
+      if (target === failed)
+        throw new Error("ip link add failed (exit 1): Address already in use");
+      return { target, device: "rp-a-12345678", dhcp: null };
+    });
+    const onFailure = vi.fn();
+    expect(() => reconcileNodeLanDhcp(managed, desired, [], () => {},
+      () => [], () => {}, attached, new Map(), 100_000, () => {},
+      undefined, onFailure)).toThrow(/LAN attachment grants failed/);
+    expect(managed.size).toBe(2);
+    expect(managed.has(failed.id + ":" + failed.attachment.attachmentId)).toBe(false);
+    expect(attached).toHaveBeenCalledTimes(3);
+    expect(onFailure).toHaveBeenCalledTimes(1);
+    expect(onFailure.mock.calls[0][0]).toBe(failed);
+  });
+
   it("runner keeps DHCP retries alive and reinitializes only RP-owned endpoints", () => {
     const source = readFileSync(join(__dirname, "remote-lan-node.runner.ts"), "utf8");
     expect(source).toContain('"-f", "-i", device, "-s", SCRIPT');
@@ -110,6 +143,9 @@ describe("LAN DHCP process recovery", () => {
     expect(source).toContain('unlinkSync("/run/resourceportal-remote-lan/" + device)');
     expect(source).toContain('RP_LAN_NODE_PROOF_V1');
     expect(source).toContain("LAN evidence pending for attachment");
+    expect(source).toContain("LAN grant failed for attachment");
+    expect(source).toContain("attachFailures");
+    expect(source).toContain("reconcileFailure");
   });
 });
 
