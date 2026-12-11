@@ -283,7 +283,7 @@ async function deleteAppGroupThroughFinalDialog(page, appGroupId, appGroupName) 
     new RegExp(`/tenants/${state.tenantId}/operations/[0-9a-f-]+$`),
   );
   await page.getByRole("heading", { name: "Summary", level: 2 }).waitFor();
-  await page.getByText("APP GROUP DELETE", { exact: false }).waitFor();
+  await page.getByRole("heading", { name: "APP GROUP DELETE" }).waitFor();
 }
 
 function appGroupIdFromUrl(url) {
