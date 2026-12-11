@@ -68,29 +68,57 @@ export class AppGroupDeleteOperationExecutor implements OperationExecutor {
       );
     }
 
-    const deleted = allocations > 0
-      ? await this.prisma.$transaction(async (tx) => {
-          // Reserve and release paths share one transaction-wide lock.
-          await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
-          const group = await tx.appGroup.findFirst({
-            where: { id: appGroupId, tenantId, status: "Deleting" },
-            select: { id: true },
-          });
-          if (!group) return { count: 0 };
-          await tx.gpuDevice.updateMany({
-            where: { allocatedSingleApp: { appGroupId } },
-            data: {
-              allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
-            },
-          });
-          // The FK cascade and GPU release succeed or roll back together.
-          return tx.appGroup.deleteMany({
-            where: { id: appGroupId, tenantId, status: "Deleting" },
-          });
-        })
-      : await this.prisma.appGroup.deleteMany({
-          where: { id: appGroupId, tenantId, status: "Deleting" },
+    const deleted = await this.prisma.$transaction(async (tx) => {
+      // Reserve and release paths share one transaction-wide lock.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
+      const group = await tx.appGroup.findFirst({
+        where: { id: appGroupId, tenantId, status: "Deleting" },
+        select: { id: true },
+      });
+      if (!group) return { count: 0 };
+
+      // Config/Variable/Secret attachments reference their parent with
+      // onDelete: Restrict while the parent cascades from the App Group. Delete
+      // the group-owned bindings first so PostgreSQL cannot hit the historical
+      // P2003 ConfigAttachment_configId_fkey during the cascade.
+      await tx.configAttachment.deleteMany({
+        where: {
+          OR: [
+            { config: { appGroupId } },
+            { singleApp: { appGroupId } },
+          ],
+        },
+      });
+      await tx.variableAttachment.deleteMany({
+        where: {
+          OR: [
+            { variable: { appGroupId } },
+            { singleApp: { appGroupId } },
+          ],
+        },
+      });
+      await tx.secretAttachment.deleteMany({
+        where: {
+          OR: [
+            { secret: { appGroupId } },
+            { singleApp: { appGroupId } },
+          ],
+        },
+      });
+
+      if (allocations > 0) {
+        await tx.gpuDevice.updateMany({
+          where: { allocatedSingleApp: { appGroupId } },
+          data: {
+            allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
+          },
         });
+      }
+      // The FK cascade and GPU release succeed or roll back together.
+      return tx.appGroup.deleteMany({
+        where: { id: appGroupId, tenantId, status: "Deleting" },
+      });
+    });
     if (deleted.count === 0) {
       const remaining = await this.prisma.appGroup.findFirst({
         where: { id: appGroupId, tenantId },

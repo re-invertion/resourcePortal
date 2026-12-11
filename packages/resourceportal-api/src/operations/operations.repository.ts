@@ -37,6 +37,24 @@ export class OperationsRepository {
     `);
   }
 
+  async listOperationsForResource(
+    tenantId: string,
+    resourceType: string,
+    resourceId: string,
+    limit = 100,
+  ) {
+    const safeLimit = Math.min(250, Math.max(1, Math.floor(limit)));
+    return this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
+      SELECT *
+      FROM "Operation"
+      WHERE "tenantId" = ${tenantId}::uuid
+        AND "resourceType" = ${resourceType}
+        AND "resourceId" = ${resourceId}::uuid
+      ORDER BY "createdAt" DESC
+      LIMIT ${safeLimit}
+    `);
+  }
+
   async listPlatformOperations(limit = 100) {
     const safeLimit = Math.min(250, Math.max(1, Math.floor(limit)));
     return this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
@@ -648,6 +666,7 @@ type OperationSqlClient = Pick<Prisma.TransactionClient, "$queryRaw">;
 export async function createOperationWithClient(
   client: OperationSqlClient,
   input: CreateOperationInput,
+  options?: { allowActorChangeOnReplay?: boolean },
 ) {
   const id = randomUUID();
   const eventId = randomUUID();
@@ -745,12 +764,86 @@ export async function createOperationWithClient(
   if (idempotencyKey && operation.id !== id && (
     operation.resourceType !== input.resourceType ||
     operation.resourceId !== resourceId ||
-    operation.createdBy !== input.createdBy ||
+    (!options?.allowActorChangeOnReplay && operation.createdBy !== input.createdBy) ||
     canonicalJson(operation.input) !== canonicalJson(input.input ?? {})
   )) {
     throw new ConflictException("Idempotency-Key was already used for a different operation");
   }
   return operation;
+}
+
+/**
+ * Creates the APP_GROUP_DELETE operation or revives its idempotent row when the
+ * previous attempt already reached a terminal state. The App Group delete
+ * endpoint must never report success for a dead operation, and a repeated
+ * DELETE must remain able to recover a stranded group without a duplicate row.
+ */
+export async function createOrRequeueAppGroupDeleteOperation(
+  client: OperationSqlClient,
+  input: CreateOperationInput,
+) {
+  const operation = await createOperationWithClient(client, input, {
+    allowActorChangeOnReplay: true,
+  });
+
+  if (["Pending", "Running", "RollingBack"].includes(operation.status)) {
+    return { operation, queued: false, recovered: false };
+  }
+
+  const maxAttempts = Math.max(
+    operation.maxAttempts,
+    Math.max(1, Math.floor(input.maxAttempts ?? 5)),
+  );
+  const rows = await client.$queryRaw<OperationRecord[]>(Prisma.sql`
+    UPDATE "Operation"
+    SET
+      "status" = 'Pending'::"OperationStatus",
+      "phase" = NULL,
+      "attempt" = 0,
+      "maxAttempts" = ${maxAttempts},
+      "nextAttemptAt" = NOW(),
+      "errorCode" = NULL,
+      "errorMessage" = NULL,
+      "leaseOwner" = NULL,
+      "leaseExpiresAt" = NULL,
+      "heartbeatAt" = NULL,
+      "startedAt" = NULL,
+      "completedAt" = NULL,
+      "result" = NULL
+    WHERE "id" = ${operation.id}::uuid
+      AND "tenantId" IS NOT DISTINCT FROM ${input.tenantId}::uuid
+      AND "type" = ${input.type}
+      AND "status" IN (
+        'Succeeded'::"OperationStatus",
+        'Failed'::"OperationStatus",
+        'RolledBack'::"OperationStatus",
+        'RollbackFailed'::"OperationStatus"
+      )
+    RETURNING *
+  `);
+  const requeued = rows[0];
+  if (!requeued) {
+    throw new ConflictException(
+      "App Group deletion operation is already being recovered",
+    );
+  }
+
+  await client.$queryRaw(Prisma.sql`
+    INSERT INTO "OperationEvent" (
+      "id", "operationId", "phase", "level", "event", "message", "details"
+    ) VALUES (
+      ${randomUUID()}::uuid, ${operation.id}::uuid, NULL, 'Info',
+      'OperationRequeued',
+      'Terminal operation revived for a repeated App Group delete request',
+      ${JSON.stringify({
+        previousStatus: operation.status,
+        previousAttempt: operation.attempt,
+        previousErrorCode: operation.errorCode,
+      })}::jsonb
+    )
+  `);
+
+  return { operation: requeued, queued: true, recovered: true };
 }
 
 function canonicalJson(value: unknown): string {

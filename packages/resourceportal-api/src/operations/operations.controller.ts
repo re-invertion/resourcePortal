@@ -7,6 +7,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
 } from "@nestjs/common";
 import { CurrentUser } from "../auth/current-user.decorator";
 import { AuthenticatedUser } from "../auth/types";
@@ -19,8 +20,16 @@ export class OperationsController {
 
   @RequirePermissions("operation.read")
   @Get()
-  listOperations(@Param("tenantId", ParseUUIDPipe) tenantId: string) {
-    return this.operations.list(tenantId);
+  listOperations(
+    @Param("tenantId", ParseUUIDPipe) tenantId: string,
+    @Query("resourceType") resourceType?: string,
+    @Query("resourceId") resourceId?: string,
+    @Query("limit") limit?: string,
+  ) {
+    if (resourceType === undefined && resourceId === undefined && limit === undefined) {
+      return this.operations.list(tenantId);
+    }
+    return this.operations.list(tenantId, { resourceType, resourceId, limit });
   }
 
   @RequirePermissions("operation.read")

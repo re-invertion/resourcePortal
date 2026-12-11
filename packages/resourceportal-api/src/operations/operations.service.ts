@@ -9,6 +9,8 @@ import { OperationEventBus } from "./operation-event-bus";
 import type { OperationRecord, OperationType } from "./operation.types";
 import { OperationsRepository } from "./operations.repository";
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export type EnqueueOperationInput = {
   type: OperationType;
   tenantId: string | null;
@@ -44,8 +46,31 @@ export class OperationsService {
     return operation;
   }
 
-  list(tenantId: string) {
-    return this.repository.listOperations(tenantId);
+  list(
+    tenantId: string,
+    filters: { resourceType?: string; resourceId?: string; limit?: string } = {},
+  ) {
+    const limit = filters.limit === undefined ? undefined : Number(filters.limit);
+    if (filters.resourceType || filters.resourceId) {
+      if (!filters.resourceType || !filters.resourceId) {
+        throw new BadRequestException(
+          "resourceType and resourceId must be provided together",
+        );
+      }
+      if (!UUID_PATTERN.test(filters.resourceId)) {
+        throw new BadRequestException("resourceId must be a UUID");
+      }
+      return this.repository.listOperationsForResource(
+        tenantId,
+        filters.resourceType,
+        filters.resourceId,
+        Number.isFinite(limit) ? limit : undefined,
+      );
+    }
+    return this.repository.listOperations(
+      tenantId,
+      Number.isFinite(limit) ? limit : undefined,
+    );
   }
 
   listPlatform() {
