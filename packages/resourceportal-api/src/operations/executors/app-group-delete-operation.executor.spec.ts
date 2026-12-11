@@ -45,6 +45,9 @@ describe("AppGroupDeleteOperationExecutor", () => {
         findFirst: vi.fn().mockResolvedValue({ id: operation.resourceId }),
         deleteMany: vi.fn().mockImplementation(() => { calls.push("delete"); return { count: 1 }; }),
       },
+      configAttachment: { deleteMany: vi.fn().mockImplementation(() => { calls.push("configAttachment"); }) },
+      variableAttachment: { deleteMany: vi.fn().mockImplementation(() => { calls.push("variableAttachment"); }) },
+      secretAttachment: { deleteMany: vi.fn().mockImplementation(() => { calls.push("secretAttachment"); }) },
       gpuDevice: {
         updateMany: vi.fn().mockImplementation(() => { calls.push("release"); return { count: 1 }; }),
       },
@@ -68,7 +71,14 @@ describe("AppGroupDeleteOperationExecutor", () => {
     await expect(executor.execute(operation)).resolves.toMatchObject({
       result: { deleted: true, runtimeChanged: true },
     });
-    expect(calls).toEqual(["verify", "release", "delete"]);
+    expect(calls).toEqual([
+      "verify",
+      "configAttachment",
+      "variableAttachment",
+      "secretAttachment",
+      "release",
+      "delete",
+    ]);
     expect(tx.gpuDevice.updateMany).toHaveBeenCalledWith({
       where: { allocatedSingleApp: { appGroupId: operation.resourceId } },
       data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
@@ -77,6 +87,17 @@ describe("AppGroupDeleteOperationExecutor", () => {
   });
 
   it("removes runtime state before deleting the App Group row", async () => {
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
+      appGroup: {
+        findFirst: vi.fn().mockResolvedValue({ id: operation.resourceId }),
+        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
+      configAttachment: { deleteMany: vi.fn() },
+      variableAttachment: { deleteMany: vi.fn() },
+      secretAttachment: { deleteMany: vi.fn() },
+      gpuDevice: { updateMany: vi.fn() },
+    };
     const prisma = {
       gpuDevice: { count: vi.fn().mockResolvedValue(0) },
       appGroup: {
@@ -85,8 +106,9 @@ describe("AppGroupDeleteOperationExecutor", () => {
           name: "demo",
           status: "Deleting",
         }),
-        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+        deleteMany: vi.fn(),
       },
+      $transaction: vi.fn((cb: (client: unknown) => unknown) => cb(tx)),
     };
     const runtime = {
       removeAppGroupRuntime: vi.fn().mockResolvedValue({
@@ -109,16 +131,23 @@ describe("AppGroupDeleteOperationExecutor", () => {
     });
 
     expect(runtime.removeAppGroupRuntime).toHaveBeenCalledWith(operation.resourceId);
-    expect(prisma.appGroup.deleteMany).toHaveBeenCalledWith({
+    expect(tx.configAttachment.deleteMany.mock.invocationCallOrder[0])
+      .toBeLessThan(tx.appGroup.deleteMany.mock.invocationCallOrder[0]);
+    expect(tx.variableAttachment.deleteMany.mock.invocationCallOrder[0])
+      .toBeLessThan(tx.appGroup.deleteMany.mock.invocationCallOrder[0]);
+    expect(tx.secretAttachment.deleteMany.mock.invocationCallOrder[0])
+      .toBeLessThan(tx.appGroup.deleteMany.mock.invocationCallOrder[0]);
+    expect(tx.appGroup.deleteMany).toHaveBeenCalledWith({
       where: {
         id: operation.resourceId,
         tenantId: operation.tenantId,
         status: "Deleting",
       },
     });
+    expect(prisma.appGroup.deleteMany).not.toHaveBeenCalled();
     expect(
       runtime.removeAppGroupRuntime.mock.invocationCallOrder[0],
-    ).toBeLessThan(prisma.appGroup.deleteMany.mock.invocationCallOrder[0]);
+    ).toBeLessThan(tx.appGroup.deleteMany.mock.invocationCallOrder[0]);
   });
 
   it("is idempotent when the App Group was already deleted", async () => {

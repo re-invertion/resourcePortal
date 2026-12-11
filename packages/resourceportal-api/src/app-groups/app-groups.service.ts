@@ -31,7 +31,7 @@ import { AuthenticatedUser } from "../auth/types";
 import { PrismaService } from "../prisma/prisma.service";
 import { lockTenantQuota } from "../tenants/quota-concurrency";
 import { mirrorDeploymentOperation } from "../operations/deployment-operation-adapter.service";
-import { createOperationWithClient } from "../operations/operations.repository";
+import { createOrRequeueAppGroupDeleteOperation } from "../operations/operations.repository";
 import { RegistriesService } from "../registries/registries.service";
 import { EncryptionService } from "../security/encryption.service";
 import { SecretStorageService } from "../security/secret-storage.service";
@@ -434,22 +434,7 @@ export class AppGroupsService {
         },
       });
 
-      await tx.auditLogEntry.create({
-        data: {
-          tenantId,
-          tenantName: await this.tenantName(tx, tenantId),
-          actor: actor.id,
-          actorName: actor.displayName,
-          action: "appgroup.delete",
-          resourceType: "AppGroup",
-          resourceId: appGroupId,
-          resourceName: appGroup.name,
-          result: "Success",
-          correlationId: crypto.randomUUID(),
-        },
-      });
-
-      await createOperationWithClient(tx, {
+      const deletion = await createOrRequeueAppGroupDeleteOperation(tx, {
         type: "APP_GROUP_DELETE",
         tenantId,
         resourceType: "AppGroup",
@@ -462,10 +447,37 @@ export class AppGroupsService {
         maxAttempts: 8,
       });
 
-      return result;
+      await tx.auditLogEntry.create({
+        data: {
+          tenantId,
+          tenantName: await this.tenantName(tx, tenantId),
+          actor: actor.id,
+          actorName: actor.displayName,
+          action: "appgroup.delete",
+          resourceType: "AppGroup",
+          resourceId: appGroupId,
+          resourceName: appGroup.name,
+          result: "Success",
+          correlationId: crypto.randomUUID(),
+          changes: {
+            operationId: deletion.operation.id,
+            operationStatus: deletion.operation.status,
+            recoveredTerminalOperation: deletion.recovered,
+          },
+        },
+      });
+
+      return { ...result, deletion };
     });
 
-    return mapAppGroup(updated);
+    return {
+      ...mapAppGroup(updated),
+      deleteOperation: {
+        id: updated.deletion.operation.id,
+        status: updated.deletion.operation.status,
+        recoveredTerminalOperation: updated.deletion.recovered,
+      },
+    };
   }
 
   async listDeployments(tenantId: string, appGroupId: string) {

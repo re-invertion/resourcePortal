@@ -463,6 +463,7 @@ const classifiers = [
   [/^packages\/resourceportal-web\/src\/components\/design-system\/confirm-action\.test\.tsx$/, ["tenant-ux-patch", "reactive-web-state", "security"]],
   [/^packages\/resourceportal-web\/src\/components\/toast\.tsx$/, ["tenant-ux-patch", "reactive-web-state", "security"]],
   [/^packages\/resourceportal-web\/src\/pages\/app-group\/(?:activity(?:\.test)?|activity-scope(?:\.test)?)(?:\.ts|\.tsx)$/, ["applications", "operations", "tenant-ux-patch"]],
+  [/^packages\/resourceportal-web\/src\/pages\/app-group\/settings(?:\.test)?\.tsx$/, ["applications", "operations", "tenant-ux-patch"]],
   [/^packages\/resourceportal-web\/src\/pages\/app-group\/app-edit\.tsx$/, ["applications", "tenant-ux-patch"]],
   [/^packages\/resourceportal-web\/src\/pages\/tenant-access-(?:pages|management)(?:\.test)?\.tsx$/, ["tenant-access", "security", "tenant-ux-patch"]],
   // #399 section 3: group details, inherited permissions and strictly tenant-scoped audit RTL.
@@ -561,6 +562,7 @@ const classifiers = [
   [/^packages\/resourceportal-api\/src\/network-egress\//, ["egress", "networking"]],
   [/^packages\/resourceportal-api\/src\/observability\//, ["observability"]],
   [/^packages\/resourceportal-api\/src\/operations\/operations\.repository(?:\.spec)?\.ts$/, ["operations"]],
+  [/^packages\/resourceportal-api\/src\/operations\/app-group-delete-requeue\.spec\.ts$/, ["operations"]],
   [/^packages\/resourceportal-api\/src\/prisma\/raw-sql-policy\.spec\.ts$/, ["operations"]],
   // ResourceBot billing idempotency is a cross-replica financial security boundary.
   [/^packages\/resourceportal-api\/src\/resource-bot\/resource-bot-(?:billing\.service|reservation-concurrency\.spec)\.ts$/, ["resource-bot", "security"]],

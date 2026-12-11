@@ -20,6 +20,7 @@ it("shows only operations belonging to this group and its app/deployment, never 
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = String(input);
     if (path === "/api/tenants/tenant-a/operations") return json(operations);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if (path === "/api/tenants/tenant-a/app-groups/group-a/single-apps") return json([{ id: "app-a" }]);
     if (path === "/api/tenants/tenant-a/app-groups/group-a/deployments") return json([{ id: "deploy-a" }]);
     return json([]);
@@ -33,6 +34,23 @@ it("shows only operations belonging to this group and its app/deployment, never 
   expect(screen.queryByText("SINGLE APP STOP")).toBeNull();
   expect(screen.queryByText("PLATFORM ACTION")).toBeNull();
   expect(screen.getByRole("link", { name: /SINGLE APP RESTART/ }).getAttribute("href")).toBe("/tenants/tenant-a/operations/op-app-a");
+});
+
+it("#559 shows an older App Group operation even when it falls outside the capped tenant list", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    if (path === "/api/tenants/tenant-a/operations") return json([{ id: "op-new", resourceType: "AppGroup", resourceId: "group-a", type: "APP_GROUP_DEPLOY", status: "Succeeded" }]);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") {
+      return json([{ id: "op-delete", resourceType: "AppGroup", resourceId: "group-a", type: "APP_GROUP_DELETE", status: "Failed", errorMessage: "P2003 ConfigAttachment_configId_fkey" }]);
+    }
+    if (path === "/api/tenants/tenant-a/app-groups/group-a/single-apps") return json([]);
+    if (path === "/api/tenants/tenant-a/app-groups/group-a/deployments") return json([]);
+    return json([]);
+  }));
+  render(<AppGroupActivity tenantId="tenant-a" appGroupId="group-a" />);
+  expect(await screen.findByText("APP GROUP DELETE")).toBeTruthy();
+  expect(screen.getAllByText("Failed").length).toBeGreaterThan(0);
+  expect(screen.getByRole("link", { name: /APP GROUP DELETE/ }).getAttribute("href")).toBe("/tenants/tenant-a/operations/op-delete");
 });
 
 it("fails closed rather than showing whole-tenant operations when relationships cannot load", async () => {
@@ -55,6 +73,7 @@ it("#399 refreshes all three App Group activity relationships with tenant-scoped
       operationReads++;
       return json([{id:"op-group-a",resourceType:"AppGroup",resourceId:"group-a",type:"APP_GROUP_DEPLOY",status:operationReads===1?"Pending":"Succeeded"}]);
     }
+    if(path==="/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a")return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps")return json([{id:"app-a"}]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([{id:"deploy-a"}]);
     throw new Error("Unexpected path "+path);
@@ -79,6 +98,7 @@ it("#399 refuses stale activity when a relationship refresh fails after initial 
       if(++appsReads>1)return new Response("relationship error",{status:503});
       return json([{id:"app-a"}]);
     }
+    if(path.endsWith("/operations?resourceType=AppGroup&resourceId=group-a"))return json([]);
     if(path.endsWith("/deployments"))return json([{id:"deploy-a"}]);
     throw new Error("Unexpected path "+path);
   });
@@ -95,6 +115,7 @@ it("#399 filters only verified App Group activity and clears search and status w
   const fetchMock=vi.fn(async (input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path==="/api/tenants/tenant-a/operations")return json(operations);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps")return json([{id:"app-a"}]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([{id:"deploy-a"}]);
     throw new Error("Unexpected tenant path: "+path);
@@ -116,7 +137,7 @@ it("#399 filters only verified App Group activity and clears search and status w
   expect(screen.getByText("APP GROUP ROLLBACK")).toBeTruthy();
   expect(screen.queryByText("APP GROUP DELETE")).toBeNull();
   expect((screen.getByRole("button",{name:"Clear activity filters"}) as HTMLButtonElement).disabled).toBe(true);
-  expect(fetchMock.mock.calls).toHaveLength(3);
+  expect(fetchMock.mock.calls).toHaveLength(4);
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/tenant-a/")&&(!init?.method||init.method==="GET"))).toBe(true);
 });
 
@@ -125,6 +146,7 @@ it("#399 searches the rendered operation labels with spaces, not only raw unders
     const path=String(input);
     if(path.endsWith("/operations"))return json(operations);
     if(path.endsWith("/single-apps"))return json([{id:"app-a"}]);
+    if(path.endsWith("/operations?resourceType=AppGroup&resourceId=group-a"))return json([]);
     if(path.endsWith("/deployments"))return json([{id:"deploy-a"}]);
     throw new Error("Unexpected path "+path);
   }));
@@ -146,6 +168,7 @@ it("#399 retains a selected status option when refreshed activity no longer has 
       reads++;
       return json([{id:"op-group-a",resourceType:"AppGroup",resourceId:"group-a",type:"APP_GROUP_DEPLOY",status:reads===1?"Pending":"Succeeded"}]);
     }
+    if(path.endsWith("/operations?resourceType=AppGroup&resourceId=group-a"))return json([]);
     if(path.endsWith("/single-apps")||path.endsWith("/deployments"))return json([]);
     throw new Error("Unexpected path "+path);
   }));
@@ -172,6 +195,7 @@ it("#399 sorts only related loaded operations by timestamp, keeps unknown timest
   const fetchMock=vi.fn(async (input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path==="/api/tenants/tenant-a/operations")return json(history);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps"||path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([]);
     throw new Error("Unexpected path "+path);
   });
@@ -204,7 +228,7 @@ it("#399 sorts only related loaded operations by timestamp, keeps unknown timest
     "/tenants/tenant-a/operations/op-new",
   ]);
   expect((screen.getByLabelText("Sort App Group activity") as HTMLSelectElement).value).toBe("loaded");
-  expect(fetchMock.mock.calls).toHaveLength(3);
+  expect(fetchMock.mock.calls).toHaveLength(4);
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/tenant-a/")&&(!init?.method||init.method==="GET"))).toBe(true);
 });
 
@@ -218,6 +242,7 @@ it("#399 UTC activity date window excludes unverified dates, unrelated groups an
   const fetchMock=vi.fn(async (input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path==="/api/tenants/tenant-a/operations")return json(history);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps"||path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([]);
     throw new Error("Unexpected tenant path "+path);
   });
@@ -239,7 +264,7 @@ it("#399 UTC activity date window excludes unverified dates, unrelated groups an
   expect(screen.getByRole("status").textContent).toContain("Showing 3 of 3");
   expect((screen.getByLabelText("Activity from date") as HTMLInputElement).value).toBe("");
   expect((screen.getByLabelText("Activity to date") as HTMLInputElement).value).toBe("");
-  expect(fetchMock.mock.calls).toHaveLength(3);
+  expect(fetchMock.mock.calls).toHaveLength(4);
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/tenant-a/")&&(!init?.method||init.method==="GET"))).toBe(true);
 });
 
@@ -247,6 +272,7 @@ it("#399 summarizes only verified loaded App Group activity statuses and clears 
   const fetchMock=vi.fn(async (input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path==="/api/tenants/tenant-a/operations")return json(operations);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps")return json([{id:"app-a"}]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([{id:"deploy-a"}]);
     throw new Error("Unexpected path "+path);
@@ -268,7 +294,7 @@ it("#399 summarizes only verified loaded App Group activity statuses and clears 
   fireEvent.click(screen.getByRole("button",{name:"Clear activity filters"}));
   expect(screen.getByRole("status").textContent).toContain("Showing 3 of 3");
   expect(totals.textContent).toContain("Pending: 1");
-  expect(fetchMock.mock.calls).toHaveLength(3);
+  expect(fetchMock.mock.calls).toHaveLength(4);
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/tenant-a/")&&(!init?.method||init.method==="GET"))).toBe(true);
 });
 
@@ -282,6 +308,7 @@ it("#399 discloses missing timestamps only for verified related loaded operation
   const fetchMock=vi.fn(async (input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path==="/api/tenants/tenant-a/operations")return json(history);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps"||path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([]);
     throw new Error("Unexpected path "+path);
   });
@@ -298,7 +325,7 @@ it("#399 discloses missing timestamps only for verified related loaded operation
   expect(screen.queryByText("APP GROUP DELETE")).toBeNull();
   fireEvent.click(screen.getByRole("button",{name:"Clear activity filters"}));
   expect(screen.getByRole("status").textContent).toContain("Showing 3 of 3");
-  expect(fetchMock.mock.calls).toHaveLength(3);
+  expect(fetchMock.mock.calls).toHaveLength(4);
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/tenant-a/")&&(!init?.method||init.method==="GET"))).toBe(true);
 });
 
@@ -312,6 +339,7 @@ it("#399 uses a valid update timestamp when creation time is malformed without l
   const fetchMock=vi.fn(async (input:RequestInfo|URL,init?:RequestInit)=>{
     const path=String(input);
     if(path==="/api/tenants/tenant-a/operations")return json(history);
+    if (path === "/api/tenants/tenant-a/operations?resourceType=AppGroup&resourceId=group-a") return json([]);
     if(path==="/api/tenants/tenant-a/app-groups/group-a/single-apps"||path==="/api/tenants/tenant-a/app-groups/group-a/deployments")return json([]);
     throw new Error("Unexpected path "+path);
   });
@@ -335,6 +363,6 @@ it("#399 uses a valid update timestamp when creation time is malformed without l
     "/tenants/tenant-a/operations/op-creation",
     "/tenants/tenant-a/operations/op-undated",
   ]);
-  expect(fetchMock.mock.calls).toHaveLength(3);
+  expect(fetchMock.mock.calls).toHaveLength(4);
   expect(fetchMock.mock.calls.every(([url,init])=>String(url).startsWith("/api/tenants/tenant-a/")&&(!init?.method||init.method==="GET"))).toBe(true);
 });

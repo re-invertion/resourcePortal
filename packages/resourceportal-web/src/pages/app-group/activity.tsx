@@ -14,7 +14,18 @@ export function AppGroupActivity({ tenantId, appGroupId }: { tenantId: string; a
   const [chronology, setChronology] = useState("loaded");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
-  const operations = useApi<unknown>(`${tenantRoot}/operations`);
+  const tenantOperations = useApi<unknown>(`${tenantRoot}/operations`);
+  // The global tenant list is capped, so the APP_GROUP_DELETE operation of an
+  // old group can fall out of it. Query the group scope explicitly as well.
+  const groupOperations = useApi<unknown>(`${tenantRoot}/operations?resourceType=AppGroup&resourceId=${encodeURIComponent(appGroupId)}`);
+  const operationsPath = [tenantOperations, groupOperations];
+  const operations = {
+    data: [...items<R>(groupOperations.data), ...items<R>(tenantOperations.data)]
+      .filter((op, index, all) => all.findIndex(candidate => idOf(candidate) === idOf(op)) === index),
+    loading: operationsPath.some(source => source.loading),
+    error: operationsPath.find(source => source.error)?.error,
+    reload: () => Promise.all(operationsPath.map(source => source.reload())),
+  };
   const apps = useApi<unknown>(`${root}/single-apps`);
   const deployments = useApi<unknown>(`${root}/deployments`);
   const appIds = new Set(items<R>(apps.data).map(idOf));
