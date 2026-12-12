@@ -43,9 +43,10 @@ RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS: >-
    "https://cursor.example.com/oauth/callback"]
 ```
 
-The value is JSON or comma-separated HTTPS URIs, maximum 64 entries, each at
-most 1000 characters. Startup validation fails closed on invalid, non-HTTPS,
-loopback, ChatGPT-shaped or wildcard entries.
+The value must be a JSON array of HTTPS URIs, maximum 64 entries, each at
+most 1000 characters. Comma-separated shorthand is not accepted. Startup
+validation fails closed on invalid, non-HTTPS, loopback, ChatGPT-shaped or
+wildcard entries.
 
 ## Security invariants
 
