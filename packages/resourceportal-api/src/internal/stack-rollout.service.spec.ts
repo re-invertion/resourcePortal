@@ -276,4 +276,37 @@ describe("StackRolloutService shared GPU census", () => {
       reason: "ServiceResourceMismatch:rp_test_web",
     });
   });
+
+  it("accepts a legacy exclusive reservation when the artifact declares it", async () => {
+    const legacy = structuredClone(service);
+    Object.assign(legacy.Spec.TaskTemplate.Resources, {
+      Reservations: {
+        GenericResources: [{
+          DiscreteResourceSpec: { Kind: "NVIDIA-GPU", Value: 1 },
+        }],
+      },
+    });
+    const legacyExpected = [{
+      ...expected[0],
+      resources: { ...expected[0].resources, gpuReservation: "exclusive" as const },
+    }];
+    spawnMock
+      .mockImplementationOnce(() => dockerProcess(`${nodeId}|Ready\n`))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify(legacy)))
+      .mockImplementationOnce(() => dockerProcess(`rp_test_web.1|Running|Running|alpine:3.20|${taskId}\n`))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify({
+        ID: taskId,
+        NodeID: nodeId,
+        ServiceID: service.ID,
+        DesiredState: "running",
+        Status: { State: "running" },
+        Spec: legacy.Spec.TaskTemplate,
+      })))
+      .mockImplementationOnce(() => dockerProcess(`${nodeId}|Ready\n`));
+    const rollout = new StackRolloutService({ get: vi.fn() } as unknown as ConfigService);
+
+    await expect(rollout.verifyStackTaskCensus(
+      "rp_test", legacyExpected, Date.now() + 5000,
+    )).resolves.toEqual({ success: true });
+  });
 });

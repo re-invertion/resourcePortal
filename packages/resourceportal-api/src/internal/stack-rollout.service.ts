@@ -11,6 +11,8 @@ type ExpectedService = {
     memoryBytes: number;
     gpuUuid: string | null;
     gpuNodeId: string | null;
+    // Historical artifacts carried an exclusive NVIDIA-GPU reservation.
+    gpuReservation?: "shared" | "exclusive";
   };
 };
 
@@ -130,7 +132,16 @@ export class StackRolloutService {
       const env = task.ContainerSpec.Env.filter((entry: unknown): entry is string => typeof entry === "string" && entry.startsWith("NVIDIA_VISIBLE_DEVICES="));
       if (env.length !== 1 || env[0] !== "NVIDIA_VISIBLE_DEVICES=" + (expectedResources.gpuUuid ?? "void")) return false;
       const generic = task.Resources?.Reservations?.GenericResources;
-      if (generic !== undefined && (!Array.isArray(generic) || generic.length !== 0)) return false;
+      if (expectedResources.gpuReservation === "exclusive") {
+        if (!Array.isArray(generic) || generic.length !== 1) return false;
+        const entry: unknown = generic[0];
+        if (!entry || typeof entry !== "object") return false;
+        const spec = (entry as { DiscreteResourceSpec?: { Kind?: unknown; Value?: unknown } })
+          .DiscreteResourceSpec;
+        if (spec?.Kind !== "NVIDIA-GPU" || spec.Value !== 1) return false;
+      } else if (generic !== undefined && (!Array.isArray(generic) || generic.length !== 0)) {
+        return false;
+      }
       if (!expectedResources.gpuUuid) return true;
       return Array.isArray(task.Placement?.Constraints) &&
         task.Placement.Constraints.some((entry: unknown) => typeof entry === "string" &&
