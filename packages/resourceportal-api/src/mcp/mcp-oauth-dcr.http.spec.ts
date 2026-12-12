@@ -32,12 +32,22 @@ async function withUpstream(handler: (req: IncomingMessage, res: ServerResponse)
   return new McpOAuthDcrService(config);
 }
 
+function registration(overrides: Record<string, unknown> = {}) {
+  return {
+    client_name: "synthetic",
+    redirect_uris: ["http://127.0.0.1:53682/callback"],
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    ...overrides,
+  };
+}
+
 describe("DCR real HTTP fault injection (#213)", () => {
   it("terminates a genuinely stalled HTTP registration without waiting indefinitely", async () => {
     let requests = 0;
     const service = await withUpstream(() => { requests += 1; });
     const start = Date.now();
-    await expect(service.register({ client_name: "synthetic" })).rejects.toThrow(
+    await expect(service.register(registration({ client_name: "synthetic" }))).rejects.toThrow(
       "ZITADEL OAuth client registration may have been accepted",
     );
     expect(Date.now() - start).toBeLessThan(2600);
@@ -56,7 +66,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
     });
     const start = Date.now();
     let failure: unknown;
-    try { await service.register({ client_name: "synthetic-error-body-stall" }); }
+    try { await service.register(registration({ client_name: "synthetic-error-body-stall" })); }
     catch (error) { failure = error && typeof error === "object" && "getResponse" in error
       ? (error as { getResponse: () => unknown }).getResponse() : error; }
     expect(failure).toMatchObject({ statusCode: 502,
@@ -78,7 +88,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
     });
     const start = Date.now();
     let publicError: unknown;
-    try { await service.register({ client_name: "synthetic-chunked-stall" }); }
+    try { await service.register(registration({ client_name: "synthetic-chunked-stall" })); }
     catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
@@ -100,7 +110,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
       }
     });
     let publicError: unknown;
-    try { await service.register({ client_name: "test" }, "Bearer caller-registration-token"); }
+    try { await service.register(registration({ client_name: "test" }), "Bearer caller-registration-token"); }
     catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
@@ -117,7 +127,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
       res.destroy();
     });
     let publicError: unknown;
-    try { await service.register({ client_name: "synthetic-dropped-response" }); } catch (error) {
+    try { await service.register(registration({ client_name: "synthetic-dropped-response" })); } catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -152,7 +162,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
         res.writeHead(500).end('{}');
       }
     });
-    await expect(service.register({})).rejects.toThrow("compatibility update failed with HTTP 503");
+    await expect(service.register(registration())).rejects.toThrow("compatibility update failed with HTTP 503");
     expect(clientExists).toBe(false);
     expect(calls).toEqual([
       "POST /oauth/v2/register",
@@ -185,7 +195,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
         throw new Error(`Unexpected redirected request: ${req.method} ${req.url}`);
       }
     });
-    await expect(service.register({})).rejects.toThrow("ZITADEL DCR upstream request unavailable or timed out");
+    await expect(service.register(registration())).rejects.toThrow("ZITADEL DCR upstream request unavailable or timed out");
     // The registration is compensable; the upstream redirect must never
     // be followed and the credential may not reach /credential-capture.
     expect(calls).toEqual([
@@ -217,7 +227,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
       }
     });
     let publicError: unknown;
-    try { await service.register({}); } catch (error) {
+    try { await service.register(registration()); } catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -257,7 +267,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
       }
     });
     const start = Date.now();
-    await expect(service.register({})).rejects.toThrow("ZITADEL DCR upstream response unavailable or timed out");
+    await expect(service.register(registration())).rejects.toThrow("ZITADEL DCR upstream response unavailable or timed out");
     expect(Date.now() - start).toBeLessThan(2600);
     expect(clientExists).toBe(false);
     expect(calls).toEqual([
@@ -293,7 +303,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
     });
     const start = Date.now();
     let publicError: unknown;
-    try { await service.register({}); } catch (error) {
+    try { await service.register(registration()); } catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -339,7 +349,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
     });
     const started = Date.now();
     let publicError: unknown;
-    try { await service.register({ client_name: "lagged-projection-check" }); }
+    try { await service.register(registration({ client_name: "lagged-projection-check" })); }
     catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
@@ -377,7 +387,7 @@ describe("DCR real HTTP fault injection (#213)", () => {
       }
     });
     let publicError: unknown;
-    try { await service.register({}); } catch (error) {
+    try { await service.register(registration()); } catch (error) {
       publicError = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
