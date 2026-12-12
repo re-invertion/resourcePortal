@@ -34,11 +34,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("ChatGPT MCP DCR issuance proof (#442)", () => {
-  it("accepts only the exact ZITADEL-registered DCR client with ChatGPT-controlled callbacks", async () => {
+describe("MCP DCR issuance proof (#442, #567)", () => {
+  it("accepts only the exact ZITADEL-registered DCR client with policy-valid callbacks", async () => {
     const calls = mockDcrClient(["https://chatgpt.com/connector_platform_oauth_redirect"]);
     const service = new McpDcrClientVerifierService(config);
-    await expect(service.isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(true);
+    await expect(service.isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(true);
     const call = calls.mock.calls[0] as unknown as [string, RequestInit];
     expect(call[0]).toBe("http://zitadel:8080/management/v1/projects/_search");
     expect(call[1].method).toBe("POST");
@@ -48,17 +48,48 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
     });
   });
 
+  it("accepts native loopback clients and exact pre-registered hosted clients (#567)", async () => {
+    for (const redirect of [
+      "http://127.0.0.1:53682/callback",
+      "http://[::1]:53682/callback",
+    ]) {
+      mockDcrClient([redirect]);
+      await expect(new McpDcrClientVerifierService(config)
+        .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(true);
+    }
+
+    const preRegistered = {
+      get: vi.fn((name: string) => ({
+        ZITADEL_MANAGEMENT_TOKEN: "management-token",
+        ZITADEL_INTERNAL_URL: "http://zitadel:8080",
+        OIDC_ISSUER_URL: "https://auth.example.test",
+        RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS:
+          JSON.stringify(["https://agent.example.test/api/mcp/oauth/callback"]),
+      })[name]),
+    } as unknown as ConfigService;
+    mockDcrClient(["https://agent.example.test/api/mcp/oauth/callback"]);
+    await expect(new McpDcrClientVerifierService(preRegistered)
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(true);
+    mockDcrClient(["https://agent.example.test/api/mcp/oauth/callback/extra"]);
+    await expect(new McpDcrClientVerifierService(preRegistered)
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
+  });
+
   it("denies spoofed client IDs and mixed or attacker-controlled callback URIs", async () => {
     mockDcrClient(["https://chatgpt.com/connector/oauth/example"], "different-id");
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("unregistered-id")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("unregistered-id")).resolves.toBe(false);
 
     mockDcrClient([
       "https://chatgpt.com/connector/oauth/example",
       "https://attacker.example.test/callback",
     ]);
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
+
+    mockDcrClient(["http://127.0.0.1:53682/callback", "https://attacker.example.test/callback"]);
+    await expect(new McpDcrClientVerifierService(config)
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
   });
 
   it.each([
@@ -81,7 +112,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
   it("uses a constant-size authoritative lookup independent of unrelated inventory growth", async () => {
     const calls = mockDcrClient(["https://chatgpt.com/connector/oauth/unique-id"]);
     const service = new McpDcrClientVerifierService(config);
-    await expect(service.isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(true);
+    await expect(service.isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(true);
     expect(calls).toHaveBeenCalledTimes(2);
     const [url, req] = calls.mock.calls[1] as unknown as [string, RequestInit];
     expect(url).toBe("http://zitadel:8080/zitadel.application.v2.ApplicationService/ListApplications");
@@ -97,7 +128,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
     calls.mockResolvedValueOnce(Response.json({
       details: { totalResult: "1" }, result: [{ id: "dcr-project", name: "ZITADEL DCR" }],
     })).mockResolvedValueOnce(Response.json({ pagination: { totalResult: "0" } }));
-    await expect(service.isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+    await expect(service.isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     expect(calls).toHaveBeenCalledTimes(4);
   });
 
@@ -126,10 +157,10 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
     const service = new McpDcrClientVerifierService(config);
     for (const size of [100, 2_001, 50_000, 17]) {
       globalInventorySize = size;
-      await expect(service.isTrustedChatGptClient(clientId)).resolves.toBe(true);
+      await expect(service.isTrustedMcpDcrClient(clientId)).resolves.toBe(true);
     }
     active = false;
-    await expect(service.isTrustedChatGptClient(clientId)).resolves.toBe(false);
+    await expect(service.isTrustedMcpDcrClient(clientId)).resolves.toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(10);
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/apps/_search"))).toBe(false);
   });
@@ -145,7 +176,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
       details: { totalResult: 2 }, result: [project],
     })) as typeof fetch;
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     const invalid = [
       { pagination: { totalResult: 2 }, applications: [candidate] },
       { pagination: { totalResult: 1 }, applications: [candidate, candidate] },
@@ -163,7 +194,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
         .mockResolvedValueOnce(Response.json({ details: { totalResult: 1 }, result: [project] }))
         .mockResolvedValueOnce(Response.json(result)) as typeof fetch;
       await expect(new McpDcrClientVerifierService(config)
-        .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+        .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     }
   });
 
@@ -172,7 +203,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
       new Response(null, { status: 302, headers: { location: "https://attacker.example.test/" } }),
     ) as typeof fetch;
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     const calls = vi.mocked(global.fetch);
     expect((calls.mock.calls[0]?.[1] as RequestInit).redirect).toBe("error");
   });
@@ -183,7 +214,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
     );
     global.fetch = fetchMock as typeof fetch;
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -199,7 +230,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
     const fetchMock = vi.fn();
     global.fetch = fetchMock as typeof fetch;
     await expect(new McpDcrClientVerifierService(invalid)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -220,7 +251,7 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
     }));
     global.fetch = fetchMock as typeof fetch;
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     expect(cancelCalled).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -228,9 +259,9 @@ describe("ChatGPT MCP DCR issuance proof (#442)", () => {
   it("fails closed when ZITADEL app/project discovery fails or is unavailable", async () => {
     global.fetch = vi.fn().mockResolvedValue(new Response("error", { status: 503 })) as typeof fetch;
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
     global.fetch = vi.fn().mockRejectedValue(new Error("network unavailable")) as typeof fetch;
     await expect(new McpDcrClientVerifierService(config)
-      .isTrustedChatGptClient("registered-chatgpt-client")).resolves.toBe(false);
+      .isTrustedMcpDcrClient("registered-chatgpt-client")).resolves.toBe(false);
   });
 });

@@ -4,7 +4,11 @@ import { UserStatus } from "@prisma/client";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { FastifyRequest } from "fastify";
 import { PrismaService } from "../prisma/prisma.service";
-import { isChatGptOAuthRedirect } from "../app-consumers/mcp-dcr-client-verifier.service";
+import {
+  isMcpOAuthRedirectAllowed,
+  MCP_OAUTH_REDIRECT_MAX_LENGTH,
+  mcpOAuthRedirectPolicyFromConfig,
+} from "./mcp-oauth-redirect-policy";
 import { AuthSessionService } from "./auth-session.service";
 import { AuthenticatedUser } from "./types";
 
@@ -114,8 +118,9 @@ export class McpResourceOAuthService {
     const redirects = metadata.redirect_uris;
     const grants = metadata.grant_types;
     const responses = metadata.response_types;
+    const policy = mcpOAuthRedirectPolicyFromConfig(this.config);
     if (!Array.isArray(redirects) || redirects.length < 1 || redirects.length > 4 ||
-        !redirects.every(isChatGptOAuthRedirect) ||
+        !redirects.every(uri => isMcpOAuthRedirectAllowed(uri, policy)) ||
         new Set(redirects).size !== redirects.length ||
         (metadata.token_endpoint_auth_method !== undefined && metadata.token_endpoint_auth_method !== "none") ||
         (grants !== undefined && (!Array.isArray(grants) ||
@@ -145,8 +150,9 @@ export class McpResourceOAuthService {
       throw new McpOAuthProtocolError("invalid_client", 401);
     }
     const client = await this.prisma.mcpOAuthClient.findUnique({ where: { id: clientId } });
+    const policy = mcpOAuthRedirectPolicyFromConfig(this.config);
     if (!client || client.revokedAt || !client.redirectUris.length ||
-        !client.redirectUris.every(isChatGptOAuthRedirect)) {
+        !client.redirectUris.every(uri => isMcpOAuthRedirectAllowed(uri, policy))) {
       throw new McpOAuthProtocolError("invalid_client", 401);
     }
     if (redirectUri !== undefined && (typeof redirectUri !== "string" ||
@@ -207,10 +213,12 @@ export class McpResourceOAuthService {
     const state = stringParam(query.state);
     const challenge = stringParam(query.code_challenge);
     const resource = stringParam(query.resource);
+    const policy = mcpOAuthRedirectPolicyFromConfig(this.config);
     if (query.response_type !== "code" || query.code_challenge_method !== "S256" ||
         !challengePattern.test(challenge) || state.length < 8 || state.length > 256 ||
-        /[^\x21-\x7e]/.test(state) || redirectUri.length > 500 ||
-        !isChatGptOAuthRedirect(redirectUri)) {
+        /[^\x21-\x7e]/.test(state) ||
+        redirectUri.length > MCP_OAUTH_REDIRECT_MAX_LENGTH ||
+        !isMcpOAuthRedirectAllowed(redirectUri, policy)) {
       throw new McpOAuthProtocolError("invalid_request");
     }
     const tenantId = this.tenantFromResource(resource);

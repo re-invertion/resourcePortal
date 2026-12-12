@@ -1,16 +1,22 @@
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import {
+  isMcpOAuthRedirectAllowed,
+  mcpOAuthRedirectPolicyFromConfig,
+} from "../auth/mcp-oauth-redirect-policy";
+
+export { isChatGptOAuthRedirect } from "../auth/mcp-oauth-redirect-policy";
 
 /**
- * Only actual ZITADEL DCR applications whose OAuth callback is controlled by
- * ChatGPT are eligible for the tenant MCP-specific token policy. No arbitrary
- * client_id, client_name or application-provided metadata is trusted.
+ * Only actual ZITADEL DCR applications whose redirect URIs satisfy the
+ * explicit MCP redirect policy are eligible for MCP token issuance. No
+ * arbitrary client_id, client_name or application-provided metadata is trusted.
  */
 @Injectable()
 export class McpDcrClientVerifierService {
   constructor(private readonly config: ConfigService) {}
 
-  async isTrustedChatGptClient(clientId: string): Promise<boolean> {
+  async isTrustedMcpDcrClient(clientId: string): Promise<boolean> {
     if (!clientId || clientId.length > 200 || clientId.trim() !== clientId) return false;
     const token = this.config.get<string>("ZITADEL_MANAGEMENT_TOKEN");
     const issuer = this.config.get<string>("OIDC_ISSUER_URL");
@@ -97,8 +103,14 @@ export class McpDcrClientVerifierService {
         candidate.oidcConfiguration.clientId !== clientId) return false;
     // Do not accept mixed redirect sets or stale/inactive client identities.
     const redirects = candidate.oidcConfiguration.redirectUris;
+    const policy = mcpOAuthRedirectPolicyFromConfig(this.config);
     return Array.isArray(redirects) && redirects.length > 0 &&
-      redirects.every(isChatGptOAuthRedirect);
+      redirects.every(uri => isMcpOAuthRedirectAllowed(uri, policy));
+  }
+
+  /** @deprecated Use {@link isTrustedMcpDcrClient}; kept for older callers. */
+  async isTrustedChatGptClient(clientId: string): Promise<boolean> {
+    return this.isTrustedMcpDcrClient(clientId);
   }
 }
 
@@ -144,21 +156,4 @@ function readTotalResult(details: unknown): number | null {
   if (typeof value === "string" && !/^\d+$/.test(value)) return null;
   const total = Number(value);
   return Number.isSafeInteger(total) && total >= 0 ? total : null;
-}
-
-export function isChatGptOAuthRedirect(raw: unknown): boolean {
-  if (typeof raw !== "string") return false;
-  try {
-    const url = new URL(raw);
-    if (url.protocol !== "https:" || url.username || url.password ||
-        url.port || url.search || url.hash ||
-        !["chatgpt.com", "chat.openai.com"].includes(url.hostname)) return false;
-    // ChatGPT's per-connector callback has exactly one opaque path segment.
-    // Reject empty/nested/encoded paths and any URL suffix that might route
-    // differently from the exact callback validated by ZITADEL.
-    return url.pathname === "/connector_platform_oauth_redirect" ||
-      /^\/connector\/oauth\/[A-Za-z0-9_-]{1,128}$/.test(url.pathname);
-  } catch {
-    return false;
-  }
 }

@@ -34,7 +34,7 @@ Admin MCP uses the official Streamable HTTP transport with OAuth protected-resou
 https://<resourceportal-host>/api/platform/mcp
 ```
 
-No manually created tenant OAuth application is required. The ResourcePortal OIDC issuer, scopes and dynamic client registration are discoverable through the published metadata.
+No manually created tenant OAuth application is required. The ResourcePortal OIDC issuer, scopes and dynamic client registration are discoverable through the published metadata. DCR and authorization apply the shared MCP redirect policy: native loopback clients and exact pre-registered hosted callbacks are accepted, while arbitrary HTTPS redirect URIs are rejected. See `docs/security/mcp-oauth-redirect-policy-567.md`.
 
 Protected tools require an interactive Platform Admin account. Anonymous MCP discovery and `tools/list` remain available so an MCP client can complete account linking.
 

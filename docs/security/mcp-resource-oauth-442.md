@@ -14,7 +14,9 @@ multiple tenants. See the official ZITADEL DCR limitations.
 
 RP therefore implements a separate OAuth authorization server for tenant MCP
 only: issuer `https://<RP_PUBLIC_API_ORIGIN>/api/mcp/oauth`, with OAuth 2
-authorization code + PKCE S256, DCR restricted to ChatGPT callback URLs, and
+authorization code + PKCE S256, DCR restricted by an explicit redirect policy
+(native loopback clients plus exact pre-registered hosted callbacks; the
+ChatGPT callback remains accepted), and
 explicit user consent based on either a signed RP Web login session or a
 short-lived tenant-specific identity-only session. Users with MCP access but
 without a native RP Web grant authenticate using a separate per-tenant

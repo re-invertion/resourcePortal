@@ -130,12 +130,21 @@ export class AppConsumerActionService {
       throw new ForbiddenException("OIDC client access denied");
     }
     try {
-      // A separately verified ChatGPT DCR application may obtain MCP tokens
-      // only while this subject has an active, tenant-scoped MCP entitlement.
-      // This is never an RP Web/CLI or tenant application grant.
-      if (!mcpResourceEnabled &&
-          await this.consumers.mayIssueMcpDcrToken(issuer, subject) &&
-          await this.mcpDcr.isTrustedChatGptClient(clientId)) return {};
+      // A separately verified DCR application may obtain ZITADEL tokens only
+      // through an explicit MCP token policy. In legacy mode it needs a current
+      // tenant MCP entitlement. In resource-OAuth mode tenant MCP rejects every
+      // ZITADEL JWT, but Admin MCP still uses this issuer, so a verified DCR
+      // client is allowed only for a configured Platform Admin subject.
+      // Neither path is an RP Web/CLI or tenant application grant.
+      const trustedDcr = await this.mcpDcr.isTrustedMcpDcrClient(clientId);
+      if (trustedDcr && !mcpResourceEnabled &&
+          await this.consumers.mayIssueMcpDcrToken(issuer, subject)) return {};
+      const platformAdminIds = (this.config.get<string>("PLATFORM_ADMIN_USER_IDS") ?? "")
+        .split(",").map(value => value.trim()).filter(Boolean);
+      if (trustedDcr && platformAdminIds.length > 0 &&
+          await this.consumers.isPlatformAdminIdentity(issuer, subject, platformAdminIds)) {
+        return {};
+      }
     } catch {
       // Unavailable ZITADEL management or RP DB must fail closed at refresh.
     }

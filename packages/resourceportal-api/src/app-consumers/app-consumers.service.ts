@@ -322,6 +322,27 @@ export class AppConsumersService {
     });
   }
 
+  /**
+   * Platform Admin MCP uses the ZITADEL issuer directly. A DCR client may
+   * receive a ZITADEL token only when the verified subject is one of the
+   * operator-configured Platform Admin external subjects. The Admin MCP guard
+   * still re-checks the role on every request.
+   */
+  async isPlatformAdminIdentity(
+    issuer: string, externalSubject: string, platformAdminIds: string[],
+  ): Promise<boolean> {
+    if (!issuer.startsWith("https://") || !/^\d{1,64}$/.test(externalSubject) ||
+        platformAdminIds.length === 0) return false;
+    const identity = await this.verifiedIdentity(issuer, externalSubject);
+    if (!identity) return false;
+    if (platformAdminIds.includes(identity.userId)) return true;
+    const matchingIdentity = await this.prisma.userIdentity.findFirst({
+      where: { userId: identity.userId, issuer, externalSubject: { in: platformAdminIds } },
+      select: { id: true },
+    });
+    return Boolean(matchingIdentity);
+  }
+
   private async verifiedIdentity(issuer: string, externalSubject: string) {
     const identity = await this.prisma.userIdentity.findUnique({
       where: { issuer_externalSubject: { issuer, externalSubject } },

@@ -34,6 +34,7 @@ assert.equal(dbUrl.protocol, "postgresql:", "Requires PostgreSQL");
 const origin = "https://rp532.synthetic.test";
 assert.equal(process.env.PUBLIC_API_URL, origin);
 const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+const nativeCallback = "http://127.0.0.1:53682/callback";
 const A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const U = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
@@ -72,14 +73,14 @@ async function token(body) {
   await controller.token(body, formRequest, response);
   return response;
 }
-async function issue(clientId, tenantId, user) {
+async function issue(clientId, tenantId, user, redirectUri = callback) {
   const code = await oauth.issueCode({
-    tenantId, clientId, redirectUri: callback, challenge,
+    tenantId, clientId, redirectUri, challenge,
     scope: "mcp offline_access", user,
   });
   const response = await token({
     grant_type: "authorization_code", client_id: clientId,
-    redirect_uri: callback, code, code_verifier: verifier,
+    redirect_uri: redirectUri, code, code_verifier: verifier,
     resource: resource(tenantId),
   });
   assert.equal(response.code, 200);
@@ -356,14 +357,25 @@ async function run() {
     grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] })).client_id;
   const clientB = (await oauth.registerClient({ redirect_uris: [callback],
     grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] })).client_id;
+  const nativeClient = (await oauth.registerClient({ redirect_uris: [nativeCallback],
+    grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] })).client_id;
+  await assert.rejects(() => oauth.registerClient({
+    redirect_uris: ["https://unregistered.example.test/callback"],
+  }), /invalid_client_metadata/);
+  await assert.rejects(() => oauth.registerClient({
+    redirect_uris: ["http://192.168.1.10:8080/callback"],
+  }), /invalid_client_metadata/);
 
   const a1 = await issue(clientA, A, userA);
   const b1 = await issue(clientB, B, userB);
+  const n1 = await issue(nativeClient, A, userA, nativeCallback);
   assert.equal((await resourceCall(a1.access_token, A)).id, U);
   assert.equal((await resourceCall(b1.access_token, B)).id, V);
+  assert.equal((await resourceCall(n1.access_token, A)).id, U);
   await assert.rejects(() => resourceCall(a1.access_token, B));
   await assert.rejects(() => resourceCall(b1.access_token, A));
-  console.log("PASS real PostgreSQL + RP OAuth: 2 users / 2 tenants, signed-in grants bound to correct resource");
+  await assert.rejects(() => resourceCall(n1.access_token, B));
+  console.log("PASS real PostgreSQL + RP OAuth: ChatGPT and native loopback DCR clients, signed-in grants bound to correct resource");
 
   assert.equal(await rpPermission(a1.access_token, A, ["appgroup.read"], "/app-groups"), true);
   await assert.rejects(() =>

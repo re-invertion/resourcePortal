@@ -26,15 +26,17 @@ function fixture(overrides: Record<string, string> = {}) {
   const mayIssueNativeRpToken = vi.fn().mockResolvedValue(true);
   const mayIssueMcpDcrToken = vi.fn().mockResolvedValue(false);
   const mayIssueMcpUpstreamToken = vi.fn().mockResolvedValue(false);
-  const isTrustedChatGptClient = vi.fn().mockResolvedValue(false);
+  const isPlatformAdminIdentity = vi.fn().mockResolvedValue(false);
+  const isTrustedMcpDcrClient = vi.fn().mockResolvedValue(false);
   const svc = new AppConsumerActionService(
     config,
     { mayIssueLegacyClientToken, mayIssueNativeRpToken,
-      mayIssueMcpDcrToken, mayIssueMcpUpstreamToken } as never,
-    { isTrustedChatGptClient } as never,
+      mayIssueMcpDcrToken, mayIssueMcpUpstreamToken, isPlatformAdminIdentity } as never,
+    { isTrustedMcpDcrClient } as never,
   );
   return { svc, mayIssueLegacyClientToken, mayIssueNativeRpToken,
-    mayIssueMcpDcrToken, mayIssueMcpUpstreamToken, isTrustedChatGptClient };
+    mayIssueMcpDcrToken, mayIssueMcpUpstreamToken, isPlatformAdminIdentity,
+    isTrustedMcpDcrClient };
 }
 const client = { function: "function/preaccesstoken", user: { id: "12131" }, application: { client_id: "home-assistant" } };
 
@@ -86,10 +88,10 @@ describe("fail closed ZITADEL Actions V2 production entitlement target", () => {
     expect(f.mayIssueLegacyClientToken).toHaveBeenCalledWith("https://zitadel.example.test", "12131", "preexisting-mcp-dcr");
   });
 
-  it("links and refreshes an actually registered ChatGPT DCR only with current MCP entitlement", async () => {
+  it("links and refreshes an actually registered policy-valid DCR only with current MCP entitlement", async () => {
     const f = fixture();
     const payload = signed({ ...client, application: { client_id: "chatgpt-dcr-123" } });
-    f.isTrustedChatGptClient.mockResolvedValue(true);
+    f.isTrustedMcpDcrClient.mockResolvedValue(true);
     f.mayIssueMcpDcrToken.mockResolvedValue(true);
     expect(await f.svc.authorize(payload.raw, payload.header)).toEqual({});
     expect(await f.svc.authorize(payload.raw, payload.header)).toEqual({}); // refresh
@@ -97,11 +99,30 @@ describe("fail closed ZITADEL Actions V2 production entitlement target", () => {
 
     f.mayIssueMcpDcrToken.mockResolvedValue(false); // permission revoked before next refresh
     await expect(f.svc.authorize(payload.raw, payload.header)).rejects.toBeInstanceOf(ForbiddenException);
-    f.isTrustedChatGptClient.mockResolvedValue(false);
+    f.isTrustedMcpDcrClient.mockResolvedValue(false);
     f.mayIssueMcpDcrToken.mockResolvedValue(true);
     await expect(f.svc.authorize(payload.raw, payload.header)).rejects.toBeInstanceOf(ForbiddenException);
-    f.isTrustedChatGptClient.mockRejectedValue(new Error("ZITADEL unavailable"));
+    f.isTrustedMcpDcrClient.mockRejectedValue(new Error("ZITADEL unavailable"));
     await expect(f.svc.authorize(payload.raw, payload.header)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it("allows a policy-valid DCR client for a Platform Admin when tenant MCP uses RP-issued tokens", async () => {
+    const f = fixture({
+      RP_MCP_RESOURCE_OAUTH_ENABLED: "true",
+      PLATFORM_ADMIN_USER_IDS: "12131",
+    });
+    const payload = signed({ ...client, application: { client_id: "cursor-dcr-123" } });
+    f.isTrustedMcpDcrClient.mockResolvedValue(true);
+    f.isPlatformAdminIdentity.mockResolvedValue(true);
+    expect(await f.svc.authorize(payload.raw, payload.header)).toEqual({});
+    expect(f.mayIssueMcpDcrToken).not.toHaveBeenCalled();
+    expect(f.isPlatformAdminIdentity).toHaveBeenCalledWith(
+      "https://zitadel.example.test", "12131", ["12131"],
+    );
+
+    f.isPlatformAdminIdentity.mockResolvedValue(false);
+    await expect(f.svc.authorize(payload.raw, payload.header))
+      .rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it("accepts only a persisted per-tenant MCP-only upstream client after signed user entitlement", async () => {
@@ -120,7 +141,6 @@ describe("fail closed ZITADEL Actions V2 production entitlement target", () => {
     // Role revoked / unknown issuer client: never inherit the global DCR grant.
     await expect(f.svc.authorize(payload.raw, payload.header))
       .rejects.toBeInstanceOf(ForbiddenException);
-    expect(f.isTrustedChatGptClient).not.toHaveBeenCalled();
     f.mayIssueMcpUpstreamToken.mockRejectedValueOnce(Error("ZITADEL unavailable"));
     await expect(f.svc.authorize(payload.raw, payload.header))
       .rejects.toBeInstanceOf(ForbiddenException);
