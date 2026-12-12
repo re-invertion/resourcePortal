@@ -130,14 +130,8 @@ export class StackRolloutService {
       const env = task.ContainerSpec.Env.filter((entry: unknown): entry is string => typeof entry === "string" && entry.startsWith("NVIDIA_VISIBLE_DEVICES="));
       if (env.length !== 1 || env[0] !== "NVIDIA_VISIBLE_DEVICES=" + (expectedResources.gpuUuid ?? "void")) return false;
       const generic = task.Resources?.Reservations?.GenericResources;
-      if (!expectedResources.gpuUuid) return generic === undefined || (Array.isArray(generic) && generic.length === 0);
-      if (!Array.isArray(generic) || generic.length !== 1) return false;
-      const entry: unknown = generic[0];
-      if (!entry || typeof entry !== "object") return false;
-      const discrete = (entry as { DiscreteResourceSpec?: unknown }).DiscreteResourceSpec;
-      if (!discrete || typeof discrete !== "object") return false;
-      const spec = discrete as { Kind?: unknown; Value?: unknown };
-      if (spec.Kind !== "NVIDIA-GPU" || spec.Value !== 1) return false;
+      if (generic !== undefined && (!Array.isArray(generic) || generic.length !== 0)) return false;
+      if (!expectedResources.gpuUuid) return true;
       return Array.isArray(task.Placement?.Constraints) &&
         task.Placement.Constraints.some((entry: unknown) => typeof entry === "string" &&
           entry.replace(/\s/g, "") === "node.id==" + expectedResources.gpuNodeId);

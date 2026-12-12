@@ -2650,16 +2650,26 @@ export class AppGroupsService {
       },
     });
 
+    const gpuClaims = await this.prisma.gpuAllocation.findMany({
+      where: {
+        singleApp: {
+          appGroup: { tenantId },
+          pendingDeletion: false,
+          id: replacingSingleAppId ? { not: replacingSingleAppId } : undefined,
+        },
+      },
+      select: { gpuUuid: true },
+    });
+    const gpuDevices = new Set(gpuClaims.map((claim) => claim.gpuUuid)).size;
     const usage = currentSingleApps.reduce(
       (acc, singleApp) => ({
         cpu: acc.cpu + Number(singleApp.cpu) * singleApp.desiredReplicas,
         memoryBytes:
           acc.memoryBytes +
           Number(singleApp.memoryBytes) * singleApp.desiredReplicas,
-        gpu: acc.gpu + singleApp.gpu * singleApp.desiredReplicas,
         singleApps: acc.singleApps + 1,
       }),
-      { cpu: 0, memoryBytes: 0, gpu: 0, singleApps: 0 },
+      { cpu: 0, memoryBytes: 0, singleApps: 0 },
     );
 
     const requested = {
@@ -2667,7 +2677,8 @@ export class AppGroupsService {
       memoryBytes:
         usage.memoryBytes +
         nextSingleApp.memoryBytes * nextSingleApp.desiredReplicas,
-      gpu: usage.gpu + nextSingleApp.gpu * nextSingleApp.desiredReplicas,
+      // Claims are authoritative; sharing one device must not add quota per app.
+      gpu: Math.max(gpuDevices, nextSingleApp.gpu * nextSingleApp.desiredReplicas),
       singleApps: usage.singleApps + 1,
     };
 

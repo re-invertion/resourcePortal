@@ -188,3 +188,92 @@ describe("StackRolloutService capacity task census", () => {
     expect((await promise).success).toBe(allowed);
   });
 });
+
+describe("StackRolloutService shared GPU census", () => {
+  const nodeId = "abcdefghijklmnopqrstuvwxyz123456";
+  const taskId = "task1234567890abcdefghijkl";
+  const service = {
+    ID: "service1234567890abcdefghij",
+    Spec: {
+      Name: "rp_test_web",
+      Labels: { "com.docker.stack.namespace": "rp_test" },
+      Mode: { Replicated: { Replicas: 1 } },
+      TaskTemplate: {
+        ContainerSpec: {
+          Image: "alpine:3.20",
+          Env: ["NVIDIA_VISIBLE_DEVICES=GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"],
+        },
+        Resources: { Limits: { NanoCPUs: 100000000, MemoryBytes: 67108864 } },
+        Placement: { Constraints: [`node.id == ${nodeId}`] },
+      },
+    },
+  };
+  const expected = [{
+    name: "rp_test_web",
+    desiredReplicas: 1,
+    image: "alpine:3.20",
+    resources: {
+      cpuNano: 100000000,
+      memoryBytes: 67108864,
+      gpuUuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      gpuNodeId: nodeId,
+    },
+  }];
+
+  beforeEach(() => {
+    spawnMock.mockReset();
+  });
+
+  it("accepts a shared GPU service without a whole-device reservation", async () => {
+    spawnMock
+      .mockImplementationOnce(() => dockerProcess(`${nodeId}|Ready\n`))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify(service)))
+      .mockImplementationOnce(() => dockerProcess(`rp_test_web.1|Running|Running|alpine:3.20|${taskId}\n`))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify({
+        ID: taskId,
+        NodeID: nodeId,
+        ServiceID: service.ID,
+        DesiredState: "running",
+        Status: { State: "running" },
+        Spec: service.Spec.TaskTemplate,
+      })))
+      .mockImplementationOnce(() => dockerProcess(`${nodeId}|Ready\n`));
+    const rollout = new StackRolloutService({ get: vi.fn() } as unknown as ConfigService);
+
+    await expect(rollout.verifyStackTaskCensus(
+      "rp_test", expected, Date.now() + 5000,
+    )).resolves.toEqual({ success: true });
+  });
+
+  it("rejects a legacy whole-device reservation on a shared GPU service", async () => {
+    const legacy = structuredClone(service);
+    Object.assign(legacy.Spec.TaskTemplate.Resources, {
+      Reservations: {
+        GenericResources: [{
+          DiscreteResourceSpec: { Kind: "NVIDIA-GPU", Value: 1 },
+        }],
+      },
+    });
+    spawnMock
+      .mockImplementationOnce(() => dockerProcess(`${nodeId}|Ready\n`))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify(legacy)))
+      .mockImplementationOnce(() => dockerProcess(`rp_test_web.1|Running|Running|alpine:3.20|${taskId}\n`))
+      .mockImplementationOnce(() => dockerProcess(JSON.stringify({
+        ID: taskId,
+        NodeID: nodeId,
+        ServiceID: service.ID,
+        DesiredState: "running",
+        Status: { State: "running" },
+        Spec: legacy.Spec.TaskTemplate,
+      })))
+      .mockImplementationOnce(() => dockerProcess(`${nodeId}|Ready\n`));
+    const rollout = new StackRolloutService({ get: vi.fn() } as unknown as ConfigService);
+
+    await expect(rollout.verifyStackTaskCensus(
+      "rp_test", expected, Date.now() + 5000,
+    )).resolves.toEqual({
+      success: false,
+      reason: "ServiceResourceMismatch:rp_test_web",
+    });
+  });
+});

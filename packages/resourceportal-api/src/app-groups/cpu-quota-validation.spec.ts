@@ -35,6 +35,7 @@ describe("SingleApp create/update/scale CPU quota enforcement switch (#561)", ()
     const prisma = {
       quota: { findUnique: vi.fn().mockResolvedValue(quota) },
       singleApp: { findMany: vi.fn().mockResolvedValue(existing) },
+      gpuAllocation: { findMany: vi.fn().mockResolvedValue([]) },
     };
     const service = new AppGroupsService(
       prisma as never, undefined as never, undefined as never,
