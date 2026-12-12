@@ -95,6 +95,17 @@ describe("validateEnv", () => {
       .toThrow("MCP resource OAuth requires certified issuer-global App Consumer Action");
     expect(() => validateEnv({ ...configured, RESOURCE_ENCRYPTION_KEY: "" }))
       .toThrow("MCP resource OAuth requires a 32-byte RESOURCE_ENCRYPTION_KEY");
+    expect(validateEnv({ ...configured,
+      RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS:
+        '["https://agent.example.com/api/mcp/oauth/callback"]' }))
+      .toMatchObject({ RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS:
+        '["https://agent.example.com/api/mcp/oauth/callback"]' });
+    expect(() => validateEnv({ ...configured,
+      RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS: '["http://insecure.example.com/callback"]' }))
+      .toThrow("RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS contains an invalid redirect URI");
+    expect(() => validateEnv({ ...configured,
+      RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS: "not-json" }))
+      .toThrow("RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS must be a JSON array");
   });
 
   it("rejects enabling App User login with an unbound, ambiguous or non-HTTPS ZITADEL target", () => {

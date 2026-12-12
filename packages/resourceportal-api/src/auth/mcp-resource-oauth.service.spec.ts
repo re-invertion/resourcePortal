@@ -16,7 +16,7 @@ const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 const verifier = "A".repeat(64);
 const challenge = createHash("sha256").update(verifier).digest("base64url");
 
-function fixture(enabled = true) {
+function fixture(enabled = true, preRegistered: string[] = []) {
   const clients = new Map<string, Record<string, unknown>>();
   const codes = new Map<string, Record<string, unknown>>();
   const pendingConsents = new Map<string, Record<string, unknown>>();
@@ -131,7 +131,9 @@ function fixture(enabled = true) {
     get: vi.fn((key: string) => ({
       RP_MCP_RESOURCE_OAUTH_ENABLED: enabled ? "true" : "false",
       PUBLIC_API_URL: "https://rp.example.test",
-    })[key as "RP_MCP_RESOURCE_OAUTH_ENABLED" | "PUBLIC_API_URL"]),
+      RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS: JSON.stringify(preRegistered),
+    })[key as "RP_MCP_RESOURCE_OAUTH_ENABLED" | "PUBLIC_API_URL" |
+      "RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS"]),
   };
   const sessions = { getSessionIdFromRequest: vi.fn(), authenticateSession: vi.fn() };
   return {
@@ -195,7 +197,38 @@ describe("RP tenant MCP OAuth resource isolation (#442)", () => {
     await expect(service.registerClient({ redirect_uris: [callback] })).rejects.toThrow("disabled");
   });
 
-  it("only registers HTTPS callback endpoints controlled by ChatGPT", async () => {
+  it("registers native loopback and exact pre-registered hosted clients (#567)", async () => {
+    const f = fixture(true, ["https://agent.example.test/api/mcp/oauth/callback"]);
+    const loopback = "http://127.0.0.1:53682/callback";
+    await expect(f.service.registerClient({ redirect_uris: [loopback] }))
+      .resolves.toMatchObject({ redirect_uris: [loopback] });
+    await expect(f.service.registerClient({
+      redirect_uris: ["https://agent.example.test/api/mcp/oauth/callback"],
+    })).resolves.toMatchObject({
+      redirect_uris: ["https://agent.example.test/api/mcp/oauth/callback"],
+    });
+    for (const denied of [
+      "http://127.0.0.1/callback",
+      "http://192.168.1.10:8080/callback",
+      "https://agent.example.test/api/mcp/oauth/callback/extra",
+      "https://agent.example.test/api/mcp/oauth/callback?next=evil",
+      "https://agent.example.test/api/mcp/oauth/callback#fragment",
+    ]) {
+      await expect(f.service.registerClient({ redirect_uris: [denied] }))
+        .rejects.toThrow("invalid_client_metadata");
+    }
+    const loopbackId = (await f.service.registerClient({ redirect_uris: [loopback] })).client_id;
+    const query = {
+      response_type: "code", client_id: loopbackId, redirect_uri: loopback,
+      code_challenge: challenge, code_challenge_method: "S256",
+      resource: resource(a), scope: "mcp", state: "authenticated-state",
+    };
+    expect(f.service.parseAuthorization(query)).toMatchObject({
+      tenantId: a, clientId: loopbackId, redirectUri: loopback,
+    });
+  });
+
+  it("only registers callbacks accepted by the explicit redirect policy", async () => {
     const f = fixture();
     await expect(f.service.registerClient({
       redirect_uris: [callback, "https://attacker.test/callback"],

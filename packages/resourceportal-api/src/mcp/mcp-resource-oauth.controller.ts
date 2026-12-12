@@ -130,7 +130,7 @@ export class McpResourceOAuthController {
         `default-src 'none'; img-src 'self'; style-src 'nonce-${styleNonce}'; form-action 'self' ${callbackOrigin}; base-uri 'none'; frame-ancestors 'none'; object-src 'none'`,
       );
       return reply.status(200).type("text/html; charset=utf-8").send(
-        renderMcpConsentPage(tenant.displayName, options.scope, csrf, nonce, styleNonce),
+        renderMcpConsentPage(tenant.displayName, options.scope, callbackOrigin, csrf, nonce, styleNonce),
       );
     });
   }
@@ -379,7 +379,8 @@ function hasTrustedConsentOrigin(
  * Use the same slate/blue visual language as ResourcePortal without linking
  * to a third-party stylesheet or needing JavaScript in a privileged form. */
 function renderMcpConsentPage(
-  tenant: string, scope: string, csrf: string, nonce: string, styleNonce: string,
+  tenant: string, scope: string, callbackOrigin: string,
+  csrf: string, nonce: string, styleNonce: string,
 ): string {
   const scopes = scope.split(" ").filter(Boolean);
   const renderedScopes = scopes.map((item) => {
@@ -396,7 +397,7 @@ function renderMcpConsentPage(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>Połącz ChatGPT — ResourcePortal</title>
+  <title>Połącz aplikację — ResourcePortal</title>
   <style nonce="${styleNonce}">
     :root{color-scheme:light;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#172033;background:#F7F9FC}
     *{box-sizing:border-box}
@@ -459,7 +460,7 @@ function renderMcpConsentPage(
     <img class="brand-inverse" src="/brand/resourceportal-wordmark-white-hq.png" alt="ResourcePortal">
     <div class="aside-content">
       <h2>Bezpieczny dostęp do Twojej infrastruktury.</h2>
-      <p class="aside-intro">Połącz narzędzia ChatGPT z ResourcePortal, zachowując kontrolę nad dostępem i uprawnieniami.</p>
+      <p class="aside-intro">Połącz aplikację MCP z ResourcePortal, zachowując kontrolę nad dostępem i uprawnieniami.</p>
       <div class="assurances">
         <div class="assurance"><span class="assurance-icon" aria-hidden="true">✓</span><div><strong>Twoje uprawnienia</strong><span>Połączenie nie dodaje nowych ról ani dostępu do innych tenantów.</span></div></div>
         <div class="assurance"><span class="assurance-icon" aria-hidden="true">✓</span><div><strong>Kontrola nad połączeniem</strong><span>Możesz cofnąć autoryzację i zakończyć dostęp w dowolnym momencie.</span></div></div>
@@ -476,8 +477,8 @@ function renderMcpConsentPage(
         <p class="intro-heading"><strong>Autoryzacja aplikacji</strong><span>Potwierdź dostęp do wybranego tenanta.</span></p>
         <div class="panel">
           <p class="eyebrow">Zgoda na połączenie</p>
-          <h1>Połącz ChatGPT z ResourcePortal</h1>
-          <p class="intro">ChatGPT prosi o dostęp do narzędzi ResourcePortal. Połączenie nie przyznaje nowych ról.</p>
+          <h1>Połącz aplikację z ResourcePortal</h1>
+          <p class="intro">Aplikacja o adresie <strong>${escapeHtml(callbackOrigin)}</strong> prosi o dostęp do narzędzi ResourcePortal. Połączenie nie przyznaje nowych ról.</p>
           <section class="tenant" aria-label="Wybrany tenant">
             <span class="meta-label">Wybrany tenant</span>
             <strong>${escapeHtml(tenant)}</strong>

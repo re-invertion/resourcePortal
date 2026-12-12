@@ -294,7 +294,8 @@ describe("ResourcePortal MCP OAuth 2.1 issuer and tenant consent (#442)", () => 
     expect(html).not.toContain("<script>alert");
     expect(html).toContain('name="csrf_token"');
     expect(html).toContain('name="consent_nonce" value="rpocons_secret"');
-    expect(html).toContain("Połącz ChatGPT");
+    expect(html).toContain("Połącz aplikację");
+    expect(html).toContain("https://chatgpt.com");
     expect(html).toContain("Wybrany tenant");
     expect(html).toContain("Żądany zakres dostępu");
     // Self-contained consent matches the ResourcePortal Web auth workspace.

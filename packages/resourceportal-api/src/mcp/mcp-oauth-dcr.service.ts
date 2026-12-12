@@ -1,5 +1,9 @@
 import { BadGatewayException, Injectable, ServiceUnavailableException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
+import {
+  isMcpOAuthRedirectAllowed,
+  mcpOAuthRedirectPolicyFromConfig,
+} from "../auth/mcp-oauth-redirect-policy";
 
 type DcrResult = {
   status: number;
@@ -50,6 +54,16 @@ export class McpOAuthDcrService {
   constructor(private readonly config: ConfigService) {}
 
   async register(metadata: unknown, authorization?: string): Promise<DcrResult> {
+    // The Admin MCP DCR endpoint is a RP-owned proxy in front of ZITADEL.
+    // Apply ResourcePortal's explicit redirect policy here so ZITADEL's
+    // permissive DCR defaults can never widen the Admin MCP trust boundary.
+    if (!this.isAllowedRegistration(metadata)) {
+      return {
+        status: 400,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "invalid_client_metadata" }),
+      };
+    }
     const deadline = Date.now() + this.registrationTimeoutMs();
     // Validate local configuration before treating a dispatched registration
     // POST as potentially accepted by the issuer.
@@ -129,6 +143,25 @@ export class McpOAuthDcrService {
     }
 
     return { status: response.status, contentType, body };
+  }
+
+  private isAllowedRegistration(metadata: unknown): boolean {
+    const policy = mcpOAuthRedirectPolicyFromConfig(this.config);
+    if (!isRecord(metadata)) return false;
+    const redirects = metadata.redirect_uris;
+    const grants = metadata.grant_types;
+    const responses = metadata.response_types;
+    return Array.isArray(redirects) && redirects.length >= 1 && redirects.length <= 4 &&
+      redirects.every(uri => isMcpOAuthRedirectAllowed(uri, policy)) &&
+      new Set(redirects).size === redirects.length &&
+      (metadata.token_endpoint_auth_method === undefined ||
+        metadata.token_endpoint_auth_method === "none") &&
+      (grants === undefined ||
+        (Array.isArray(grants) &&
+          grants.every(value => value === "authorization_code" || value === "refresh_token") &&
+          grants.includes("authorization_code"))) &&
+      (responses === undefined ||
+        (Array.isArray(responses) && responses.length === 1 && responses[0] === "code"));
   }
 
   private uncertainRegistration() {

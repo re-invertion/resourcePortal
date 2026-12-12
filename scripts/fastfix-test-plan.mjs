@@ -388,7 +388,7 @@ const classifiers = [
   [/^scripts\/installer\/control-plane\.sh$/, ["identity", "installer", "networking", "platform-release", "security"]],
   [/^scripts\/installer\/(?:identity|secrets|config|swarm)\.sh$/, ["identity", "installer", "platform-release", "security"]],
   [/^config\/production\/stack\.yml\.tpl$/, ["identity", "installer", "networking", "platform-release", "security", "oidc-private-tls"]],
-  [/^packages\/resourceportal-api\/src\/app-consumers\/.*\.ts$/, ["identity", "security", "tenant-access", "schema"]],
+  [/^packages\/resourceportal-api\/src\/app-consumers\/.*\.ts$/, ["identity", "security", "tenant-access", "schema", "mcp-oauth"]],
   [/^packages\/resourceportal-api\/src\/config\/env\.validation(?:\.spec)?\.ts$/, ["identity", "security"]],
   // Signed ZITADEL webhook secrets loaded from *_FILE are authentication
   // boundaries. Changes to the allow-list or its regression fixture require

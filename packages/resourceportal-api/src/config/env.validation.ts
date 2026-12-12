@@ -1,3 +1,4 @@
+import { parsePreRegisteredRedirectUris } from "../auth/mcp-oauth-redirect-policy";
 import { loadSecretFiles } from "./secret-file-loader";
 
 type Env = Record<string, string | undefined>;
@@ -36,6 +37,12 @@ export function validateEnv(config: Env) {
   const mcpOAuthMode = config.RP_MCP_RESOURCE_OAUTH_ENABLED ?? "false";
   if (!["true", "false", "auto"].includes(mcpOAuthMode)) {
     errors.push("RP_MCP_RESOURCE_OAUTH_ENABLED must be true, false, or auto");
+  }
+  try {
+    parsePreRegisteredRedirectUris(config.RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS);
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message
+      : "RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS is invalid");
   }
   const resourceOAuthActive = mcpOAuthMode === "true" ||
     (mcpOAuthMode === "auto" &&

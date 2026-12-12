@@ -152,7 +152,8 @@ try {
   const page = await context.newPage();
   const authorize = `${issuerOrigin}/api/mcp/oauth/authorize?response_type=code&client_id=chatgpt-browser-client`;
   await page.goto(authorize);
-  assert.match(await page.locator("h1").innerText(), /Połącz ChatGPT/);
+  assert.match(await page.locator("h1").innerText(), /Połącz aplikację/);
+  assert.match(await page.locator(".intro").innerText(), /http:\/\/127\.0\.0\.1:\d+/);
   assert.match(await page.locator(".tenant").innerText(), /Production <Tenant> & Sandbox/);
   assert.equal(await page.locator('input[name="consent_nonce"]').inputValue(), nonce);
   const consentResponse = await page.request.get(authorize);

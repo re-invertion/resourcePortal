@@ -20,6 +20,15 @@ function exactApp(clientId = "client-1", applicationId = "app-1", projectId = "d
 }
 
 
+function validRegistration() {
+  return {
+    redirect_uris: ["http://127.0.0.1:34567/callback"],
+    grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"],
+    token_endpoint_auth_method: "none",
+  };
+}
+
 function service() {
   return new McpOAuthDcrService({
     get: vi.fn((key: string) =>
@@ -37,6 +46,76 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("McpOAuthDcrService redirect policy (#567)", () => {
+  it.each([
+    ["non-loopback HTTP", { ...validRegistration(), redirect_uris: ["http://client.example.test/callback"] }],
+    ["unregistered hosted HTTPS", { ...validRegistration(), redirect_uris: ["https://client.example.test/callback"] }],
+    ["wildcard host", { ...validRegistration(), redirect_uris: ["https://*.example.test/callback"] }],
+    ["userinfo", { ...validRegistration(), redirect_uris: ["https://user@client.example.test/callback"] }],
+    ["fragment", { ...validRegistration(), redirect_uris: ["http://127.0.0.1:34567/callback#frag"] }],
+    ["duplicate", { ...validRegistration(), redirect_uris: ["http://127.0.0.1:34567/cb", "http://127.0.0.1:34567/cb"] }],
+    ["empty redirects", { ...validRegistration(), redirect_uris: [] }],
+    ["too many redirects", { ...validRegistration(), redirect_uris: Array.from({ length: 5 }, (_, i) => `http://127.0.0.1:${34000 + i}/cb`) }],
+    ["confidential client", { ...validRegistration(), token_endpoint_auth_method: "client_secret_basic" }],
+    ["client credentials", { ...validRegistration(), grant_types: ["client_credentials"] }],
+    ["implicit response", { ...validRegistration(), response_types: ["token"] }],
+    ["non-object", []],
+  ])("rejects %s before contacting ZITADEL", async (_title, metadata) => {
+    const fetchMock = vi.fn();
+    global.fetch = fetchMock as typeof fetch;
+    const result = await service().register(metadata);
+    expect(result.status).toBe(400);
+    expect(JSON.parse(result.body)).toEqual({ error: "invalid_client_metadata" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts native loopback and legacy ChatGPT callbacks", async () => {
+    for (const redirect of [
+      "http://127.0.0.1:34567/callback",
+      "http://[::1]:34567/callback",
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+    ]) {
+      const fetchMock = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "invalid_client_metadata" }), { status: 400 }),
+      );
+      global.fetch = fetchMock as typeof fetch;
+      const result = await service().register({
+        ...validRegistration(), redirect_uris: [redirect],
+      });
+      expect(result.status).toBe(400);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("accepts an exact deployment pre-registered redirect and nothing beyond it", async () => {
+    const config = {
+      get: vi.fn((key: string) => ({
+        ZITADEL_INTERNAL_URL: "http://zitadel:8080",
+        OIDC_ISSUER_URL: "https://auth.resource-portal.test",
+        RP_MCP_OAUTH_PRE_REGISTERED_REDIRECT_URIS:
+          JSON.stringify(["https://agent.example.test/api/mcp/oauth/callback"]),
+      })[key]),
+    } as unknown as ConfigService;
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "invalid_client_metadata" }), { status: 400 }),
+    );
+    global.fetch = fetchMock as typeof fetch;
+    await new McpOAuthDcrService(config).register({
+      ...validRegistration(),
+      redirect_uris: ["https://agent.example.test/api/mcp/oauth/callback"],
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockClear();
+    const rejected = await new McpOAuthDcrService(config).register({
+      ...validRegistration(),
+      redirect_uris: ["https://agent.example.test/api/mcp/oauth/callback/extra"],
+    });
+    expect(rejected.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("McpOAuthDcrService", () => {
   it("respects bounded operator-configured request timeouts", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
@@ -50,7 +129,7 @@ describe("McpOAuthDcrService", () => {
       ZITADEL_DCR_REQUEST_TIMEOUT_MS: "1250",
       ZITADEL_DCR_REGISTRATION_TIMEOUT_MS: "5000",
     })[key]) } as unknown as ConfigService;
-    await new McpOAuthDcrService(config).register({});
+    await new McpOAuthDcrService(config).register(validRegistration());
     expect(timeout).toHaveBeenCalledWith(expect.any(Number));
     expect(timeout.mock.calls[0]?.[0]).toBeGreaterThan(0);
     expect(timeout.mock.calls[0]?.[0]).toBeLessThanOrEqual(1250);
@@ -69,7 +148,7 @@ describe("McpOAuthDcrService", () => {
       ZITADEL_DCR_REGISTRATION_TIMEOUT_MS: "5000",
     })[key]) } as unknown as ConfigService;
     const started = Date.now();
-    await expect(new McpOAuthDcrService(config).register({})).rejects.toThrow(
+    await expect(new McpOAuthDcrService(config).register(validRegistration())).rejects.toThrow(
       "ZITADEL OAuth client registration may have been accepted",
     );
     expect(Date.now() - started).toBeLessThan(2500);
@@ -83,7 +162,7 @@ describe("McpOAuthDcrService", () => {
       ZITADEL_INTERNAL_URL: "http://zitadel:8080",
       ZITADEL_DCR_REQUEST_TIMEOUT_MS: "never",
     })[key]) } as unknown as ConfigService;
-    await expect(new McpOAuthDcrService(config).register({})).rejects.toThrow(
+    await expect(new McpOAuthDcrService(config).register(validRegistration())).rejects.toThrow(
       "ZITADEL_DCR_REQUEST_TIMEOUT_MS must be a positive integer",
     );
     expect(fetchMock).not.toHaveBeenCalled();
@@ -180,7 +259,7 @@ describe("McpOAuthDcrService", () => {
       return Promise.resolve(Response.json({}));
     });
     global.fetch = fetchMock as unknown as typeof fetch;
-    await expect(service().register({})).resolves.toMatchObject({ status: 201 });
+    await expect(service().register(validRegistration())).resolves.toMatchObject({ status: 201 });
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(fetchMock.mock.calls.some(([url]) => url.endsWith("/apps/_search"))).toBe(false);
   });
@@ -209,7 +288,7 @@ describe("McpOAuthDcrService", () => {
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
-    await expect(service().register({})).rejects.toThrow("ZITADEL DCR application");
+    await expect(service().register(validRegistration())).rejects.toThrow("ZITADEL DCR application");
     expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(fetchMock).toHaveBeenNthCalledWith(4,
       "http://zitadel:8080/oauth/v2/register/client-1",
@@ -235,7 +314,7 @@ describe("McpOAuthDcrService", () => {
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
 
-    await expect(service().register({})).rejects.toThrow("DCR project search was ambiguous");
+    await expect(service().register(validRegistration())).rejects.toThrow("DCR project search was ambiguous");
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(fetchMock.mock.calls[2]?.[0]).toBe(
       "http://zitadel:8080/oauth/v2/register/client-1",
@@ -259,7 +338,7 @@ describe("McpOAuthDcrService", () => {
       .mockResolvedValueOnce(exactApp("eventual-client", "eventual-app"))
       .mockResolvedValueOnce(Response.json({}));
     global.fetch = fetchMock as typeof fetch;
-    await expect(service().register({})).resolves.toMatchObject({ status: 201 });
+    await expect(service().register(validRegistration())).resolves.toMatchObject({ status: 201 });
     expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(fetchMock.mock.calls[2]?.[0]).toBe(fetchMock.mock.calls[3]?.[0]);
     const firstLookup = fetchMock.mock.calls[2]?.[1] as RequestInit;
@@ -274,7 +353,7 @@ describe("McpOAuthDcrService", () => {
     global.fetch = fetchMock as typeof fetch;
     let thrown: unknown;
     try {
-      await service().register({});
+      await service().register(validRegistration());
     } catch (error) {
       thrown = error;
     }
@@ -294,7 +373,7 @@ describe("McpOAuthDcrService", () => {
     );
     global.fetch = fetchMock as typeof fetch;
 
-    const result = await service().register({}, undefined);
+    const result = await service().register(validRegistration(), undefined);
 
     expect(result.status).toBe(400);
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -314,7 +393,7 @@ describe("McpOAuthDcrService", () => {
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
     let failure: unknown;
-    try { await service().register({}); } catch (error) {
+    try { await service().register(validRegistration()); } catch (error) {
       failure = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -351,7 +430,7 @@ describe("McpOAuthDcrService", () => {
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
 
-    await expect(service().register({}, undefined)).rejects.toThrow(
+    await expect(service().register(validRegistration(), undefined)).rejects.toThrow(
       "ZITADEL DCR compatibility update failed with HTTP 500",
     );
 
@@ -367,7 +446,7 @@ describe("MCP DCR bounded response and deadline (#213)", () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("A".repeat(1_048_577), { status: 201 }));
     global.fetch = fetchMock as typeof fetch;
     let failure: unknown;
-    try { await service().register({}); } catch (error) {
+    try { await service().register(validRegistration()); } catch (error) {
       failure = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -382,7 +461,7 @@ describe("MCP DCR bounded response and deadline (#213)", () => {
     ));
     global.fetch = fetchMock as typeof fetch;
     let failure: unknown;
-    try { await service().register({}); } catch (error) {
+    try { await service().register(validRegistration()); } catch (error) {
       failure = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -400,7 +479,7 @@ describe("MCP DCR bounded response and deadline (#213)", () => {
     }), { status: 201 }));
     global.fetch = fetchMock as typeof fetch;
     let error: unknown;
-    try { await service().register({}); } catch (cause) {
+    try { await service().register(validRegistration()); } catch (cause) {
       error = cause && typeof cause === "object" && "getResponse" in cause
         ? (cause as { getResponse: () => unknown }).getResponse() : cause;
     }
@@ -422,7 +501,7 @@ describe("MCP DCR bounded response and deadline (#213)", () => {
     global.fetch = fetchMock as typeof fetch;
     const start = Date.now();
     let error: unknown;
-    try { await service().register({}); } catch (cause) {
+    try { await service().register(validRegistration()); } catch (cause) {
       error = cause && typeof cause === "object" && "getResponse" in cause
         ? (cause as { getResponse: () => unknown }).getResponse() : cause;
     }
@@ -439,7 +518,7 @@ describe("MCP DCR bounded response and deadline (#213)", () => {
       .mockResolvedValueOnce(exactApp("c", "app", "p"))
       .mockResolvedValueOnce(new Response("{}"));
     global.fetch = fetchMock as typeof fetch;
-    await service().register({});
+    await service().register(validRegistration());
     for (const call of fetchMock.mock.calls) {
       const options = call[1] as RequestInit | undefined;
       expect(options?.signal).toBeInstanceOf(AbortSignal);
@@ -460,7 +539,7 @@ describe("DCR partial registration compensation (#213)", () => {
   async function partialRegistrationResponse(fetchMock: ReturnType<typeof vi.fn>) {
     global.fetch = fetchMock as typeof fetch;
     try {
-      await service().register({});
+      await service().register(validRegistration());
       throw new Error("Expected DCR partial-registration failure");
     } catch (cause) {
       const response = cause && typeof cause === "object" && "getResponse" in cause
@@ -529,7 +608,7 @@ describe("DCR partial registration compensation (#213)", () => {
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
     let failure: unknown;
-    try { await service().register({}); } catch (error) {
+    try { await service().register(validRegistration()); } catch (error) {
       failure = error && typeof error === "object" && "getResponse" in error
         ? (error as { getResponse: () => unknown }).getResponse() : error;
     }
@@ -547,7 +626,7 @@ describe("DCR partial registration compensation (#213)", () => {
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
-    await expect(service().register({})).rejects.toThrow("compatibility update failed with HTTP 503");
+    await expect(service().register(validRegistration())).rejects.toThrow("compatibility update failed with HTTP 503");
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
   it("waits for projected client removal after an acknowledged DELETE204", async () => {
@@ -558,7 +637,7 @@ describe("DCR partial registration compensation (#213)", () => {
       .mockResolvedValueOnce(new Response("{}", { status: 200 }))
       .mockResolvedValueOnce(new Response(null, { status: 404 }));
     global.fetch = fetchMock as typeof fetch;
-    await expect(service().register({})).rejects.toThrow("compatibility update failed with HTTP 503");
+    await expect(service().register(validRegistration())).rejects.toThrow("compatibility update failed with HTTP 503");
     expect(fetchMock).toHaveBeenCalledTimes(5);
     for (const index of [3, 4]) {
       expect(fetchMock.mock.calls[index]?.[0]).toBe("http://zitadel:8080/oauth/v2/register/client-1");
