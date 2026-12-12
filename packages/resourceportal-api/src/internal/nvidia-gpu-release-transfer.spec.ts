@@ -28,12 +28,19 @@ function scenario(options: {
   const device = {
     uuid: GPU, allocatedSingleAppId: APP,
     allocatedSingleApp: { name: "source" },
+    allocations: [{ singleAppId: APP, singleApp: { name: "source" } }],
   };
   const updateMany = vi.fn().mockResolvedValue({ count: 1 });
+  const deleteClaims = vi.fn().mockResolvedValue({ count: 1 });
+  const reconcileUpdate = vi.fn().mockResolvedValue({});
   const tx = {
     ...liveDeploymentLeaseFixture("worker-526"),
     singleApp: { findMany: vi.fn().mockResolvedValue([]), deleteMany: vi.fn() },
-    gpuDevice: { updateMany },
+    gpuAllocation: {
+      findMany: vi.fn().mockResolvedValue([]),
+      deleteMany: deleteClaims,
+    },
+    gpuDevice: { updateMany, update: reconcileUpdate },
     appGroup: {
       findUniqueOrThrow: vi.fn().mockResolvedValue({
         runtimeDraftRevision: options.draftRevision ?? 8,
@@ -47,8 +54,10 @@ function scenario(options: {
     deploymentEvent: { create: vi.fn().mockResolvedValue({}) },
   };
   const prisma = {
-    gpuDevice: { findMany: vi.fn().mockImplementation(({ where }: { where: { allocatedSingleApp: { pendingDeletion: boolean } } }) =>
-      Promise.resolve(where.allocatedSingleApp.pendingDeletion ? [] : [device])) },
+    gpuDevice: { findMany: vi.fn().mockImplementation(({ where }: {
+      where: { allocations: { some: { singleApp: { pendingDeletion: boolean } } } };
+    }) => Promise.resolve(
+      where.allocations.some.singleApp.pendingDeletion ? [] : [device])) },
     $transaction: vi.fn((callback: (client: typeof tx) => Promise<unknown>) =>
       callback(tx)),
   };
@@ -75,7 +84,7 @@ function scenario(options: {
   Reflect.set(service, "createDeploymentEvent", vi.fn().mockResolvedValue(undefined));
   const rollback = vi.fn().mockResolvedValue({ status: "RollingBack" });
   Reflect.set(service, "rollbackAfterRuntimeFailure", rollback);
-  return { service, tx, prisma, rollout, rollback, updateMany };
+  return { service, tx, prisma, rollout, rollback, updateMany, deleteClaims, reconcileUpdate };
 }
 
 async function complete(service: DeploymentExecutionService) {
@@ -86,18 +95,19 @@ async function complete(service: DeploymentExecutionService) {
 
 describe("GPU ownership release on successful gpu:0 deployment (#526)", () => {
   it("releases old ownership only after runtime detach proof and completes deployment", async () => {
-    const { service, updateMany, rollout, tx } = scenario({ verified: true });
+    const { service, deleteClaims, reconcileUpdate, rollout, tx } = scenario({ verified: true });
     const result = await complete(service);
     expect(result.status).toBe(DeploymentStatus.Succeeded);
     expect(rollout.verifyDetachedGpuServiceTasks).toHaveBeenCalledWith("rp_group", ["source"]);
-    const releaseCall: unknown = updateMany.mock.calls[0]?.[0];
-    expect(releaseCall).toMatchObject({
+    expect(deleteClaims).toHaveBeenCalledWith({
       where: {
-        uuid: GPU, allocatedSingleAppId: APP, allocationState: "Allocated",
+        gpuUuid: GPU, singleAppId: APP,
+        singleApp: { appGroupId: GROUP, gpu: 0, pendingDeletion: false },
       },
-      data: {
-        allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
-      },
+    });
+    expect(reconcileUpdate).toHaveBeenCalledWith({
+      where: { uuid: GPU },
+      data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
     });
     const deploymentCall: unknown = tx.appGroupDeployment.update.mock.calls[0]?.[0];
     expect(deploymentCall).toMatchObject({
@@ -106,26 +116,26 @@ describe("GPU ownership release on successful gpu:0 deployment (#526)", () => {
   });
 
   it("fails closed when the old GPU task cannot be proven detached", async () => {
-    const { service, updateMany, rollback, prisma } = scenario({ verified: false });
+    const { service, deleteClaims, rollback, prisma } = scenario({ verified: false });
     expect(await complete(service)).toEqual({ status: "RollingBack" });
     expect(rollback).toHaveBeenCalledWith(
       expect.anything(), expect.anything(),
       "GPU runtime detach unverified", expect.any(String),
     );
-    expect(updateMany).not.toHaveBeenCalled();
+    expect(deleteClaims).not.toHaveBeenCalled();
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it("preserves a reservation when a concurrent draft edit changed revision", async () => {
-    const { service, updateMany } = scenario({ verified: true, draftRevision: 9 });
+    const { service, deleteClaims } = scenario({ verified: true, draftRevision: 9 });
     expect((await complete(service)).status).toBe(DeploymentStatus.Succeeded);
-    expect(updateMany).not.toHaveBeenCalled();
+    expect(deleteClaims).not.toHaveBeenCalled();
   });
 
   it("does not release allocation of a GPU-backed snapshot", async () => {
-    const { service, updateMany, rollout } = scenario({ verified: true, activeGpu: true });
+    const { service, deleteClaims, rollout } = scenario({ verified: true, activeGpu: true });
     expect((await complete(service)).status).toBe(DeploymentStatus.Succeeded);
-    expect(updateMany).not.toHaveBeenCalled();
+    expect(deleteClaims).not.toHaveBeenCalled();
     expect(rollout.verifyDetachedGpuServiceTasks).not.toHaveBeenCalled();
   });
 });

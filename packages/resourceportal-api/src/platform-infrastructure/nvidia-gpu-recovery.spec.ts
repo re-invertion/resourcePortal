@@ -199,10 +199,21 @@ describe("transactional stale GPU release invariants", () => {
         allocatedSingleAppId: "app-id", allocationState: "Allocated",
         observedState: "Unavailable",
       }), updateMany: vi.fn() },
-      singleApp: { findUnique: vi.fn().mockResolvedValue({
-        id: "app-id", runtimeState: "Running", appGroupId: "group-id",
-        appGroup: { runtimeState: "Running", status: "Ready" },
-      }) },
+      gpuAllocation: {
+        findMany: vi.fn().mockResolvedValue([{ singleAppId: "app-id" }]),
+        deleteMany: vi.fn(),
+      },
+      singleApp: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: "app-id", runtimeState: "Running", appGroupId: "group-id",
+          appGroup: { runtimeState: "Running", status: "Ready" },
+        }),
+        findMany: vi.fn().mockResolvedValue([{
+          id: "app-id", gpu: 1, runtimeState: "Running", appGroupId: "group-id",
+          appGroup: { runtimeState: "Running", status: "Ready", tenantId: "tenant-id",
+            tenant: { name: "My tenant" } },
+        }]),
+      },
     };
     const service = new NvidiaGpuAllocationService({
       $transaction: (callback: (transaction: typeof tx) => Promise<unknown>) =>
@@ -277,6 +288,7 @@ describe("GPU disappears → reconcile → same-owner redeploy acceptance (#378)
       }) },
       gpuDevice: { findMany: vi.fn().mockResolvedValue([{
         ...device,
+        allocations: [{ singleAppId: appId }],
         remoteLocation: {
           swarmNodeId: node.swarmNodeId, status: "Ready",
           availability: "Active", gpuCount: location.gpuCount,
@@ -329,22 +341,27 @@ describe("GPU recovery transactional audit and idempotency (#378)", () => {
         }),
         updateMany: vi.fn().mockResolvedValue({ count: overrides.concurrentLoss ? 0 : 1 }),
       },
+      gpuAllocation: {
+        findMany: vi.fn().mockResolvedValue(
+          overrides.alreadyFree ? [] : [{ singleAppId: "app-id" }]),
+        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
       singleApp: {
-        findUnique: vi.fn().mockResolvedValue({
+        findMany: vi.fn().mockResolvedValue(overrides.alreadyFree ? [] : [{
           id: "app-id", appGroupId: "group-id", gpu: 1,
           runtimeState: "Stopped",
           appGroup: {
             runtimeState: "Stopped", status: "Ready",
             tenantId: "tenant-id", tenant: { name: "My tenant" },
           },
-        }),
-        update: vi.fn().mockResolvedValue({}),
+        }]),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       appGroupDeployment: {
         findFirst: vi.fn().mockResolvedValue(
           overrides.activeDeployment ? { id: "deployment-id" } : null),
       },
-      appGroup: { update: vi.fn().mockResolvedValue({}) },
+      appGroup: { updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
       auditLogEntry: { create: vi.fn().mockResolvedValue({}) },
     };
     const service = new NvidiaGpuAllocationService({
@@ -356,21 +373,21 @@ describe("GPU recovery transactional audit and idempotency (#378)", () => {
   it("atomically releases only a stopped unavailable owner and writes tenant-scoped audit", async () => {
     const { tx, service } = database();
     const actor = { id: "admin-id", displayName: "Platform Admin" } as never;
-    await expect(service.adminReleaseStaleGpu(uuid, true, actor)).resolves.toEqual({
+    await expect(service.adminReleaseStaleGpu(uuid, true, actor)).resolves.toMatchObject({
       released: true, uuid, singleAppId: "app-id",
     });
     expect(tx.gpuDevice.updateMany).toHaveBeenCalledWith({
       where: {
-        uuid, allocatedSingleAppId: "app-id",
-        allocationState: "Allocated", observedState: { not: "Available" },
+        uuid, allocationState: "Allocated", observedState: { not: "Available" },
       },
       data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
     });
-    expect(tx.singleApp.update).toHaveBeenCalledWith({
-      where: { id: "app-id" }, data: { gpu: 0 },
+    expect(tx.gpuAllocation.deleteMany).toHaveBeenCalledWith({ where: { gpuUuid: uuid } });
+    expect(tx.singleApp.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ["app-id"] } }, data: { gpu: 0 },
     });
-    expect(tx.appGroup.update).toHaveBeenCalledWith({
-      where: { id: "group-id" },
+    expect(tx.appGroup.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ["group-id"] } },
       data: { hasPendingChanges: true, runtimeDraftRevision: { increment: 1 } },
     });
     const auditCall: unknown = tx.auditLogEntry.create.mock.calls[0]?.[0];
@@ -405,7 +422,7 @@ describe("GPU recovery transactional audit and idempotency (#378)", () => {
       released: false, uuid,
     });
     expect(tx.gpuDevice.updateMany).not.toHaveBeenCalled();
-    expect(tx.singleApp.update).not.toHaveBeenCalled();
+    expect(tx.singleApp.updateMany).not.toHaveBeenCalled();
   });
 
   it("rejects active deployment and lost compare-and-swap before writing audit", async () => {
@@ -417,7 +434,7 @@ describe("GPU recovery transactional audit and idempotency (#378)", () => {
     const lost = database({ concurrentLoss: true });
     await expect(lost.service.adminReleaseStaleGpu(uuid, true, {} as never))
       .rejects.toThrow("GpuRecoveryStateChanged");
-    expect(lost.tx.singleApp.update).not.toHaveBeenCalled();
+    expect(lost.tx.singleApp.updateMany).not.toHaveBeenCalled();
     expect(lost.tx.auditLogEntry.create).not.toHaveBeenCalled();
   });
 });

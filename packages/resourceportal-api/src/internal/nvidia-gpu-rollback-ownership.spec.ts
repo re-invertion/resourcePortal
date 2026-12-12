@@ -22,6 +22,7 @@ function snapshot(gpu: unknown = 1, changes: Record<string, unknown> = {}) {
 function device(changes: Record<string, unknown> = {}) {
   return {
     uuid: GPU, allocatedSingleAppId: APP, allocationState: "Allocated",
+    allocations: [{ singleAppId: APP }],
     observedState: "Available", lastObservedAt: new Date(),
     remoteLocation: {
       swarmNodeId: NODE, status: "Ready", availability: "Active",
@@ -66,7 +67,7 @@ describe("historical GPU deployment artifact ownership (#378)", () => {
   });
 
   it("denies a persisted GPU UUID reassigned to another tenant", async () => {
-    const ctx = setup([device({ allocatedSingleAppId: "other-app" })]);
+    const ctx = setup([device({ allocatedSingleAppId: "other-app", allocations: [{ singleAppId: "other-app" }] })]);
     await expect(ctx.apply(snapshot())).resolves.toMatchObject({
       exitCode: 1, stderr: "GpuRollbackOwnershipNotVerified",
     });
@@ -103,7 +104,7 @@ describe("historical GPU deployment artifact ownership (#378)", () => {
     }
   });
 
-  it("reapplies only when current exclusive UUID ownership and node proof are fresh", async () => {
+  it("reapplies only when the current per-app claim and node proof are fresh", async () => {
     const ctx = setup();
     await expect(ctx.apply(snapshot())).resolves.toMatchObject({
       exitCode: 0, stdout: "ok",
@@ -122,7 +123,7 @@ describe("historical GPU deployment artifact ownership (#378)", () => {
   });
 
   it("blocks the automatic rollback path, not merely the worker-recovery helper", async () => {
-    const ctx = setup([device({ allocatedSingleAppId: "foreign-app" })]);
+    const ctx = setup([device({ allocatedSingleAppId: "foreign-app", allocations: [{ singleAppId: "foreign-app" }] })]);
     const previous = {
       id: "rollback-1", appGroupId: GROUP, version: 1,
       stackConfig: JSON.stringify(snapshot()),

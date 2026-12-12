@@ -452,14 +452,14 @@ export class AdminMcpProtocolService {
       write(
         "resourceportal_admin_set_tenant_gpu_quota",
         "Set tenant GPU allowance",
-        "Grant or reduce the maximum exclusive physical GPUs available to a tenant through the Platform Admin quota API. Existing assignments cannot be forcibly revoked.",
+        "Grant or reduce the maximum distinct physical GPUs available to a tenant through the Platform Admin quota API. Multiple tenant apps may share one GPU. Existing claims cannot be forcibly revoked.",
         "PATCH",
         (args) => "/api/platform/tenants/" +
           encodeURIComponent(this.uuid(args.tenantId, "tenantId")) + "/quota",
         this.objectSchema({
           tenantId: uuid("Tenant UUID receiving a platform GPU entitlement."),
           gpu: { type: "integer", minimum: 0, maximum: 128,
-            description: "Maximum count of exclusive NVIDIA GPUs for the tenant. 0 disables new allocations." },
+            description: "Maximum count of distinct NVIDIA GPUs for the tenant; shared devices count once. 0 disables new allocations." },
           initialQuota: this.objectSchema({
             cpu: { type: "number", minimum: 0 },
             memoryBytes: { type: "integer", minimum: 0 },

@@ -40,7 +40,7 @@ export function assertGpuDraftHasNoDeploymentHistory(
 }
 
 /**
- * A pre-existing CPU-only app may have a new, draft-only dedicated GPU claim.
+ * A pre-existing CPU-only app may have a new, draft-only GPU claim.
  * Its app ID necessarily occurs in previous successful deployments; in this
  * case compare historic *GPU usage* instead of rejecting every historic ID.
  * Unknown/legacy snapshots are insufficient evidence and must fail closed.

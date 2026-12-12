@@ -41,16 +41,16 @@ RP_GPU_SCHEMA_NODE_ID="$NODE_ID" \
   npm --workspace @resource-portal/api exec -- \
   ts-node --files scripts/render-nvidia-gpu-stack-fixture.ts >"$GPU_SCHEMA_FILE"
 docker stack config --compose-file "$GPU_SCHEMA_FILE" >/dev/null
-if grep -q "named_resource_spec" "$GPU_SCHEMA_FILE"; then
-  echo "Generated GPU stack still contains unsupported named_resource_spec" >&2
+if grep -qE "generic_resources|named_resource_spec|discrete_resource_spec" "$GPU_SCHEMA_FILE"; then
+  echo "Generated GPU stack unexpectedly reserves a whole GPU through Swarm generic resources" >&2
   exit 1
 fi
-grep -q "discrete_resource_spec" "$GPU_SCHEMA_FILE"
 docker stack deploy --resolve-image never --compose-file "$GPU_SCHEMA_FILE" "$GPU_SCHEMA_STACK" >/dev/null
-gpu_resources="$(docker service inspect "$GPU_SCHEMA_SERVICE" --format '{{json .Spec.TaskTemplate.Resources.Reservations.GenericResources}}')"
+gpu_resources="$(docker service inspect "$GPU_SCHEMA_SERVICE" --format '{{json .Spec.TaskTemplate.Resources}}')"
+gpu_environment="$(docker service inspect "$GPU_SCHEMA_SERVICE" --format '{{json .Spec.TaskTemplate.ContainerSpec.Env}}')"
 gpu_constraints="$(docker service inspect "$GPU_SCHEMA_SERVICE" --format '{{json .Spec.TaskTemplate.Placement.Constraints}}')"
-grep -F -q '"Kind":"NVIDIA-GPU"' <<<"$gpu_resources"
-grep -F -q '"Value":1' <<<"$gpu_resources"
+jq -e '(.Reservations.GenericResources // []) | length == 0' <<<"$gpu_resources" >/dev/null
+grep -F -q 'NVIDIA_VISIBLE_DEVICES=GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' <<<"$gpu_environment"
 grep -F -q "node.id == $NODE_ID" <<<"$gpu_constraints"
 docker stack rm "$GPU_SCHEMA_STACK" >/dev/null
 for _ in $(seq 1 30); do

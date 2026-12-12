@@ -7,11 +7,15 @@ const tenantA = "00000000-0000-4000-8000-000000000001";
 const tenantB = "00000000-0000-4000-8000-000000000002";
 const appA = "00000000-0000-4000-8000-000000000011";
 const appB = "00000000-0000-4000-8000-000000000012";
+const appC = "00000000-0000-4000-8000-000000000013";
+
+type Claim = { gpuUuid: string; singleAppId: string; allocatedAt: Date };
 
 function fakeDatabase() {
   const apps = new Map([
     [appA, { id: appA, appGroupId: "group-a", pendingDeletion: false, gpu: 0, desiredReplicas: 1, appGroup: { tenantId: tenantA, status: "Active" } }],
     [appB, { id: appB, appGroupId: "group-b", pendingDeletion: false, gpu: 0, desiredReplicas: 1, appGroup: { tenantId: tenantB, status: "Active" } }],
+    [appC, { id: appC, appGroupId: "group-c", pendingDeletion: false, gpu: 0, desiredReplicas: 1, appGroup: { tenantId: tenantA, status: "Active" } }],
   ]);
   const devices = new Map([
     [GPU, { uuid: GPU, allocatedSingleAppId: null as string | null, observedState: "Available", allocationState: "Free", allocatedAt: null as Date | null, lastObservedAt: new Date(),
@@ -21,6 +25,46 @@ function fakeDatabase() {
   ]);
   const quotas = new Map([[tenantA, { gpu: 1 }], [tenantB, { gpu: 1 }]]);
   const auditWrites: Array<Record<string, unknown>> = [];
+  const claims = new Map<string, Claim>();
+  const claimKey = (gpuUuid: string, singleAppId: string) => gpuUuid + ":" + singleAppId;
+  const tenantOf = (singleAppId: string) => apps.get(singleAppId)?.appGroup.tenantId;
+
+  const gpuAllocation = {
+    findUnique: ({ where }: { where: { gpuUuid_singleAppId: { gpuUuid: string; singleAppId: string } } }) =>
+      claims.get(claimKey(where.gpuUuid_singleAppId.gpuUuid, where.gpuUuid_singleAppId.singleAppId)) ?? null,
+    findMany: ({ where }: {
+      where?: {
+        singleAppId?: string;
+        gpuUuid?: string;
+        singleApp?: { appGroup?: { tenantId?: string } };
+      };
+    } = {}) => {
+      let rows = [...claims.values()];
+      if (where?.gpuUuid) rows = rows.filter((row) => row.gpuUuid === where.gpuUuid);
+      if (where?.singleAppId) rows = rows.filter((row) => row.singleAppId === where.singleAppId);
+      const tenantId = where?.singleApp?.appGroup?.tenantId;
+      if (tenantId) rows = rows.filter((row) => tenantOf(row.singleAppId) === tenantId);
+      return rows.sort((a, b) => a.allocatedAt.getTime() - b.allocatedAt.getTime());
+    },
+    create: ({ data }: { data: Claim }) => {
+      const row = { ...data };
+      claims.set(claimKey(row.gpuUuid, row.singleAppId), row);
+      return row;
+    },
+    deleteMany: ({ where }: {
+      where?: { singleAppId?: string; gpuUuid?: string };
+    } = {}) => {
+      let count = 0;
+      for (const [key, row] of claims) {
+        if (where?.gpuUuid && row.gpuUuid !== where.gpuUuid) continue;
+        if (where?.singleAppId && row.singleAppId !== where.singleAppId) continue;
+        claims.delete(key);
+        count += 1;
+      }
+      return { count };
+    },
+  };
+
   const tx = {
     tenant: { findUniqueOrThrow: ({ where }: { where: { id: string } }) => ({ name: where.id }) },
     auditLogEntry: { create: ({ data }: { data: Record<string, unknown> }) => {
@@ -36,37 +80,35 @@ function fakeDatabase() {
     quota: {
       findUnique: ({ where }: { where: { tenantId: string } }) => quotas.get(where.tenantId) ?? null,
     },
+    gpuAllocation,
     gpuDevice: {
-      findUnique: ({ where }: { where: { uuid?: string; allocatedSingleAppId?: string } }) =>
-        where.uuid ? devices.get(where.uuid) ?? null : [...devices.values()].find((d) => d.allocatedSingleAppId === where.allocatedSingleAppId) ?? null,
+      findUnique: ({ where }: { where: { uuid?: string; allocatedSingleAppId?: string } }) => {
+        const found = where.uuid
+          ? devices.get(where.uuid)
+          : [...devices.values()].find((d) => d.allocatedSingleAppId === where.allocatedSingleAppId);
+        return found ? { ...found, remoteLocation: { ...found.remoteLocation } } : null;
+      },
       findFirst: ({ where }: { where: { allocatedSingleAppId: string } }) =>
         [...devices.values()].find((d) => d.allocatedSingleAppId === where.allocatedSingleAppId) ?? null,
-      count: ({ where }: { where: { allocatedSingleApp: { appGroup: { tenantId: string } } } }) =>
-        [...devices.values()].filter((d) => d.allocatedSingleAppId && apps.get(d.allocatedSingleAppId)?.appGroup.tenantId === where.allocatedSingleApp.appGroup.tenantId).length,
-      updateMany: ({ where, data }: {
-        where: { uuid: string; allocatedSingleAppId: null; allocationState: string; observedState: string };
-        data: { allocatedSingleAppId: string; allocationState: string; allocatedAt: Date };
-      }) => {
-        const d = devices.get(where.uuid);
-        if (!d || d.allocatedSingleAppId !== null || d.allocationState !== where.allocationState || d.observedState !== where.observedState) return { count: 0 };
-        Object.assign(d, data);
-        return { count: 1 };
-      },
-      update: ({ where, data }: { where: { uuid: string }; data: { allocatedSingleAppId: null; allocationState: string; allocatedAt: null } }) =>
+      update: ({ where, data }: { where: { uuid: string }; data: Record<string, unknown> }) =>
         Object.assign(devices.get(where.uuid)!, data),
-      upsert: ({ where, create, update }: { where: { uuid: string }; create: Record<string, unknown>; update: Record<string, unknown> }) => {
-        const d = devices.get(where.uuid);
-        if (d) return Object.assign(d, update);
-        const fresh = create as never;
-        devices.set(where.uuid, fresh);
-        return fresh;
-      },
+      findMany: () => [...devices.values()].map((device) => ({
+        ...device,
+        vendor: "NVIDIA",
+        model: "L4",
+        pciBusId: "0000:01:00.0",
+        memoryBytes: 24n * 1024n * 1024n * 1024n,
+        memoryUsedBytes: null,
+        driverVersion: "550.54",
+        cudaVersion: "12.4",
+        temperatureCelsius: 40,
+        utilizationPercent: 1,
+        _count: { allocations: [...claims.values()].filter((claim) => claim.gpuUuid === device.uuid).length },
+      })),
     },
   };
   let tail = Promise.resolve();
   const prisma = {
-    // An in-memory serialization of the PostgreSQL advisory transaction, in
-    // addition to the production DB's unique indexes and compare-and-swap.
     $transaction: async <T>(fn: (client: typeof tx) => Promise<T>) => {
       const prior = tail;
       let unlock!: () => void;
@@ -75,111 +117,128 @@ function fakeDatabase() {
       try { return await fn(tx); } finally { unlock(); }
     },
     gpuDevice: tx.gpuDevice,
+    gpuAllocation,
+    quota: tx.quota,
   };
-  return { service: new NvidiaGpuAllocationService(prisma as never), devices, apps, quotas, auditWrites };
+  return { service: new NvidiaGpuAllocationService(prisma as never), devices, apps, quotas, auditWrites, claims };
 }
 
-describe("dedicated NVIDIA GPU allocation transactions", () => {
-  it("allows exactly one owner when two tenants concurrently claim one card", async () => {
-    const { service, devices } = fakeDatabase();
-    const results = await Promise.allSettled([
+describe("shared NVIDIA GPU allocation transactions", () => {
+  it("allows two tenants to claim one card concurrently and keeps one primary projection", async () => {
+    const { service, claims, devices } = fakeDatabase();
+    await expect(Promise.all([
       service.reserve(tenantA, "group-a", appA, GPU),
       service.reserve(tenantB, "group-b", appB, GPU),
+    ])).resolves.toEqual([
+      { uuid: GPU, singleAppId: appA, alreadyAllocated: false },
+      { uuid: GPU, singleAppId: appB, alreadyAllocated: false },
     ]);
-    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
-    expect(devices.get(GPU)?.allocatedSingleAppId).toBe(appA);
+    expect(claims.size).toBe(2);
+    const primary = devices.get(GPU)!.allocatedSingleAppId;
+    expect([appA, appB]).toContain(primary);
+    expect(devices.get(GPU)!.allocationState).toBe("Allocated");
   });
 
-  it("is idempotent for an existing owner, and never reassigns silently", async () => {
+  it("shares one device across applications in the same tenant without charging extra quota", async () => {
+    const { service, claims, devices } = fakeDatabase();
+    await service.reserve(tenantA, "group-a", appA, GPU);
+    await expect(service.reserve(tenantA, "group-c", appC, GPU))
+      .resolves.toMatchObject({ alreadyAllocated: false });
+    expect(claims.size).toBe(2);
+    expect(devices.get(GPU)!.allocatedSingleAppId).toBe(appA);
+  });
+
+  it("still counts distinct devices against the tenant quota", async () => {
     const { service } = fakeDatabase();
-    expect((await service.reserve(tenantA, "group-a", appA, GPU)).alreadyAllocated).toBe(false);
-    expect((await service.reserve(tenantA, "group-a", appA, GPU)).alreadyAllocated).toBe(true);
-    await expect(service.reserve(tenantA, "group-a", appA, GPU2)).rejects.toThrow("GpuReassignmentRequiresDetach");
+    await service.reserve(tenantA, "group-a", appA, GPU);
+    await expect(service.reserve(tenantA, "group-c", appC, GPU2))
+      .rejects.toThrow("QuotaExceeded");
+    await expect(service.reserve(tenantA, "group-c", appC, GPU))
+      .resolves.toMatchObject({ alreadyAllocated: false });
+  });
+
+  it("is idempotent for an existing claim and rejects silent reassignment", async () => {
+    const { service } = fakeDatabase();
+    expect(await service.reserve(tenantA, "group-a", appA, GPU)).toMatchObject({ alreadyAllocated: false });
+    expect(await service.reserve(tenantA, "group-a", appA, GPU)).toMatchObject({ alreadyAllocated: true });
+    await expect(service.reserve(tenantA, "group-a", appA, GPU2))
+      .rejects.toThrow("GpuReassignmentRequiresDetach");
   });
 
   it("restores gpu=1 when a previously allocated same-owner draft became inconsistent", async () => {
-    const { service, apps, devices } = fakeDatabase();
+    const { service, apps } = fakeDatabase();
     await service.reserve(tenantA, "group-a", appA, GPU);
     apps.get(appA)!.gpu = 0;
-    const result = await service.reserve(tenantA, "group-a", appA, GPU);
-    expect(result.alreadyAllocated).toBe(true);
+    expect(await service.reserve(tenantA, "group-a", appA, GPU)).toMatchObject({ alreadyAllocated: true });
     expect(apps.get(appA)!.gpu).toBe(1);
-    expect(devices.get(GPU)!.allocatedSingleAppId).toBe(appA);
   });
 
-  it("atomically audits a successful assignment with the authenticated actor", async () => {
-    const { service, auditWrites, devices } = fakeDatabase();
-    await service.reserve(tenantA, 'group-a', appA, GPU, {
-      id: 'actor-id', displayName: 'Tenant Operator', email: 'tenant@example.org',
-      status: 'Active',
-    } as never);
-    expect(devices.get(GPU)?.allocatedSingleAppId).toBe(appA);
-    expect(auditWrites).toEqual([expect.objectContaining({
-      action: 'singleapp.gpu.reserve', resourceId: appA, tenantId: tenantA,
-      actor: 'actor-id', changes: { gpuUuid: GPU, allocation: 'Exclusive' },
-    })]);
+  it("audits the primary claim and shared claims distinctly", async () => {
+    const { service, auditWrites } = fakeDatabase();
+    const actor = { id: "actor-id", displayName: "Actor" };
+    await service.reserve(tenantA, "group-a", appA, GPU, actor);
+    await service.reserve(tenantB, "group-b", appB, GPU, actor);
+    expect(auditWrites.map((entry) => entry.changes)).toEqual([
+      { gpuUuid: GPU, allocation: "Primary" },
+      { gpuUuid: GPU, allocation: "Shared" },
+    ]);
   });
 
-  it("rejects reservation when an App Group is being removed", async () => {
-    const { service, apps } = fakeDatabase();
-    apps.get(appA)!.appGroup.status = "Deleting";
-    await expect(service.reserve(tenantA, "group-a", appA, GPU)).rejects.toThrow("SingleAppNotFound");
-  });
-
-  it("blocks missing or zero quota, even for ready hardware", async () => {
-    const { service, quotas } = fakeDatabase();
-    quotas.delete(tenantA);
-    await expect(service.reserve(tenantA, "group-a", appA, GPU)).rejects.toThrow("GpuAccessNotEnabled");
-    quotas.set(tenantA, { gpu: 0 });
-    await expect(service.reserve(tenantA, "group-a", appA, GPU)).rejects.toThrow("GpuAccessNotEnabled");
-  });
-
-  it("enforces one replica and the tenant's GPU count", async () => {
-    const { service, apps, devices } = fakeDatabase();
+  it("enforces one replica and rejects claims outside the tenant quota", async () => {
+    const { service, apps, quotas } = fakeDatabase();
     apps.get(appA)!.desiredReplicas = 2;
-    await expect(service.reserve(tenantA, "group-a", appA, GPU)).rejects.toThrow("DedicatedGpuRequiresOneReplica");
+    await expect(service.reserve(tenantA, "group-a", appA, GPU))
+      .rejects.toThrow("DedicatedGpuRequiresOneReplica");
     apps.get(appA)!.desiredReplicas = 1;
-    await service.reserve(tenantA, "group-a", appA, GPU);
-    apps.get(appB)!.appGroup.tenantId = tenantA;
-    await expect(service.reserve(tenantA, "group-b", appB, GPU2)).rejects.toThrow("GpuQuotaExceeded");
-    expect(devices.get(GPU2)?.allocatedSingleAppId).toBeNull();
+    quotas.set(tenantA, { gpu: 0 });
+    await expect(service.reserve(tenantA, "group-a", appA, GPU))
+      .rejects.toThrow("GpuAccessNotEnabled");
   });
 
-  it("retains ownership when the card goes unavailable", async () => {
+  it("blocks new shares when the card becomes unavailable but keeps existing claims", async () => {
     const { service, devices } = fakeDatabase();
     await service.reserve(tenantA, "group-a", appA, GPU);
     devices.get(GPU)!.observedState = "Unavailable";
-    await expect(service.reserve(tenantB, "group-b", appB, GPU)).rejects.toThrow("GpuAlreadyAllocated");
-    expect(devices.get(GPU)!.allocatedSingleAppId).toBe(appA);
+    expect(await service.reserve(tenantA, "group-a", appA, GPU)).toMatchObject({ alreadyAllocated: true });
+    await expect(service.reserve(tenantB, "group-b", appB, GPU))
+      .rejects.toThrow("GpuRuntimeUnavailable");
+    const listed = await service.listForTenant(tenantB);
+    expect(listed.devices.find((device) => device.uuid === GPU)).toMatchObject({
+      status: "Allocated", selectable: false,
+    });
   });
 
-  it("transfers one GPU to another app in the same tenant only after verified detach (#526)", async () => {
-    const { service, devices, apps } = fakeDatabase();
-    apps.get(appB)!.appGroup.tenantId = tenantA;
+  it("releases only the requested share and promotes the next owner", async () => {
+    const { service, claims, devices } = fakeDatabase();
     await service.reserve(tenantA, "group-a", appA, GPU);
-    await expect(service.reserve(tenantA, "group-b", appB, GPU)).rejects.toThrow("GpuAlreadyAllocated");
-    // The source draft is CPU-only; a successful runtime rollout must
-    // positively verify cleanup before ownership can move.
-    apps.get(appA)!.gpu = 0;
-    await expect(service.releaseAfterVerifiedCleanup(appA, false)).rejects.toThrow("GpuRuntimeCleanupRequired");
-    expect(devices.get(GPU)?.allocatedSingleAppId).toBe(appA);
-    expect((await service.releaseAfterVerifiedCleanup(appA, true)).released).toBe(true);
-    expect(devices.get(GPU)?.allocatedSingleAppId).toBeNull();
-    expect(devices.get(GPU)?.allocationState).toBe("Free");
-    await service.reserve(tenantA, "group-b", appB, GPU);
-    expect(devices.get(GPU)?.allocatedSingleAppId).toBe(appB);
-    expect(apps.get(appA)?.gpu).toBe(0);
-    expect(apps.get(appB)?.gpu).toBe(1);
-    await expect(service.reserve(tenantA, "group-a", appA, GPU)).rejects.toThrow("GpuAlreadyAllocated");
-  });
-
-  it("never frees a stopped or failed workload without verified cleanup", async () => {
-    const { service, devices } = fakeDatabase();
-    await service.reserve(tenantA, "group-a", appA, GPU);
-    await expect(service.releaseAfterVerifiedCleanup(appA, false)).rejects.toThrow("GpuRuntimeCleanupRequired");
-    expect(devices.get(GPU)!.allocatedSingleAppId).toBe(appA);
-    expect(await service.releaseAfterVerifiedCleanup(appA, true)).toMatchObject({ released: true, uuid: GPU });
+    await service.reserve(tenantB, "group-b", appB, GPU);
+    expect(await service.releaseAfterVerifiedCleanup(appA, true)).toMatchObject({ released: true });
+    expect(claims.size).toBe(1);
+    expect(devices.get(GPU)!.allocatedSingleAppId).toBe(appB);
+    expect(devices.get(GPU)!.allocationState).toBe("Allocated");
+    expect(await service.releaseAfterVerifiedCleanup(appB, true)).toMatchObject({ released: true });
     expect(devices.get(GPU)!.allocatedSingleAppId).toBeNull();
+    expect(devices.get(GPU)!.allocationState).toBe("Free");
+  });
+
+  it("never releases a claim without verified runtime cleanup", async () => {
+    const { service, claims } = fakeDatabase();
+    await service.reserve(tenantA, "group-a", appA, GPU);
+    await expect(service.releaseAfterVerifiedCleanup(appA, false)).rejects.toThrow("GpuRuntimeCleanupRequired");
+    expect(claims.size).toBe(1);
+  });
+
+  it("lists shared devices for a tenant and global inventory with an allocation count", async () => {
+    const { service } = fakeDatabase();
+    await service.reserve(tenantA, "group-a", appA, GPU);
+    await service.reserve(tenantB, "group-b", appB, GPU);
+    const tenantBDevices = await service.listForTenant(tenantB);
+    expect(tenantBDevices.devices.find((device) => device.uuid === GPU)).toMatchObject({
+      status: "Allocated", allocatedToThisTenant: true, selectable: true,
+    });
+    const inventory = await service.listInventory();
+    expect(inventory.find((device) => device.uuid === GPU)).toMatchObject({
+      allocationCount: 2,
+    });
   });
 });

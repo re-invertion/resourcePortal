@@ -86,8 +86,16 @@ describe("discard previously deployed CPU-only app with a newly reserved GPU", (
         update: vi.fn().mockRejectedValue(reachedSnapshotRestore),
         deleteMany: vi.fn(),
       },
+      gpuAllocation: {
+        findMany: vi.fn().mockImplementation(({ where }: { where: { gpuUuid?: string } }) =>
+          Promise.resolve(where.gpuUuid ? [] : [
+            { gpuUuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", singleAppId: GPU_APP },
+          ])),
+        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+      },
       gpuDevice: {
         findMany: vi.fn().mockResolvedValue([{ allocatedSingleAppId: GPU_APP }]),
+        update: vi.fn().mockResolvedValue({}),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       appGroupDeployment: { findMany: vi.fn().mockResolvedValue(history) },
@@ -112,14 +120,17 @@ describe("discard previously deployed CPU-only app with a newly reserved GPU", (
     await expect(service.discardDraftChanges(tenantId, groupId,
       { id: tenantId } as never)).rejects.toBe(reachedSnapshotRestore);
     expect(tx.$queryRaw).toHaveBeenCalledOnce();
-    expect(tx.gpuDevice.updateMany).toHaveBeenCalledWith({
-      where: { allocatedSingleAppId: { in: [GPU_APP] } },
+    expect(tx.gpuAllocation.deleteMany).toHaveBeenCalledWith({
+      where: { singleAppId: { in: [GPU_APP] } },
+    });
+    expect(tx.gpuDevice.update).toHaveBeenCalledWith({
+      where: { uuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" },
       data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
     });
     expect(tx.singleApp.deleteMany).not.toHaveBeenCalled();
   });
 
-  it("retains the exclusive claim and avoids snapshot writes when failed GPU deployment history exists", async () => {
+  it("retains the shared claim and avoids snapshot writes when failed GPU deployment history exists", async () => {
     const { service, tx } = fixture([
       { stackConfig: JSON.stringify(snapshot) },
       { stackConfig: JSON.stringify({ singleApps: [{
@@ -128,7 +139,8 @@ describe("discard previously deployed CPU-only app with a newly reserved GPU", (
     ]);
     await expect(service.discardDraftChanges(tenantId, groupId,
       { id: tenantId } as never)).rejects.toThrow("GpuDraftDiscardRequiresVerifiedRuntimeCleanup");
-    expect(tx.gpuDevice.updateMany).not.toHaveBeenCalled();
+    expect(tx.gpuAllocation.deleteMany).not.toHaveBeenCalled();
+    expect(tx.gpuDevice.update).not.toHaveBeenCalled();
     expect(tx.singleApp.update).not.toHaveBeenCalled();
   });
 });

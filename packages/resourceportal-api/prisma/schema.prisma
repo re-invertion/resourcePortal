@@ -1031,6 +1031,7 @@ model SingleApp {
   secretAttachments       SecretAttachment[]
 
   gpuAllocation           GpuDevice?           @relation("SingleAppDedicatedGpu")
+  gpuAllocations          GpuAllocation[]
 
   @@unique([appGroupId, name])
 }
@@ -1662,8 +1663,11 @@ model RemoteLocation {
   @@index([status, health])
 }
 
-// One physical NVIDIA GPU UUID maps to at most one SingleApp. Inventory updates
-// never clear allocatedSingleAppId; cleanup is an explicit reconciled action.
+// A physical NVIDIA GPU UUID can be shared by multiple SingleApps, including
+// different tenants. GpuAllocation is the authoritative per-application claim;
+// allocatedSingleAppId is the legacy primary projection kept for compatibility
+// and points at one of the rows in allocations. Inventory updates never clear
+// either relationship; cleanup is an explicit reconciled action.
 model GpuDevice {
   uuid                 String          @id @db.VarChar(64)
   remoteLocationId     String?         @db.Uuid
@@ -1685,9 +1689,21 @@ model GpuDevice {
   updatedAt            DateTime        @updatedAt
   remoteLocation       RemoteLocation? @relation(fields: [remoteLocationId], references: [id], onDelete: SetNull)
   allocatedSingleApp   SingleApp?      @relation("SingleAppDedicatedGpu", fields: [allocatedSingleAppId], references: [id], onDelete: Restrict)
+  allocations          GpuAllocation[]
 
   @@index([remoteLocationId, observedState])
   @@index([allocatedSingleAppId, allocationState])
+}
+
+model GpuAllocation {
+  gpuUuid     String    @db.VarChar(64)
+  singleAppId String    @db.Uuid
+  allocatedAt DateTime  @default(now())
+  gpu         GpuDevice @relation(fields: [gpuUuid], references: [uuid], onDelete: Cascade)
+  singleApp   SingleApp @relation(fields: [singleAppId], references: [id], onDelete: Cascade)
+
+  @@id([gpuUuid, singleAppId])
+  @@index([singleAppId])
 }
 
 model WorkerRuntimeState {

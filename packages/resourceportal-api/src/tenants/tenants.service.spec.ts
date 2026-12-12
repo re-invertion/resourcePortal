@@ -208,7 +208,13 @@ describe("Platform Admin GPU quota cannot revoke active dedicated devices", () =
     const tenantId = "11111111-1111-4111-8111-111111111111";
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([]),
-      gpuDevice: { count: vi.fn().mockResolvedValue(2) },
+      gpuAllocation: {
+        findMany: vi.fn().mockResolvedValue([
+          { gpuUuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" },
+          { gpuUuid: "GPU-bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee" },
+        ]),
+      },
+      gpuDevice: { findMany: vi.fn().mockResolvedValue([]) },
       quota: { upsert: vi.fn() },
     };
     const prisma = {
@@ -221,8 +227,9 @@ describe("Platform Admin GPU quota cannot revoke active dedicated devices", () =
       id: "admin", displayName: "Platform Admin",
     } as never)).rejects.toThrow("GpuQuotaBelowActiveAllocations");
     expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
-    expect(tx.gpuDevice.count).toHaveBeenCalledWith({
-      where: { allocatedSingleApp: { appGroup: { tenantId } } },
+    expect(tx.gpuAllocation.findMany).toHaveBeenCalledWith({
+      where: { singleApp: { appGroup: { tenantId } } },
+      select: { gpuUuid: true },
     });
     expect(tx.quota.upsert).not.toHaveBeenCalled();
   });
@@ -239,7 +246,8 @@ describe("Platform Admin CPU quota enforcement switch (#561)", () => {
     const updated = { ...existing, cpuUnlimited: true, createdAt: new Date(), updatedAt: new Date() };
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
-      gpuDevice: { count: vi.fn() },
+      gpuAllocation: { findMany: vi.fn().mockResolvedValue([]) },
+      gpuDevice: { findMany: vi.fn().mockResolvedValue([]) },
       quota: { upsert: vi.fn().mockResolvedValue(updated) },
       auditLogEntry: { create: vi.fn().mockResolvedValue({}) },
     };
@@ -278,7 +286,8 @@ describe("Platform Admin CPU quota enforcement switch (#561)", () => {
     };
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
-      gpuDevice: { count: vi.fn() },
+      gpuAllocation: { findMany: vi.fn().mockResolvedValue([]) },
+      gpuDevice: { findMany: vi.fn().mockResolvedValue([]) },
       quota: { upsert: vi.fn().mockResolvedValue({ ...existing, cpu: 60 }) },
       auditLogEntry: { create: vi.fn().mockResolvedValue({}) },
     };
@@ -309,7 +318,8 @@ describe("Platform Admin CPU quota enforcement switch (#561)", () => {
     };
     const tx = {
       $queryRaw: vi.fn().mockResolvedValue([{ locked: true }]),
-      gpuDevice: { count: vi.fn() },
+      gpuAllocation: { findMany: vi.fn().mockResolvedValue([]) },
+      gpuDevice: { findMany: vi.fn().mockResolvedValue([]) },
       quota: { upsert: vi.fn().mockResolvedValue(created) },
       auditLogEntry: { create: vi.fn().mockResolvedValue({}) },
     };

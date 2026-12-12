@@ -1,6 +1,6 @@
 # GPU stale allocation recovery (#378)
 
-ResourcePortal treats a dedicated NVIDIA GPU as an **exclusive physical reservation**.
+ResourcePortal tracks each NVIDIA GPU as a set of **per-application claims**. A physical card may be shared by multiple apps and tenants; releasing one app must never clear another app's claim.
 An absent container alone is **not** proof that a GPU is free: a Swarm service
 may still recreate a task, an agent may be unreachable, or another workload
 may hold the same GPU. Never edit the GPU allocation row manually.
@@ -14,7 +14,7 @@ commands in the HTTP/API process:
 - `POST /platform/gpu-devices/<GPU-UUID>/recover` with JSON
   `{"releaseIfUnavailable":false}` — `SWARM_GPU_RECOVER`: refreshes full Swarm
   inventory and authenticated node probe. If trusted GPU capacity is restored,
-  the same SingleApp retains its original allocation. It can then deploy again.
+  the same SingleApp retains its original claim. It can then deploy again.
 - `POST /platform/gpu-devices/<GPU-UUID>/recover` with
   `{"releaseIfUnavailable":true}` — **explicit, potentially destructive**
   recovery attempt if the GPU remains unverified, available only after
@@ -45,17 +45,16 @@ under the GPU advisory lock, compare-and-swap and audited.
 
 Unreachable/duplicate agents, malformed Docker records, failed inspection,
 an active deployment, other occupied GPUs, or a live GPU service all reject
-release. The operation does **not** force-kill tasks or silently assign the
-GPU to another tenant. If release succeeds, the SingleApp GPU draft is set
+release. The operation does **not** force-kill tasks or silently move another
+application's claim. If release succeeds, the SingleApp GPU draft is set
 to zero; the administrator must repair host GPU verification, then explicitly
 reserve the UUID again and deploy through the normal validated flow.
 
 A successful historical deployment remains available for rollback, but its
 saved GPU UUID is **not** a continuing reservation. Before applying any
 GPU-backed deployment artifact (normal deployment, automatic rollback or
-worker-recovered rollback), the Worker must recheck live exclusive allocation
-to that SingleApp and a fresh matching Swarm GPU observation. A rollback to
-a UUID released or reassigned to a different tenant fails with
+worker-recovered rollback), the Worker must recheck a live allocation claim
+for that SingleApp and a fresh matching Swarm GPU observation. A rollback whose per-app claim was released fails with
 `GpuRollbackOwnershipNotVerified` before running Docker. Existing successful
 deployment history alone no longer blocks an otherwise verified administrative
 stale release. Active deployments and rollbacks still block release.
@@ -67,7 +66,7 @@ evidence is marked `Unknown`, never reported as verified healthy.
 
 ## Validation and rollout
 
-This is a schema-neutral patch. CI must run the complete ResourcePortal
+This change adds the `GpuAllocation` join table with an expand-only backfill migration. CI must run the complete ResourcePortal
 release readiness, GPU-security Fast Fix profile, isolated real Swarm smoke,
 published-source automatic rollback verification, protected Merge Queue and
 signed official release. New APIs require platform-admin privileges. Do not

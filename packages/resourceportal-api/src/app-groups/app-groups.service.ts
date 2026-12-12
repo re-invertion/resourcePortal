@@ -29,6 +29,7 @@ import {
 import crypto from "node:crypto";
 import { AuthenticatedUser } from "../auth/types";
 import { PrismaService } from "../prisma/prisma.service";
+import { reconcileGpuPrimary } from "../platform-infrastructure/nvidia-gpu-allocation.service";
 import { lockTenantQuota } from "../tenants/quota-concurrency";
 import { mirrorDeploymentOperation } from "../operations/deployment-operation-adapter.service";
 import { createOrRequeueAppGroupDeleteOperation } from "../operations/operations.repository";
@@ -90,10 +91,13 @@ type DeployableDraft = AppGroup & {
     cpu: Prisma.Decimal;
     memoryBytes: bigint;
     gpu: number;
-    gpuAllocation?: {
-      uuid: string;
-      remoteLocation?: { swarmNodeId: string } | null;
-    } | null;
+    gpuAllocations?: Array<{
+      gpuUuid: string;
+      gpu: {
+        uuid: string;
+        remoteLocation?: { swarmNodeId: string } | null;
+      };
+    }>;
     environment: Prisma.JsonValue;
     healthCheck: Prisma.JsonValue;
     entrypoint: string | null;
@@ -235,7 +239,7 @@ export class AppGroupsService {
     const updated = await this.prisma.$transaction(async (tx) => {
       await this.assertNoActiveDeployment(tx, appGroupId);
 
-      // All exclusive GPU assignment and release paths use one global
+      // All GPU assignment and release paths use one global
       // transaction-level lock. Inspect allocations AFTER taking it.
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
       const draftOnlyApps = await tx.singleApp.findMany({
@@ -246,13 +250,11 @@ export class AppGroupsService {
       const snapshotGpu = new Map(deployedSnapshot.singleApps.map(
         (app) => [app.id, app.resources.gpu],
       ));
-      const allocations = await tx.gpuDevice.findMany({
-        where: { allocatedSingleApp: { appGroupId } },
-        select: { allocatedSingleAppId: true },
+      const claims = await tx.gpuAllocation.findMany({
+        where: { singleApp: { appGroupId } },
+        select: { gpuUuid: true, singleAppId: true },
       });
-      const allocatedIds = new Set(allocations.flatMap((device) =>
-        device.allocatedSingleAppId ? [device.allocatedSingleAppId] : [],
-      ));
+      const allocatedIds = new Set(claims.map((claim) => claim.singleAppId));
       if (deployedSnapshot.singleApps.some((app) =>
         app.resources.gpu > 0 && !allocatedIds.has(app.id))) {
         throw new ConflictException("GpuSnapshotAllocationMissing");
@@ -275,8 +277,19 @@ export class AppGroupsService {
         // An existing CPU-only app may appear in history, but never with GPU
         // workloads, including failed deployment candidates.
         assertGpuExistingAppsNeverAttemptedGpuRuntime(releaseExistingIds, history);
+        const releaseIds = [...releaseDraftIds, ...releaseExistingIds];
+        const affectedDevices = new Set(claims
+          .filter((claim) => releaseIds.includes(claim.singleAppId))
+          .map((claim) => claim.gpuUuid));
+        await tx.gpuAllocation.deleteMany({
+          where: { singleAppId: { in: releaseIds } },
+        });
+        for (const gpuUuid of affectedDevices) {
+          await reconcileGpuPrimary(tx, gpuUuid);
+        }
+        // Transitional safety for rows written before the join table existed.
         await tx.gpuDevice.updateMany({
-          where: { allocatedSingleAppId: { in: [...releaseDraftIds, ...releaseExistingIds] } },
+          where: { allocatedSingleAppId: { in: releaseIds }, allocations: { none: {} } },
           data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
         });
       }
@@ -2436,10 +2449,15 @@ export class AppGroupsService {
             secrets: {
               orderBy: { name: "asc" },
             },
-            gpuAllocation: {
+            gpuAllocations: {
               select: {
-                uuid: true,
-                remoteLocation: { select: { swarmNodeId: true } },
+                gpuUuid: true,
+                gpu: {
+                  select: {
+                    uuid: true,
+                    remoteLocation: { select: { swarmNodeId: true } },
+                  },
+                },
               },
             },
           },
@@ -2520,8 +2538,8 @@ export class AppGroupsService {
             cpu: singleApp.cpu.toString(),
             memoryBytes: singleApp.memoryBytes.toString(),
             gpu: singleApp.gpu,
-            gpuUuid: singleApp.gpu > 0 ? singleApp.gpuAllocation?.uuid ?? null : null,
-            gpuNodeId: singleApp.gpu > 0 ? singleApp.gpuAllocation?.remoteLocation?.swarmNodeId ?? null : null,
+            gpuUuid: singleApp.gpu > 0 ? singleApp.gpuAllocations?.[0]?.gpu.uuid ?? null : null,
+            gpuNodeId: singleApp.gpu > 0 ? singleApp.gpuAllocations?.[0]?.gpu.remoteLocation?.swarmNodeId ?? null : null,
           },
           environment: protectSensitiveEnvironment(this.jsonObjectToRecord(singleApp.environment), this.encryption),
           variables: singleApp.variableAttachments.map((attachment) => ({

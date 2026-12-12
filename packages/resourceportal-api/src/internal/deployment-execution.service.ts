@@ -43,6 +43,7 @@ import {
 import { DEFAULT_VOLUME_RUNTIME_ROOT } from "../storage-backends/storage-paths";
 import { appGroupNetworkName, renderTraefikLabels } from "./traefik-routing";
 import { StackVolumeProvisionerService } from "./stack-volume-provisioner.service";
+import { reconcileGpuPrimary } from "../platform-infrastructure/nvidia-gpu-allocation.service";
 import {
   networkAttachmentAlias,
   networkComposeAlias,
@@ -538,16 +539,17 @@ export class DeploymentExecutionService {
       gpuApps.push(app);
     }
     if (gpuApps.length === 0) return true;
-    if (snapshot.appGroup?.id !== appGroupId ||
-        new Set(gpuApps.map((app) => app.resources.gpuUuid)).size !== gpuApps.length) {
+    if (snapshot.appGroup?.id !== appGroupId) {
       return false;
     }
+    const gpuUuids = [...new Set(gpuApps.map((app) => app.resources.gpuUuid!))];
     try {
       const devices = await client.gpuDevice.findMany({
-        where: { uuid: { in: gpuApps.map((app) => app.resources.gpuUuid!) } },
+        where: { uuid: { in: gpuUuids } },
         select: {
           uuid: true, allocatedSingleAppId: true, allocationState: true,
           observedState: true, lastObservedAt: true,
+          allocations: { select: { singleAppId: true } },
           remoteLocation: {
             select: {
               swarmNodeId: true, status: true, availability: true,
@@ -556,10 +558,11 @@ export class DeploymentExecutionService {
           },
         },
       });
-      if (devices.length !== gpuApps.length) return false;
+      if (devices.length !== gpuUuids.length) return false;
       return gpuApps.every((app) => {
         const device = devices.find((row) => row.uuid === app.resources.gpuUuid);
-        return !!device && device.allocatedSingleAppId === app.id &&
+        return !!device &&
+          device.allocations.some((claim) => claim.singleAppId === app.id) &&
           device.allocationState === "Allocated" &&
           device.observedState === "Available" &&
           !!device.lastObservedAt && Date.now() - device.lastObservedAt.getTime() <= 120_000 &&
@@ -589,7 +592,7 @@ export class DeploymentExecutionService {
   ) {
     if (!await this.verifyGpuArtifactOwnership(snapshot, params.appGroupId)) {
       return {
-        command: "verify exclusive GPU ownership",
+        command: "verify GPU allocation claim",
         stackName: params.stackName,
         exitCode: 1,
         stdout: "",
@@ -1024,11 +1027,13 @@ export class DeploymentExecutionService {
       }
     }
     if (gpuAllocations.length) {
+      const gpuUuids = [...new Set(gpuAllocations.map((app) => app.resources.gpuUuid!))];
       const devices = await this.prisma.gpuDevice.findMany({
-        where: { uuid: { in: gpuAllocations.map((app) => app.resources.gpuUuid!) } },
+        where: { uuid: { in: gpuUuids } },
         select: {
           uuid: true, allocatedSingleAppId: true, allocationState: true,
           observedState: true, lastObservedAt: true,
+          allocations: { select: { singleAppId: true } },
           remoteLocation: {
             select: {
               swarmNodeId: true,
@@ -1042,7 +1047,8 @@ export class DeploymentExecutionService {
       });
       for (const app of gpuAllocations) {
         const device = devices.find((row) => row.uuid === app.resources.gpuUuid);
-        if (!device || device.allocatedSingleAppId !== app.id ||
+        if (!device ||
+            !device.allocations.some((claim) => claim.singleAppId === app.id) ||
             device.allocationState !== "Allocated" ||
             device.observedState !== "Available" ||
             !device.lastObservedAt || Date.now() - device.lastObservedAt.getTime() > 120_000 ||
@@ -1054,7 +1060,7 @@ export class DeploymentExecutionService {
             !device.remoteLocation.lastSeenAt ||
             Date.now() - device.remoteLocation.lastSeenAt.getTime() > 120_000) {
           return this.validationFailure("GpuNotAvailable",
-            "GPU is not exclusively reserved and ready for SingleApp " + app.name);
+            "GPU is not allocated and ready for SingleApp " + app.name);
         }
       }
     }
@@ -1426,12 +1432,18 @@ export class DeploymentExecutionService {
           memoryBytes:
             acc.memoryBytes +
             Number(singleApp.resources.memoryBytes) * replicas,
-          gpu: acc.gpu + singleApp.resources.gpu * replicas,
           singleApps: acc.singleApps + 1,
         };
       },
-      { cpu: 0, memoryBytes: 0, gpu: 0, singleApps: 0 },
+      { cpu: 0, memoryBytes: 0, singleApps: 0 },
     );
+    // A tenant may run several apps on the same physical GPU; count distinct
+    // reserved devices instead of charging one quota unit per application.
+    const requestedGpuDevices = new Set(
+      snapshot.singleApps
+        .filter((singleApp) => singleApp.resources.gpu > 0)
+        .map((singleApp) => singleApp.resources.gpuUuid ?? `missing:${singleApp.id}`),
+    ).size;
     const volumeIds = new Set(
       snapshot.singleApps.flatMap((singleApp) =>
         singleApp.volumes.map((volume) => volume.volumeId),
@@ -1446,7 +1458,7 @@ export class DeploymentExecutionService {
       return this.validationFailure("QuotaExceeded", "Memory quota exceeded");
     }
 
-    if (requested.gpu > quota.gpu) {
+    if (requestedGpuDevices > quota.gpu) {
       return this.validationFailure("QuotaExceeded", "GPU quota exceeded");
     }
 
@@ -1801,14 +1813,23 @@ export class DeploymentExecutionService {
     // tasks have exited. Verify stopped GPU tasks on every known Swarm node
     // BEFORE freeing the physical reservation on successful rollout.
     const pendingGpu = await this.prisma.gpuDevice.findMany({
-      where: { allocatedSingleApp: { appGroupId: deployment.appGroupId, pendingDeletion: true } },
-      select: { allocatedSingleApp: { select: { name: true } } },
+      where: {
+        allocations: {
+          some: { singleApp: { appGroupId: deployment.appGroupId, pendingDeletion: true } },
+        },
+      },
+      select: {
+        allocations: {
+          where: { singleApp: { appGroupId: deployment.appGroupId, pendingDeletion: true } },
+          select: { singleApp: { select: { name: true } } },
+        },
+      },
     });
     if (pendingGpu.length) {
       const removedServiceNames = pendingGpu.flatMap((device) =>
-        device.allocatedSingleApp ? [this.serviceName(device.allocatedSingleApp.name)] : [],
+        device.allocations.map((claim) => this.serviceName(claim.singleApp.name)),
       );
-      if (removedServiceNames.length !== pendingGpu.length ||
+      if (!removedServiceNames.length ||
           !await this.stackRolloutService.verifyRemovedGpuServiceTasks(
             stackName, removedServiceNames,
           )) {
@@ -1825,26 +1846,42 @@ export class DeploymentExecutionService {
     // draft revision under the shared allocation lock before releasing.
     const detachedGpuCandidates = await this.prisma.gpuDevice.findMany({
       where: {
-        allocatedSingleApp: {
-          appGroupId: deployment.appGroupId,
-          pendingDeletion: false,
-          gpu: 0,
+        allocations: {
+          some: {
+            singleApp: {
+              appGroupId: deployment.appGroupId,
+              pendingDeletion: false,
+              gpu: 0,
+            },
+          },
         },
       },
       select: {
         uuid: true,
-        allocatedSingleAppId: true,
-        allocatedSingleApp: { select: { name: true } },
+        allocations: {
+          where: {
+            singleApp: {
+              appGroupId: deployment.appGroupId,
+              pendingDeletion: false,
+              gpu: 0,
+            },
+          },
+          select: {
+            singleAppId: true,
+            singleApp: { select: { name: true } },
+          },
+        },
       },
     });
     const snapshotGpuZeroIds = new Set(snapshot.singleApps
       .filter((app) => app.resources?.gpu === 0)
       .map((app) => app.id));
-    const detachedGpu = detachedGpuCandidates.filter((device) =>
-      device.allocatedSingleAppId &&
-      snapshotGpuZeroIds.has(device.allocatedSingleAppId));
+    const detachedGpu = detachedGpuCandidates.flatMap((device) =>
+      device.allocations
+        .filter((claim) => snapshotGpuZeroIds.has(claim.singleAppId))
+        .map((claim) => ({ ...claim, uuid: device.uuid })));
     if (detachedGpu.length && !await this.stackRolloutService.verifyDetachedGpuServiceTasks(
-      stackName, detachedGpu.map((device) => this.serviceName(device.allocatedSingleApp!.name)),
+      stackName, detachedGpu.map((claim) => this.serviceName(claim.singleApp.name)),
     )) {
       // Never commit a release while an old GPU task might still be running.
       return this.rollbackAfterRuntimeFailure(
@@ -1874,11 +1911,18 @@ export class DeploymentExecutionService {
         // Docker stack --prune + rollout verified no removed services remain.
         // Failed rollout keeps the GPU reservation for rollback.
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
+        const affected = await tx.gpuAllocation.findMany({
+          where: { singleAppId: { in: ids } },
+          select: { gpuUuid: true },
+        });
+        await tx.gpuAllocation.deleteMany({ where: { singleAppId: { in: ids } } });
+        for (const gpuUuid of new Set(affected.map((claim) => claim.gpuUuid))) {
+          await reconcileGpuPrimary(tx, gpuUuid);
+        }
+        // Transitional safety for rows written before the join table existed.
         await tx.gpuDevice.updateMany({
-          where: { allocatedSingleAppId: { in: ids } },
-          data: {
-            allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
-          },
+          where: { allocatedSingleAppId: { in: ids }, allocations: { none: {} } },
+          data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
         });
         await tx.singleApp.deleteMany({ where: { id: { in: ids } } });
       }
@@ -1896,25 +1940,22 @@ export class DeploymentExecutionService {
         // A concurrently edited draft is not the deployed configuration.
         // Preserve its reservation and require a fresh rollout instead.
         if (appGroup.runtimeDraftRevision === deployment.sourceDraftRevision) {
-          for (const device of detachedGpu) {
-            const claimed = await tx.gpuDevice.updateMany({
+          for (const claim of detachedGpu) {
+            const released = await tx.gpuAllocation.deleteMany({
               where: {
-                uuid: device.uuid,
-                allocatedSingleAppId: device.allocatedSingleAppId,
-                allocationState: "Allocated",
-                allocatedSingleApp: {
+                gpuUuid: claim.uuid,
+                singleAppId: claim.singleAppId,
+                singleApp: {
                   appGroupId: deployment.appGroupId,
                   gpu: 0,
                   pendingDeletion: false,
                 },
               },
-              data: {
-                allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
-              },
             });
-            if (claimed.count !== 1) {
+            if (released.count !== 1) {
               throw new ConflictException("GpuDetachOwnershipChanged");
             }
+            await reconcileGpuPrimary(tx, claim.uuid);
           }
         }
       }
@@ -2241,15 +2282,12 @@ export class DeploymentExecutionService {
             cpus: singleApp.resources.cpu,
             memory: `${singleApp.resources.memoryBytes}B`,
           },
-          reservations: uuid ? {
-            generic_resources: [{
-              discrete_resource_spec: { kind: "NVIDIA-GPU", value: 1 },
-            }],
-          } : undefined,
+          reservations: undefined,
         },
-        // Swarm task reservations accept discrete generic-resource counts.
-        // The node constraint pins that count to the host that advertised the
-        // exclusively reserved UUID; NVIDIA_VISIBLE_DEVICES selects the device.
+        // NVIDIA_VISIBLE_DEVICES selects the device through the NVIDIA
+        // container runtime. No discrete generic resource is reserved so that
+        // several apps can share one physical GPU; the node constraint still
+        // pins every task to the host that owns the UUID.
         restart_policy: this.renderRestartPolicy(singleApp.restartPolicy),
         update_config: this.renderUpdatePolicy(singleApp.updatePolicy),
         placement: this.withoutUndefined({

@@ -36,10 +36,13 @@ describe("GPU deployment snapshot (#368)", () => {
         cpu: { toString: () => "0.5" },
         memoryBytes: 268435456n,
         gpu: 1,
-        gpuAllocation: {
-          uuid: GPU,
-          remoteLocation: { swarmNodeId: NODE },
-        },
+        gpuAllocations: [{
+          gpuUuid: GPU,
+          gpu: {
+            uuid: GPU,
+            remoteLocation: { swarmNodeId: NODE },
+          },
+        }],
         environment: {},
         variableAttachments: [],
         secretAttachments: [],

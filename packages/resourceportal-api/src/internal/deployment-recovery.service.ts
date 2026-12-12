@@ -481,7 +481,7 @@ export class DeploymentRecoveryService {
           if (remaining <= 0) return reject("OrphanRestorationConvergenceTimeout");
           await new Promise<void>(resolve => setTimeout(resolve, Math.min(1_000, remaining)));
         }
-        // Serialize accounting and dedicated GPU ownership changes with finalization.
+        // Serialize accounting and GPU claim changes with finalization.
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('resourceportal:capacity:swarm', 0)) IS NULL`;
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL`;
         const { live, now: lockedAt } = await lockOperation(tx);
@@ -521,7 +521,7 @@ export class DeploymentRecoveryService {
         if (!finalCensus.success) return reject(finalCensus.reason);
         await assertRuntimeQueueDrained(tx, deployment.appGroupId);
         assertHistoricalIntent(targetSnapshot, group);
-        // Preserve every dedicated GPU reservation and all unrelated draft
+        // Preserve every GPU claim and all unrelated draft
         // records. Only an explicit new restore-v2 consent can align runtime
         // intent; capacity then accounts the historical deployed replica count
         // even before the runtime observer refreshes its cached counts.

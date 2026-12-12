@@ -78,19 +78,36 @@ const render = (config: unknown) => {
   };
 };
 
-describe("dedicated NVIDIA GPU Swarm isolation", () => {
-  it("uses a supported discrete reservation, exact node affinity and exact UUID visibility", () => {
+describe("shared NVIDIA GPU Swarm isolation", () => {
+  it("pins the task to the GPU host and exposes only the shared UUID without a discrete reservation", () => {
     const { yaml, parsed } = render(snapshot(1, GPU));
     const app = parsed.services.model;
 
     expect(app.environment.NVIDIA_VISIBLE_DEVICES).toBe(GPU);
     expect(app.environment.FOO).toBe("bar");
     expect(app.deploy.replicas).toBe(1);
-    expect(app.deploy.resources.reservations?.generic_resources).toEqual([{
-      discrete_resource_spec: { kind: "NVIDIA-GPU", value: 1 },
-    }]);
+    expect(app.deploy.resources.reservations).toBeUndefined();
     expect(app.deploy.placement.constraints).toContain(`node.id == ${NODE}`);
+    expect(yaml).not.toContain("generic_resources");
     expect(yaml).not.toContain("named_resource_spec");
+  });
+
+  it("renders multiple apps on the same GPU without whole-device reservations", () => {
+    const config = snapshot(1, GPU);
+    config.singleApps.push({
+      ...config.singleApps[0],
+      id: "00000000-0000-4000-8000-000000000004",
+      name: "model-two",
+    });
+    const { yaml, parsed } = render(config);
+
+    for (const name of ["model", "model_two"]) {
+      const app = parsed.services[name];
+      expect(app.environment.NVIDIA_VISIBLE_DEVICES).toBe(GPU);
+      expect(app.deploy.resources.reservations).toBeUndefined();
+      expect(app.deploy.placement.constraints).toContain(`node.id == ${NODE}`);
+    }
+    expect(yaml).not.toContain("generic_resources");
   });
 
   it("does not give GPU visibility, reservation or node affinity to CPU-only tenants", () => {

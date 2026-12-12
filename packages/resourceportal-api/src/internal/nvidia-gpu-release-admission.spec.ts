@@ -8,7 +8,7 @@ describe("GPU allocation is retained until physical Swarm task cleanup", () => {
     const prisma = {
       $transaction: vi.fn(),
       gpuDevice: { findMany: vi.fn().mockResolvedValue([
-        { allocatedSingleApp: GPU_APP },
+        { allocations: [{ singleApp: GPU_APP }] },
       ]) },
     };
     const rollout = {
