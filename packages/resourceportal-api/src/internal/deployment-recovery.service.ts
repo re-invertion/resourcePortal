@@ -356,7 +356,25 @@ export class DeploymentRecoveryService {
       if (!target?.stackConfig || !deployment.stackConfig) return reject("RollbackTargetUnverified");
       const targetSnapshot = this.parseSnapshot(target.stackConfig);
       const failedSnapshot = this.parseSnapshot(deployment.stackConfig);
-      const validateSnapshot = (snapshot: RecoverySnapshot) => {
+      const stackName = this.stackName(deployment.appGroupId);
+      const exclusiveGpuServices = new Set<string>();
+      try {
+        const rendered = target.renderedStack
+          ? parse(target.renderedStack) as { services?: Record<string, {
+            deploy?: { resources?: { reservations?: { generic_resources?: unknown } } };
+          }> }
+          : null;
+        for (const [name, service] of Object.entries(rendered?.services ?? {})) {
+          const generic = service.deploy?.resources?.reservations?.generic_resources;
+          if (Array.isArray(generic) && generic.some((entry) =>
+            typeof entry === "object" && entry !== null &&
+            (entry as { discrete_resource_spec?: { kind?: unknown } })
+              .discrete_resource_spec?.kind === "NVIDIA-GPU")) exclusiveGpuServices.add(name);
+        }
+      } catch {
+        // A malformed artifact is rejected later by the ownership/artifact checks.
+      }
+      const validateSnapshot = (snapshot: RecoverySnapshot, exclusive = exclusiveGpuServices) => {
         if (snapshot.appGroup?.id !== deployment.appGroupId || snapshot.appGroup.tenantId !== tenantId ||
             !Array.isArray(snapshot.singleApps) || !snapshot.singleApps.length ||
             !["Running","Stopped"].includes(snapshot.appGroup.runtimeState) ||
@@ -373,19 +391,19 @@ export class DeploymentRecoveryService {
               !resource || !Number.isSafeInteger(cpuNano) || cpuNano <= 0 ||
               !Number.isSafeInteger(memoryBytes) || memoryBytes <= 0 || ![0,1].includes(resource.gpu) ||
               (resource.gpu === 1 && (!resource.gpuUuid || !resource.gpuNodeId))) return reject("RollbackSnapshotResourcesUnverified");
-          return { name: this.stackName(deployment.appGroupId) + "_" + this.serviceName(app.name),
+          return { name: stackName + "_" + this.serviceName(app.name),
             image: app.image, desiredReplicas: this.effectiveReplicas(snapshot, app),
             resources: { cpuNano, memoryBytes, gpuUuid: resource.gpu === 1 ? resource.gpuUuid! : null,
-              gpuNodeId: resource.gpu === 1 ? resource.gpuNodeId! : null } };
+              gpuNodeId: resource.gpu === 1 ? resource.gpuNodeId! : null,
+              gpuReservation: exclusive.has(this.serviceName(app.name)) ? "exclusive" as const : "shared" as const } };
         });
       };
       const expected = validateSnapshot(targetSnapshot);
-      validateSnapshot(failedSnapshot);
+      validateSnapshot(failedSnapshot, new Set());
       // The persisted successful snapshot is the authority for historical
       // image identity, never the currently observed mutable tag.
       if (expected.some(service => !/^[^@]+@sha256:[a-f0-9]{64}$/.test(service.image)))
         return reject("RollbackHistoricalImageDigestUnverified");
-      const stackName = this.stackName(deployment.appGroupId);
       if (restoration) {
         await assertRestoreAuthority(target);
         if (!target.renderedStack || !target.renderedStackSha256 ||
@@ -481,7 +499,7 @@ export class DeploymentRecoveryService {
           if (remaining <= 0) return reject("OrphanRestorationConvergenceTimeout");
           await new Promise<void>(resolve => setTimeout(resolve, Math.min(1_000, remaining)));
         }
-        // Serialize accounting and dedicated GPU ownership changes with finalization.
+        // Serialize accounting and GPU claim changes with finalization.
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('resourceportal:capacity:swarm', 0)) IS NULL`;
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL`;
         const { live, now: lockedAt } = await lockOperation(tx);
@@ -521,7 +539,7 @@ export class DeploymentRecoveryService {
         if (!finalCensus.success) return reject(finalCensus.reason);
         await assertRuntimeQueueDrained(tx, deployment.appGroupId);
         assertHistoricalIntent(targetSnapshot, group);
-        // Preserve every dedicated GPU reservation and all unrelated draft
+        // Preserve every GPU claim and all unrelated draft
         // records. Only an explicit new restore-v2 consent can align runtime
         // intent; capacity then accounts the historical deployed replica count
         // even before the runtime observer refreshes its cached counts.

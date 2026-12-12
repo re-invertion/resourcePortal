@@ -236,6 +236,7 @@ export class SwarmInfrastructureService {
       uuid: device.uuid, observedState: device.observedState,
       allocationState: device.allocationState,
       allocatedSingleAppId: device.allocatedSingleAppId,
+      allocationCount: device.allocationCount ?? (device.allocatedSingleAppId ? 1 : 0),
       nodeId: nodeId ?? null,
       gpuCount: node?.gpuUuids?.length ?? 0,
       reasonCodes: [...new Set(reasons)],
@@ -264,7 +265,7 @@ export class SwarmInfrastructureService {
     if (!releaseIfUnavailable) {
       return { status: "VerificationFailed", diagnosis, ownershipPreserved: true };
     }
-    if (!diagnosis.allocatedSingleAppId) {
+    if (!diagnosis.allocationCount && !diagnosis.allocatedSingleAppId) {
       return { status: "NotAllocated", diagnosis, ownershipPreserved: true };
     }
     // No runtime probe, stale agent or missing node can prove workload absence.

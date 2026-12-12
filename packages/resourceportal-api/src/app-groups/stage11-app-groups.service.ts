@@ -262,16 +262,26 @@ export class Stage11AppGroupsService extends Stage3AppGroupsService {
       },
     });
 
+    const gpuClaims = await tx.gpuAllocation.findMany({
+      where: {
+        singleApp: {
+          appGroup: { tenantId },
+          pendingDeletion: false,
+          id: replacingSingleAppId ? { not: replacingSingleAppId } : undefined,
+        },
+      },
+      select: { gpuUuid: true },
+    });
+    const gpuDevices = new Set(gpuClaims.map((claim) => claim.gpuUuid)).size;
     const usage = currentSingleApps.reduce(
       (acc, singleApp) => ({
         cpu: acc.cpu + Number(singleApp.cpu) * singleApp.desiredReplicas,
         memoryBytes:
           acc.memoryBytes +
           Number(singleApp.memoryBytes) * singleApp.desiredReplicas,
-        gpu: acc.gpu + singleApp.gpu * singleApp.desiredReplicas,
         singleApps: acc.singleApps + 1,
       }),
-      { cpu: 0, memoryBytes: 0, gpu: 0, singleApps: 0 },
+      { cpu: 0, memoryBytes: 0, singleApps: 0 },
     );
 
     const previous = replacingSingleAppId
@@ -286,15 +296,15 @@ export class Stage11AppGroupsService extends Stage3AppGroupsService {
       memoryBytes: usage.memoryBytes
         - (previous ? Number(previous.memoryBytes) * previous.desiredReplicas : 0)
         + nextSingleApp.memoryBytes * nextSingleApp.desiredReplicas,
-      gpu: usage.gpu - (previous ? previous.gpu * previous.desiredReplicas : 0)
-        + nextSingleApp.gpu * nextSingleApp.desiredReplicas,
+      // Claims are authoritative; sharing one device must not add quota per app.
+      gpu: Math.max(gpuDevices, nextSingleApp.gpu * nextSingleApp.desiredReplicas),
       singleApps: usage.singleApps + (previous ? 0 : 1),
     };
     // A lowered quota can leave existing allocations above the limit.
     // Do not block metadata/image edits or reductions in that case, but
     // never allow an increase to an already over-quota resource.
     const increasing = (resource: keyof typeof requested) =>
-      requested[resource] > usage[resource];
+      requested[resource] > (resource === "gpu" ? gpuDevices : usage[resource]);
 
     const violations = [
       quota.cpuUnlimited

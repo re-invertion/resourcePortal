@@ -460,9 +460,20 @@ export class TenantsService {
       // Share global GPU reservation lock: quota cannot shrink below usage.
       if (dto.gpu !== undefined) {
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL AS "locked"`;
-        const allocated = await tx.gpuDevice.count({
-          where: { allocatedSingleApp: { appGroup: { tenantId } } },
-        });
+        const [claims, legacyDevices] = await Promise.all([
+          tx.gpuAllocation.findMany({
+            where: { singleApp: { appGroup: { tenantId } } },
+            select: { gpuUuid: true },
+          }),
+          tx.gpuDevice.findMany({
+            where: { allocatedSingleApp: { appGroup: { tenantId } } },
+            select: { uuid: true },
+          }),
+        ]);
+        const allocated = new Set([
+          ...claims.map((claim) => claim.gpuUuid),
+          ...legacyDevices.map((device) => device.uuid),
+        ]).size;
         if (dto.gpu < allocated) {
           throw new ConflictException("GpuQuotaBelowActiveAllocations");
         }

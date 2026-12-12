@@ -1,6 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { StackRuntimeService } from "../../internal/stack-runtime.service";
 import { PrismaService } from "../../prisma/prisma.service";
+import { reconcileGpuPrimary } from "../../platform-infrastructure/nvidia-gpu-allocation.service";
 import type { OperationExecutor } from "../operation-executor";
 import type { OperationRecord, OperationType } from "../operation.types";
 
@@ -53,13 +54,19 @@ export class AppGroupDeleteOperationExecutor implements OperationExecutor {
       );
     }
 
-    // Runtime removal is asynchronous. A GPU remains exclusively reserved
-    // until the Swarm manager confirms no services or nonterminal tasks on
-    // ANY healthy Swarm node. Failure is retryable and never frees the GPU.
-    const allocations = await this.prisma.gpuDevice.count({
-      where: { allocatedSingleApp: { appGroupId } },
-    });
-    if (allocations > 0 &&
+    // Runtime removal is asynchronous. A GPU claim remains reserved until the
+    // Swarm manager confirms no services or nonterminal tasks on ANY healthy
+    // Swarm node. Count legacy projection rows too: they may predate the
+    // expand migration's backfill and must not bypass runtime verification.
+    const [allocations, legacyAllocations] = await Promise.all([
+      this.prisma.gpuAllocation.count({
+        where: { singleApp: { appGroupId } },
+      }),
+      this.prisma.gpuDevice.count({
+        where: { allocatedSingleApp: { appGroupId } },
+      }),
+    ]);
+    if (allocations + legacyAllocations > 0 &&
         !await this.runtime.verifyRemovedGpuAppGroupRuntime(appGroupId)) {
       throw this.error(
         "AppGroupGpuRuntimeCleanupIncomplete",
@@ -106,14 +113,26 @@ export class AppGroupDeleteOperationExecutor implements OperationExecutor {
         },
       });
 
-      if (allocations > 0) {
-        await tx.gpuDevice.updateMany({
-          where: { allocatedSingleApp: { appGroupId } },
-          data: {
-            allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
-          },
-        });
+      const claims = await tx.gpuAllocation.findMany({
+        where: { singleApp: { appGroupId } },
+        select: { gpuUuid: true },
+      });
+      await tx.gpuAllocation.deleteMany({
+        where: { singleApp: { appGroupId } },
+      });
+      for (const gpuUuid of new Set(claims.map((claim) => claim.gpuUuid))) {
+        await reconcileGpuPrimary(tx, gpuUuid);
       }
+      // Transitional safety for rows written before the join table existed.
+      await tx.gpuDevice.updateMany({
+        where: {
+          allocatedSingleApp: { appGroupId },
+          allocations: { none: {} },
+        },
+        data: {
+          allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null,
+        },
+      });
       // The FK cascade and GPU release succeed or roll back together.
       return tx.appGroup.deleteMany({
         where: { id: appGroupId, tenantId, status: "Deleting" },

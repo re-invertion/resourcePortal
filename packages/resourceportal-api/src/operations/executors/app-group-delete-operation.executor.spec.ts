@@ -21,7 +21,8 @@ describe("AppGroupDeleteOperationExecutor", () => {
         findFirst: vi.fn().mockResolvedValue({ id: operation.resourceId, status: "Deleting", name: "demo" }),
         deleteMany: vi.fn(),
       },
-      gpuDevice: { count: vi.fn().mockResolvedValue(1), updateMany: vi.fn() },
+      gpuAllocation: { count: vi.fn().mockResolvedValue(1), deleteMany: vi.fn() },
+      gpuDevice: { updateMany: vi.fn(), count: vi.fn().mockResolvedValue(0) },
       $transaction: vi.fn(),
     };
     const runtime = {
@@ -33,7 +34,7 @@ describe("AppGroupDeleteOperationExecutor", () => {
       code: "AppGroupGpuRuntimeCleanupIncomplete", retryable: true,
     });
     expect(prisma.$transaction).not.toHaveBeenCalled();
-    expect(prisma.gpuDevice.updateMany).not.toHaveBeenCalled();
+    expect(prisma.gpuAllocation.deleteMany).not.toHaveBeenCalled();
     expect(prisma.appGroup.deleteMany).not.toHaveBeenCalled();
   });
 
@@ -48,8 +49,13 @@ describe("AppGroupDeleteOperationExecutor", () => {
       configAttachment: { deleteMany: vi.fn().mockImplementation(() => { calls.push("configAttachment"); }) },
       variableAttachment: { deleteMany: vi.fn().mockImplementation(() => { calls.push("variableAttachment"); }) },
       secretAttachment: { deleteMany: vi.fn().mockImplementation(() => { calls.push("secretAttachment"); }) },
+      gpuAllocation: {
+        findMany: vi.fn().mockResolvedValue([{ gpuUuid: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }]),
+        deleteMany: vi.fn().mockImplementation(() => { calls.push("release"); return { count: 1 }; }),
+      },
       gpuDevice: {
-        updateMany: vi.fn().mockImplementation(() => { calls.push("release"); return { count: 1 }; }),
+        update: vi.fn().mockResolvedValue({}),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
       },
     };
     const prisma = {
@@ -57,7 +63,8 @@ describe("AppGroupDeleteOperationExecutor", () => {
         findFirst: vi.fn().mockResolvedValue({ id: operation.resourceId, status: "Deleting", name: "demo" }),
         deleteMany: vi.fn(),
       },
-      gpuDevice: { count: vi.fn().mockResolvedValue(1) },
+      gpuAllocation: { count: vi.fn().mockResolvedValue(1) },
+      gpuDevice: { count: vi.fn().mockResolvedValue(0) },
       $transaction: vi.fn((cb: (tx: unknown) => unknown) => cb(tx)),
     };
     const runtime = {
@@ -79,8 +86,11 @@ describe("AppGroupDeleteOperationExecutor", () => {
       "release",
       "delete",
     ]);
+    expect(tx.gpuAllocation.deleteMany).toHaveBeenCalledWith({
+      where: { singleApp: { appGroupId: operation.resourceId } },
+    });
     expect(tx.gpuDevice.updateMany).toHaveBeenCalledWith({
-      where: { allocatedSingleApp: { appGroupId: operation.resourceId } },
+      where: { allocatedSingleApp: { appGroupId: operation.resourceId }, allocations: { none: {} } },
       data: { allocatedSingleAppId: null, allocationState: "Free", allocatedAt: null },
     });
     expect(prisma.appGroup.deleteMany).not.toHaveBeenCalled();
@@ -96,9 +106,11 @@ describe("AppGroupDeleteOperationExecutor", () => {
       configAttachment: { deleteMany: vi.fn() },
       variableAttachment: { deleteMany: vi.fn() },
       secretAttachment: { deleteMany: vi.fn() },
-      gpuDevice: { updateMany: vi.fn() },
+      gpuAllocation: { findMany: vi.fn().mockResolvedValue([]), deleteMany: vi.fn() },
+      gpuDevice: { update: vi.fn(), updateMany: vi.fn() },
     };
     const prisma = {
+      gpuAllocation: { count: vi.fn().mockResolvedValue(0) },
       gpuDevice: { count: vi.fn().mockResolvedValue(0) },
       appGroup: {
         findFirst: vi.fn().mockResolvedValue({
@@ -152,6 +164,7 @@ describe("AppGroupDeleteOperationExecutor", () => {
 
   it("is idempotent when the App Group was already deleted", async () => {
     const prisma = {
+      gpuAllocation: { count: vi.fn().mockResolvedValue(0) },
       gpuDevice: { count: vi.fn().mockResolvedValue(0) },
       appGroup: {
         findFirst: vi.fn().mockResolvedValue(null),
@@ -173,6 +186,7 @@ describe("AppGroupDeleteOperationExecutor", () => {
 
   it("keeps the database row and requests retry when Docker cleanup is incomplete", async () => {
     const prisma = {
+      gpuAllocation: { count: vi.fn().mockResolvedValue(0) },
       gpuDevice: { count: vi.fn().mockResolvedValue(0) },
       appGroup: {
         findFirst: vi.fn().mockResolvedValue({

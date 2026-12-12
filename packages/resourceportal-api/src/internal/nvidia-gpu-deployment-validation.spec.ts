@@ -86,6 +86,7 @@ function readyDevice(overrides: Record<string, unknown> = {}) {
     allocationState: "Allocated",
     observedState: "Available",
     lastObservedAt: now,
+    allocations: [{ singleAppId: "app-1" }],
     remoteLocation: {
       swarmNodeId: NODE,
       status: "Ready",
@@ -98,7 +99,7 @@ function readyDevice(overrides: Record<string, unknown> = {}) {
 }
 
 describe("GPU deployment preflight (#368)", () => {
-  it("accepts a fresh exclusive UUID on the same verified Swarm node", async () => {
+  it("accepts a fresh per-app claim on the same verified Swarm node", async () => {
     const validate = serviceWithDevice(readyDevice());
 
     await expect(validate.validateDeploymentSnapshot({
