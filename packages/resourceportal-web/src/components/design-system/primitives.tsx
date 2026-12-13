@@ -26,6 +26,17 @@ export function PageHeader({ eyebrow, title, description, actions, breadcrumbs }
   return <header className="mb-7">{breadcrumbs ? <div className="mb-4 text-[13px] text-[#5B6678]">{breadcrumbs}</div> : null}<div className="flex flex-col justify-between gap-4 md:flex-row md:items-start"><div className="min-w-0">{eyebrow ? <Eyebrow>{eyebrow}</Eyebrow> : null}<h1 className="break-words text-[32px] font-semibold leading-[40px] tracking-[-0.025em] text-[#172033]">{title}</h1>{description ? <p className="mt-1 max-w-3xl text-sm leading-5 text-[#5B6678]">{description}</p> : null}</div>{actions ? <div className="flex max-w-full shrink-0 flex-wrap gap-2">{actions}</div> : null}</div></header>;
 }
 
+export function SectionHeader({ title, description, actions, level = 2, hideTitle = false }: { title: string; description?: ReactNode; actions?: ReactNode; level?: 2 | 3 | 4; hideTitle?: boolean }) {
+  const Heading = (level === 2 ? "h2" : level === 3 ? "h3" : "h4") as "h2" | "h3" | "h4";
+  return <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+    <div className="min-w-0">
+      <Heading className={hideTitle ? "sr-only" : "text-xl font-semibold tracking-[-0.02em] text-[#172033]"}>{title}</Heading>
+      {description ? <p className={hideTitle ? "text-sm leading-5 text-[#5B6678]" : "mt-1 text-sm leading-5 text-[#5B6678]"}>{description}</p> : null}
+    </div>
+    {actions ? <div className="flex shrink-0 flex-wrap gap-2">{actions}</div> : null}
+  </div>;
+}
+
 const toneMap = {
   neutral: "border-[#CFD8E6] bg-[#F5F7FA] text-[#526070]",
   success: "border-[#C9EBD9] bg-[#E9F7F0] text-[#137A4A]",
@@ -194,7 +205,7 @@ export function Dialog({ open, title, description, children, actions, onClose, d
     };
   }, [open]);
   if (!open) return null;
-  const dialog = <div ref={overlayRef} data-rp-dialog-overlay className="fixed inset-0 z-[100] flex items-center justify-center bg-[#0E1A2B]/45 p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) onCloseRef.current(); }}><div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descId : undefined} className="max-h-[calc(100dvh-2rem)] w-full max-w-lg min-w-0 overflow-y-auto rounded-xl border border-[#D7E0EC] bg-white shadow-2xl"><header className="flex items-start justify-between gap-4 border-b border-[#E1E7F0] p-5"><div><h2 id={titleId} className={cx("text-lg font-semibold", danger ? "text-[#A92317]" : "text-[#172033]")}>{title}</h2>{description ? <p id={descId} className="mt-1 text-sm text-[#5B6678]">{description}</p> : null}</div><IconButton label="Close dialog" onClick={() => onCloseRef.current()}><XIcon /></IconButton></header>{children ? <div data-dialog-body className="p-5">{children}</div> : null}{actions ? <footer className="flex justify-end gap-2 border-t border-[#E1E7F0] bg-[#F8FAFD] p-4">{actions}</footer> : null}</div></div>;
+  const dialog = <div ref={overlayRef} data-rp-dialog-overlay className="fixed inset-0 z-[100] flex items-center justify-center bg-[#0E1A2B]/45 p-4" onMouseDown={(e) => { if (e.target === e.currentTarget) onCloseRef.current(); }}><div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descId : undefined} className="max-h-[calc(100dvh-2rem)] w-full max-w-lg min-w-0 overflow-y-auto rounded-xl border border-[#D7E0EC] bg-white shadow-2xl"><header className="flex items-start justify-between gap-4 border-b border-[#E1E7F0] p-5"><div><h2 id={titleId} className={cx("text-lg font-semibold", danger ? "text-[#C42B1C]" : "text-[#172033]")}>{title}</h2>{description ? <p id={descId} className="mt-1 text-sm text-[#5B6678]">{description}</p> : null}</div><IconButton label="Close dialog" onClick={() => onCloseRef.current()}><XIcon /></IconButton></header>{children ? <div data-dialog-body className="p-5">{children}</div> : null}{actions ? <footer className="flex justify-end gap-2 border-t border-[#E1E7F0] bg-[#F8FAFD] p-4">{actions}</footer> : null}</div></div>;
   return typeof document === "undefined" ? dialog : createPortal(dialog, document.body);
 }
 

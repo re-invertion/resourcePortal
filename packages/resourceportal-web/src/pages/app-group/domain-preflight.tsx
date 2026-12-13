@@ -66,7 +66,7 @@ export function AppGroupDomainPreflight({ tenantId, appGroupId }: { tenantId: st
       <Button size="sm" onClick={() => void query.reload()} disabled={query.loading}>Refresh domains</Button>
     </div>
     {query.loading ? <p className="mt-3 text-sm" role="status">Checking tenant domains…</p> : null}
-    {query.error ? <p className="mt-3 text-sm text-red-700" role="alert">Domain preflight could not be loaded. Do not infer that deployment is safe; retry or check Domains.</p> : null}
+    {query.error ? <p className="mt-3 text-sm text-[#C42B1C]" role="alert">Domain preflight could not be loaded. Do not infer that deployment is safe; retry or check Domains.</p> : null}
     {!query.loading && !query.error && query.data ? <>
       {findings.length === 0 ? <p className="mt-3 text-sm">No domains with a confirmed endpoint assignment to this App Group were returned. Unassigned domains and domains without endpoint ownership cannot be assessed here.</p> : null}
       {findings.length > 0 && blocked.length === 0 && unknown.length === 0

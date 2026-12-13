@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Button, Dialog } from "../components/design-system";
 
 /**
  * Protect edits which have not been persisted to the API.
@@ -7,11 +8,11 @@ import { useEffect, useRef, useState } from "react";
  */
 export function useUnsavedFormGuard() {
   const [dirty, setDirty] = useState(false);
+  const [pendingHref, setPendingHref] = useState<string>();
   const approvedDeparture = useRef(false);
 
   useEffect(() => {
     if (!dirty) return;
-    let resetApproval: ReturnType<typeof setTimeout> | undefined;
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       if (approvedDeparture.current) {
         approvedDeparture.current = false;
@@ -31,26 +32,37 @@ export function useUnsavedFormGuard() {
       const destination = new URL(href, window.location.href);
       if (destination.origin !== window.location.origin) return;
       if (destination.pathname === window.location.pathname && destination.search === window.location.search && destination.hash === window.location.hash) return;
-      if (!window.confirm("You have unsaved changes. Leave this page and discard your edits?")) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        return;
-      }
-      // Ordinary links trigger beforeunload after the click. One accepted
-      // discard must not cause a second native browser confirmation.
-      approvedDeparture.current = true;
-      if (resetApproval) clearTimeout(resetApproval);
-      resetApproval = setTimeout(() => { approvedDeparture.current = false; }, 1500);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setPendingHref(destination.href);
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     document.addEventListener("click", onNavigate, true);
     return () => {
-      if (resetApproval) clearTimeout(resetApproval);
       approvedDeparture.current = false;
       window.removeEventListener("beforeunload", onBeforeUnload);
       document.removeEventListener("click", onNavigate, true);
     };
   }, [dirty]);
 
-  return { dirty, markDirty: () => setDirty(true), clearDirty: () => setDirty(false) };
+  function leave() {
+    if (!pendingHref) return;
+    approvedDeparture.current = true;
+    setPendingHref(undefined);
+    window.location.assign(pendingHref);
+  }
+
+  const dialog = <Dialog
+    open={Boolean(pendingHref)}
+    onClose={() => setPendingHref(undefined)}
+    title="Leave this page?"
+    description="You have unsaved changes. Leaving now discards your edits."
+    danger
+    actions={<>
+      <Button onClick={() => setPendingHref(undefined)}>Keep editing</Button>
+      <Button variant="danger" onClick={leave}>Discard and leave</Button>
+    </>}
+  />;
+
+  return { dirty, markDirty: () => setDirty(true), clearDirty: () => setDirty(false), dialog };
 }

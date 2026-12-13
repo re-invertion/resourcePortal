@@ -299,7 +299,7 @@ export function RemoteLanAttachmentsPanel({
                 Authorization {topology?.gates.find(gate => gate.id === item.gateId)?.authorizationLease?.state ?? "not verified"}.
                 A Gate authorization lease does not prove application data-plane connectivity.
               </p>
-              {item.lastError ? <p className="text-xs text-red-700">Latest connection error: {item.lastError}</p> : null}
+              {item.lastError ? <p className="text-xs text-[#C42B1C]">Latest connection error: {item.lastError}</p> : null}
             </div>
             <div className="flex items-center gap-2">
               <StatusBadge tone={item.status === "Active" ? "success" : item.status === "Revoking" ? "danger" : "info"}>

@@ -30,7 +30,7 @@ function GroupAuditActivity({ tenantId, groupId }: { tenantId: string; groupId: 
       </Button>
     </div>
     <p className="mt-1 text-xs text-[#526070]">Recent tenant-scoped group audit events (up to 100). Older records may require Audit log export.</p>
-    {audit.error ? <p role="alert" className="mt-3 text-sm text-[#B42318]">Could not load group activity. Retry without assuming that history is empty.</p> :
+    {audit.error ? <p role="alert" className="mt-3 text-sm text-[#C42B1C]">Could not load group activity. Retry without assuming that history is empty.</p> :
       audit.loading ? <p role="status" className="mt-3 text-sm">Loading group activity…</p> :
       <DataTable embedded columns={[{key:"action",label:"Action"},{key:"actor",label:"Actor"},{key:"result",label:"Result"},{key:"time",label:"Time"}]}
         rows={rows.map(event => ({key:idOf(event) || `${text(event.action)}-${text(event.timestamp)}`,cells:{
@@ -289,7 +289,7 @@ export function TenantAdministrationPage({ tenantId, section, userId }: {
              </label>)}
          </div>
          {oauthApps.loading ? <p className="mt-2 text-xs">Loading OAuth applications…</p> :
-          oauthApps.error ? <p role="alert" className="mt-2 text-xs text-red-700">OAuth applications unavailable; invitation disabled.</p> :
+          oauthApps.error ? <p role="alert" className="mt-2 text-xs text-[#C42B1C]">OAuth applications unavailable; invitation disabled.</p> :
           <div className="mt-3 grid gap-2 sm:grid-cols-2">{oauthRows.map(app => <label key={idOf(app)} className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={invite.oauthApplicationIds.includes(idOf(app))}
               onChange={e => setInvite(prev => ({ ...prev, oauthApplicationIds: e.target.checked ?
@@ -545,7 +545,7 @@ export function TenantCredentialsPage({tenantId}:{tenantId:string}){
    {credential?<Card className={`mb-5 mt-5 p-5 ${credential.persistenceStatus==="Failed"||credential.auditStatus==="Failed"?"border-[#D97706]":"border-[#A9D6B6]"}`}>
      <h2 className="font-semibold">Save service identity credentials now</h2>
      <p className="mt-1 text-sm">Secret values are returned only once; store them in an approved secret manager.</p>
-     {credential.persistenceStatus==="Failed"||credential.auditStatus==="Failed"?<div role="alert" className="mt-2 text-sm text-red-700"><p>Persistence: {text(credential.persistenceStatus,"Unknown")} · Audit: {text(credential.auditStatus,"Unknown")}</p><p>{text(credential.warning,"Credential persistence or audit failed. Contact the platform administrator.")}</p></div>:null}
+     {credential.persistenceStatus==="Failed"||credential.auditStatus==="Failed"?<div role="alert" className="mt-2 text-sm text-[#C42B1C]"><p>Persistence: {text(credential.persistenceStatus,"Unknown")} · Audit: {text(credential.auditStatus,"Unknown")}</p><p>{text(credential.warning,"Credential persistence or audit failed. Contact the platform administrator.")}</p></div>:null}
      <dl className="mt-3 grid gap-3 sm:grid-cols-2">{Object.entries(credential).filter(([key,value])=>typeof value==="string"&&/client|secret|token|credential|password/i.test(key)).map(([key,value])=><div key={key} className="rounded bg-[#F5FAF6] p-3"><dt className="text-xs">{key}</dt><dd className="break-all font-mono text-xs">{String(value)}</dd></div>)}</dl>
      <Button className="mt-4" size="sm" onClick={()=>setCredential(undefined)}>I saved the credentials</Button>
    </Card>:null}

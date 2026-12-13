@@ -319,8 +319,7 @@ it("rejects an enabled health check without a command", async () => {
 
 
 it("warns before leaving a dirty application form and clears the guard after successful save", async () => {
-  const confirm = vi.fn(() => false);
-  vi.stubGlobal("confirm", confirm);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/single-apps") && (!init?.method || init.method === "GET"))
@@ -336,18 +335,20 @@ it("warns before leaving a dirty application form and clears the guard after suc
   expect(await screen.findByText(/Your edits have not been saved/)).toBeTruthy();
   const overview = screen.getByRole("link", { name: "Overview" });
   expect(fireEvent.click(overview)).toBe(false);
-  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("dialog", { name: "Leave this page?" })).toBeTruthy();
+  expect(nativeConfirm).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
   fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) =>
     String(url).endsWith("/single-apps/app1") && init?.method === "PATCH")).toBe(true));
   await waitFor(() => expect(screen.queryByText(/Your edits have not been saved/)).toBeNull());
   expect(fireEvent.click(overview)).toBe(true);
-  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(nativeConfirm).not.toHaveBeenCalled();
+  nativeConfirm.mockRestore();
 });
 
 it("protects removal-only environment changes even without an input event", async () => {
-  const confirm = vi.fn(() => false);
-  vi.stubGlobal("confirm", confirm);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/single-apps")) return json([{ id: "app1", name: "checkout", image: "nginx:latest" }]);
@@ -358,13 +359,14 @@ it("protects removal-only environment changes even without an input event", asyn
   fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
   expect(await screen.findByText(/Your edits have not been saved/)).toBeTruthy();
   expect(fireEvent.click(screen.getByRole("link", { name: "Overview" }))).toBe(false);
-  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("dialog", { name: "Leave this page?" })).toBeTruthy();
+  expect(nativeConfirm).not.toHaveBeenCalled();
+  nativeConfirm.mockRestore();
 });
 
 
 it("protects removal-only advanced command edits without an input event", async () => {
-  const confirm = vi.fn(() => false);
-  vi.stubGlobal("confirm", confirm);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.endsWith("/single-apps")) return json([{
@@ -377,7 +379,9 @@ it("protects removal-only advanced command edits without an input event", async 
   fireEvent.click(await screen.findByRole("button", { name: "Remove argument 1" }));
   expect(await screen.findByText(/Your edits have not been saved/)).toBeTruthy();
   expect(fireEvent.click(screen.getByRole("link", { name: "Overview" }))).toBe(false);
-  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("dialog", { name: "Leave this page?" })).toBeTruthy();
+  expect(nativeConfirm).not.toHaveBeenCalled();
+  nativeConfirm.mockRestore();
 });
 
 it("distinguishes HTTP endpoint API failures from a valid empty application list", async () => {
@@ -448,18 +452,19 @@ it("retains edited environment text after rejected navigation and delayed rehydr
     return json([]);
   });
   vi.stubGlobal("fetch",fetchMock);
-  const confirm = vi.spyOn(window,"confirm").mockReturnValue(false);
+  const nativeConfirm = vi.spyOn(window,"confirm");
   render(<ApplicationEdit tenantId="t1" appGroupId="ag1" appId="app1" subsection="environment" />);
   const field = await screen.findByRole("textbox",{name:"Environment value 1"});
   await waitFor(()=>expect(field).toHaveProperty("value","server-old"));
   fireEvent.change(field,{target:{value:"unsaved-new"}});
   expect(screen.getByText("Unsaved form changes")).toBeTruthy();
   fireEvent.click(screen.getByRole("navigation",{name:"Application sections"}).getElementsByTagName("a")[0]);
-  expect(confirm).toHaveBeenCalled();
+  expect(screen.getByRole("dialog",{name:"Leave this page?"})).toBeTruthy();
+  expect(nativeConfirm).not.toHaveBeenCalled();
   expect(field).toHaveProperty("value","unsaved-new");
   await act(async()=>{await Promise.resolve();});
   expect(field).toHaveProperty("value","unsaved-new");
-  confirm.mockRestore();
+  nativeConfirm.mockRestore();
 });
 
 it("does not reset controlled environment input when native input and change events bubble", async () => {

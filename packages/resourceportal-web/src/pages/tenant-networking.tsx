@@ -317,7 +317,7 @@ export function TenantNetworkingPage({tenantId, section = "networks"}:{tenantId:
               Last renewal: {formatDate(gate.authorizationLease.lastRenewedAt)}.
               Data-plane traffic requires separate verification.
             </p> : null}
-            {gate.lastError?<p className="text-sm text-red-700">{gate.lastError}</p>:null}
+            {gate.lastError?<p className="text-sm text-[#C42B1C]">{gate.lastError}</p>:null}
           </div>
           <div className="flex gap-2">
             <Button size="sm" disabled={working||Boolean(gate.revokedAt)}

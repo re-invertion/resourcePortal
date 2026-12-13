@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { apiRequest } from "../../api/client";
 import {
   Button, Card, ConfirmActionButton, DataTable, DeployIcon, EmptyState,
-  Field, HistoryIcon, Select, StatusText, Textarea, TextInput, statusTone,
+  Field, HistoryIcon, SectionHeader, Select, StatusText, Textarea, TextInput, statusTone,
 } from "../../components/design-system";
 import { toast } from "../../components/toast";
 import { appGroupHref } from "../../router/router";
@@ -164,10 +164,7 @@ export function AppGroupDeployments({
   const historyUnverified = Boolean(q.error || q.loading || !q.data);
 
   return <section className="space-y-4">
-    <div>
-      <h2 className="text-xl font-semibold">Deployments</h2>
-      <p className="mt-1 text-sm text-[#5B6678]">Publish workspace changes, filter deployment history and inspect operation results. An accepted deployment is not yet a successful rollout.</p>
-    </div>
+    <SectionHeader hideTitle title="Deployments" description="Publish workspace changes, filter deployment history and inspect operation results. An accepted deployment is not yet a successful rollout." />
     <AppGroupDomainPreflight tenantId={tenantId} appGroupId={appGroupId} />
     <Card className="p-5">
       <div className="grid gap-4 md:grid-cols-[1fr_auto] md:items-end">
@@ -179,7 +176,7 @@ export function AppGroupDeployments({
           <DeployIcon size={16}/>{working === "deploy" ? "Submitting…" : "Deploy pending changes"}
         </Button>
       </div>
-      {historyUnverified ? <p className="mt-3 text-sm text-[#B42318]">Confirm current deployment history before starting another deployment; stale history cannot establish that no operation is running.</p> : null}
+      {historyUnverified ? <p className="mt-3 text-sm text-[#C42B1C]">Confirm current deployment history before starting another deployment; stale history cannot establish that no operation is running.</p> : null}
       {activeDeployments ? <p className="mt-3 text-sm text-[#8A5800]" role="status">A deployment is running. This history refreshes automatically until a terminal state is observed; another rollout is not available yet.</p> : null}
     </Card>
     <Card className="overflow-hidden">
@@ -195,8 +192,8 @@ export function AppGroupDeployments({
         <TextInput type="datetime-local" aria-label="Deployments to" value={to} onChange={event => { setTo(event.target.value); setPage(1); }}/>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E1E7F0] px-4 py-2 text-xs text-[#5B6678]"><span role="status">Showing {filtered.length} of {rows.length} deployments in the loaded history. Older deployments may require another query.</span><Button size="sm" disabled={!filtersActive} onClick={clearFilters}>Clear deployment filters</Button></div>
-      {invalidRange ? <p role="alert" className="p-4 text-sm text-[#B42318]">Deployments from must be earlier than or equal to Deployments to. Correct the range to view history.</p> : null}
-      {q.error ? <p role="alert" className="p-4 text-sm text-red-700">Deployment history refresh failed. Previously loaded results may be stale; rollback and deployment actions are disabled until refreshed. <Button size="sm" onClick={() => void q.reload()}>Retry</Button></p> : null}
+      {invalidRange ? <p role="alert" className="p-4 text-sm text-[#C42B1C]">Deployments from must be earlier than or equal to Deployments to. Correct the range to view history.</p> : null}
+      {q.error ? <p role="alert" className="p-4 text-sm text-[#C42B1C]">Deployment history refresh failed. Previously loaded results may be stale; rollback and deployment actions are disabled until refreshed. <Button size="sm" onClick={() => void q.reload()}>Retry</Button></p> : null}
       <DataTable embedded loading={q.loading} columns={[
         { key: "version", label: "Version" }, { key: "status", label: "Status" },
         { key: "note", label: "Note" }, { key: "time", label: "Timestamp" },
@@ -254,7 +251,7 @@ export function AppGroupDeployments({
         <p className="text-xs text-[#718096]">{selected.version == null ? text(selected.name, idOf(selected)) : `Version ${text(selected.version)}`}</p>
       </div>
       <div className="divide-y divide-[#E1E7F0]">
-        {events.error ? <p role="alert" className="p-5 text-sm text-red-700">Deployment events unavailable.</p> : events.loading
+        {events.error ? <p role="alert" className="p-5 text-sm text-[#C42B1C]">Deployment events unavailable.</p> : events.loading
           ? <p className="p-5 text-sm text-[#5B6678]">Loading events…</p>
           : items<Deployment>(events.data).length ? items<Deployment>(events.data).map(event =>
             <div className="grid gap-1 px-5 py-3 md:grid-cols-[160px_1fr_160px]" key={idOf(event) || `${text(event.type)}-${text(event.createdAt)}`}>

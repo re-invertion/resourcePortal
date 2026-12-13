@@ -70,9 +70,9 @@ export function TenantBillingHistory({ tenantId }: { tenantId: string }) {
         <Button variant={kind === "resourcebot" ? "primary" : "secondary"} onClick={() => setKind("resourcebot")}>ResourceBot usage</Button>
       </div>
     </div>
-    {summary.error ? <p role="alert" className="px-5 pt-3 text-sm text-[#B42318]">Usage summary unavailable. This is not zero usage.</p> : null}
+    {summary.error ? <p role="alert" className="px-5 pt-3 text-sm text-[#C42B1C]">Usage summary unavailable. This is not zero usage.</p> : null}
     {!summary.error && !summary.loading && summary.data ? <p className="px-5 pt-3 text-sm text-[#5B6678]">Usage summary (last 7 days): {amount(summary.data.chargedPln, "PLN")} charged ({amount(summary.data.chargedCredits, "credits")}); theoretical {amount(summary.data.theoreticalCostPln, "PLN")}.</p> : null}
-    {current.error ? <div role="alert" className="px-5 py-3 text-sm text-[#B42318]">Billing records could not be loaded. No empty-history conclusion is possible. <Button onClick={() => void current.reload()}>Retry</Button></div> : null}
+    {current.error ? <div role="alert" className="px-5 py-3 text-sm text-[#C42B1C]">Billing records could not be loaded. No empty-history conclusion is possible. <Button onClick={() => void current.reload()}>Retry</Button></div> : null}
     {!current.error && <DataTable embedded loading={current.loading} columns={kind === "transactions" ? [
       { key: "name", label: "Transaction" }, { key: "amount", label: "Amount" }, { key: "status", label: "Status" }, { key: "time", label: "Created" },
     ] : kind === "usage" ? [

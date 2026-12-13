@@ -12,6 +12,7 @@ import {
   NetworkIcon,
   NumberInput,
   PlusIcon,
+  SectionHeader,
   Select,
   TextInput,
   TrashIcon,
@@ -184,24 +185,19 @@ export function AppGroupNetworking({
 
   return (
     <section className="space-y-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <h2 className="text-xl font-semibold">Networking</h2>
-          <p className="mt-1 text-sm text-[#5B6678]">
-            HTTP routing for applications in this App Group. Private network membership is managed from tenant Networking.
-          </p>
-          <a
-            className="mt-2 inline-block text-sm font-semibold text-[#0F56A7] hover:underline"
-            href={`/tenants/${encodeURIComponent(tenantId)}/networking`}
-          >
-            Open tenant Networking
-          </a>
-          <a className="ml-4 inline-block text-sm font-semibold text-[#0F56A7] hover:underline" href={`/tenants/${encodeURIComponent(tenantId)}/domains`}>Add or assign domain</a>
-        </div>
-        <Button variant="primary" disabled={!apps.length} onClick={() => begin()}>
+      <SectionHeader
+        hideTitle
+        title="Networking"
+        description={<>
+          HTTP routing for applications in this App Group. Private network membership is managed from tenant Networking.{" "}
+          <a className="font-semibold text-[#0F56A7] hover:underline" href={`/tenants/${encodeURIComponent(tenantId)}/networking`}>Open tenant Networking</a>
+          {" · "}
+          <a className="font-semibold text-[#0F56A7] hover:underline" href={`/tenants/${encodeURIComponent(tenantId)}/domains`}>Add or assign domain</a>
+        </>}
+        actions={<Button variant="primary" disabled={!apps.length} onClick={() => begin()}>
           <PlusIcon size={15} /> Add endpoint
-        </Button>
-      </div>
+        </Button>}
+      />
 
       <Card className="p-5" aria-label="Domain and endpoint assignments">
         <h3 className="font-semibold">Domain and endpoint assignments</h3>

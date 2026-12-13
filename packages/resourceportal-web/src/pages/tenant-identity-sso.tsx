@@ -192,7 +192,7 @@ export function TenantIdentitySsoPage({ tenantId }: { tenantId: string }) {
             No tenant OIDC application can be created until security checks and grant reconciliation pass.
             Platform rollout approval and real ZITADEL integration testing are additionally required.
           </Callout> : null}
-          {info?.lastErrorCode ? <p role="alert" className="text-sm text-[#A92317]">Provisioning error: {info.lastErrorCode}</p> : null}
+          {info?.lastErrorCode ? <p role="alert" className="text-sm text-[#C42B1C]">Provisioning error: {info.lastErrorCode}</p> : null}
           <dl className="grid gap-3 text-sm sm:grid-cols-2">
             <div><dt className="text-[#5B6678]">Provider status</dt><dd className="font-medium">{info?.status ?? "—"}</dd></div>
             <div><dt className="text-[#5B6678]">Tracked grants</dt><dd className="font-medium">{info?.grantCount ?? "—"}</dd></div>
@@ -290,7 +290,7 @@ export function TenantIdentitySsoPage({ tenantId }: { tenantId: string }) {
             <p className="text-xs text-[#5B6678]">They are held only in this page state, not browser storage. Do not share them or include them in logs.</p>
             <p className="mt-2 text-sm">Client ID: <code className="break-all">{credentials.clientId}</code></p>
             {credentials.clientSecret ? <p className="mt-2 text-sm">Client secret: <code className="break-all">{credentials.clientSecret}</code></p> : null}
-            {credentials.persistenceStatus === "Failed" || credentials.auditStatus === "Failed" ? <div role="alert" className="mt-2 text-sm text-[#A92317]"><p>Persistence: {credentials.persistenceStatus ?? "Unknown"} · Audit: {credentials.auditStatus ?? "Unknown"}</p><p>{credentials.warning || "Credential persistence or audit failed. Contact the platform administrator to reconcile the credential and audit record."}</p></div> : credentials.warning ? <p role="alert" className="mt-2 text-sm text-[#A92317]">{credentials.warning}</p> : null}
+            {credentials.persistenceStatus === "Failed" || credentials.auditStatus === "Failed" ? <div role="alert" className="mt-2 text-sm text-[#C42B1C]"><p>Persistence: {credentials.persistenceStatus ?? "Unknown"} · Audit: {credentials.auditStatus ?? "Unknown"}</p><p>{credentials.warning || "Credential persistence or audit failed. Contact the platform administrator to reconcile the credential and audit record."}</p></div> : credentials.warning ? <p role="alert" className="mt-2 text-sm text-[#C42B1C]">{credentials.warning}</p> : null}
             <Button className="mt-3" size="sm" onClick={() => setCredentials(undefined)}>I saved these credentials</Button>
           </div> : null}
 

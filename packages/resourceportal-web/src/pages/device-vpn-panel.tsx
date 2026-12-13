@@ -242,7 +242,7 @@ export function DeviceVpnPanel({
                     Last WireGuard handshake: {formatDate(device.lastSeenAt)}
                   </span>
                   {device.lastError ? (
-                    <span className="mt-1 block text-[11px] text-[#B42318]">
+                    <span className="mt-1 block text-[11px] text-[#C42B1C]">
                       {device.lastError}
                     </span>
                   ) : null}

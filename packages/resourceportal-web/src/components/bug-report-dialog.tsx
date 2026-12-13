@@ -226,7 +226,7 @@ export function BugReportDialog({
           </div>
         ) : null}
         {error ? (
-          <p role="alert" className="text-sm text-[#B42318]">
+          <p role="alert" className="text-sm text-[#C42B1C]">
             {error}
           </p>
         ) : null}

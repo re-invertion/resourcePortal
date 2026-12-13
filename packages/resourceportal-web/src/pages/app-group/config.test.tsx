@@ -55,27 +55,29 @@ it.each([
   expect(screen.queryByText(errorText)).toBeNull();
 });
 
-it("guards modified configuration edits against silent Cancel and route navigation", async () => {
+it("guards modified configuration edits with in-app discard dialogs and route navigation", async () => {
   const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json([]));
   vi.stubGlobal("fetch", fetchMock);
-  const nativeConfirm = vi.spyOn(window, "confirm").mockReturnValue(false);
   render(<><a href="/tenants/t1/app-groups/ag1/networking">Networking</a><AppGroupConfig tenantId="t1" appGroupId="ag1" /></>);
 
   fireEvent.click(screen.getAllByRole("button", { name: "Add" })[0]);
   fireEvent.change(screen.getByRole("textbox", { name: /Name/ }), { target: { value: "DATABASE_URL" } });
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  expect(nativeConfirm).toHaveBeenCalledWith("You have unsaved changes. Discard your edits?");
+  expect(screen.getByRole("dialog", { name: "Discard unsaved changes?" })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+  expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).toBeNull();
   expect(screen.getByRole("textbox", { name: /Name/ })).toHaveProperty("value", "DATABASE_URL");
 
   const link = screen.getByRole("link", { name: "Networking" });
   fireEvent.click(link);
-  expect(nativeConfirm).toHaveBeenCalledWith("You have unsaved changes. Leave this page and discard your edits?");
+  expect(screen.getByRole("dialog", { name: "Leave this page?" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
 
-  nativeConfirm.mockReturnValue(true);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
   expect(screen.queryByRole("textbox", { name: /Name/ })).toBeNull();
   expect(fetchMock.mock.calls.some(([, init]) => ["POST", "PATCH", "DELETE"].includes((init as RequestInit | undefined)?.method ?? ""))).toBe(false);
-  nativeConfirm.mockRestore();
 });
 
 it.each([
@@ -103,9 +105,9 @@ it.each([
   )).toBe(true));
 });
 
-it("prompts only once when multiple resource editors have unsaved changes", async () => {
+it("shows one leave dialog when multiple resource editors have unsaved changes", async () => {
   vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => json([])));
-  const nativeConfirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  const nativeConfirm = vi.spyOn(window, "confirm");
   render(<><a href="/tenants/t1/app-groups/ag1/networking">Networking</a><AppGroupConfig tenantId="t1" appGroupId="ag1" /></>);
   const addButtons = screen.getAllByRole("button", { name: "Add" });
   fireEvent.click(addButtons[0]);
@@ -113,7 +115,7 @@ it("prompts only once when multiple resource editors have unsaved changes", asyn
   fireEvent.change(screen.getAllByRole("textbox", { name: /Name/ })[0], { target: { value: "FIRST" } });
   fireEvent.change(screen.getAllByRole("textbox", { name: /Name/ })[1], { target: { value: "SECOND" } });
   fireEvent.click(screen.getByRole("link", { name: "Networking" }));
-  expect(nativeConfirm).toHaveBeenCalledTimes(1);
-  expect(nativeConfirm).toHaveBeenCalledWith("You have unsaved changes. Leave this page and discard your edits?");
+  expect(screen.getAllByRole("dialog", { name: "Leave this page?" })).toHaveLength(1);
+  expect(nativeConfirm).not.toHaveBeenCalled();
   nativeConfirm.mockRestore();
 });

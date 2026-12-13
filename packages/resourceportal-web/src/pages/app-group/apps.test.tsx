@@ -37,6 +37,21 @@ it("distinguishes a failed application-list API from an empty list and retries",
   await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 });
 
+it("exposes labelled edit and delete controls and confirms deletion in-app", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json([
+    { id: "app-1", name: "checkout", image: "nginx:alpine", runtimeState: "Running" },
+  ])));
+  const nativeConfirm = vi.spyOn(window, "confirm");
+  render(<AppGroupApps tenantId="t1" appGroupId="ag1" />);
+  expect(await screen.findByRole("link", { name: "Edit checkout" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Delete checkout" }));
+  expect(screen.getByRole("dialog", { name: "Delete application?" })).toBeTruthy();
+  expect(nativeConfirm).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("dialog", { name: "Delete application?" })).toBeNull();
+  nativeConfirm.mockRestore();
+});
+
 it("renders technical runtime and health enums as readable labels without showing raw API tokens", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => json([
     { id: "app-technical", name: "scheduled-service", image: "nginx:alpine",
