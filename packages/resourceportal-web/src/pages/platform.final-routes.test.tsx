@@ -103,7 +103,7 @@ describe("Platform Admin final routes", () => {
     expect(await screen.findByText(/Currently allocated: 55\.99 CPU cores/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("checkbox", { name: /Unlimited CPU/ }));
-    expect((screen.getByLabelText("CPU limit (cores)") as HTMLInputElement).disabled).toBe(true);
+    await waitFor(() => expect((screen.getByLabelText("CPU limit (cores)") as HTMLInputElement).disabled).toBe(true));
     expect(screen.getByText(/Physical capacity, scheduler admission and per-application CPU limits still apply/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Save quota" }));
