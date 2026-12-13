@@ -261,25 +261,17 @@ try {
       await page.getByRole("textbox", { name: "Environment value 1" }).fill(unsavedValue);
       const overviewTab = page.getByRole("navigation", { name: "Application sections" })
         .getByRole("link", { name: "Overview" });
-      let rejectedDialog = false;
-      page.once("dialog", async dialog => {
-        assert(dialog.type() === "confirm", "Dirty navigation must request confirmation");
-        assert(dialog.message().includes("unsaved changes"), "Dirty navigation warning must be explicit");
-        rejectedDialog = true;
-        await dialog.dismiss();
-      });
       await overviewTab.click();
-      assert(rejectedDialog, "Dirty navigation did not present confirmation");
+      const leaveDialog = page.getByRole("dialog", { name: "Leave this page?" });
+      await leaveDialog.waitFor();
+      assert((await leaveDialog.innerText()).includes("unsaved changes"), "Dirty navigation warning must be explicit");
+      await leaveDialog.getByRole("button", { name: "Keep editing" }).click();
       assert(page.url().endsWith("/edit/environment"), "Rejected navigation discarded editor route");
       assert(await page.getByRole("textbox", { name: "Environment value 1" }).inputValue() === unsavedValue,
         "Rejected navigation lost unsaved form input");
-      let acceptedDialog = false;
-      page.once("dialog", async dialog => {
-        acceptedDialog = true;
-        await dialog.accept();
-      });
       await overviewTab.click();
-      assert(acceptedDialog, "Discard navigation did not require acknowledgement");
+      await page.getByRole("dialog", { name: "Leave this page?" })
+        .getByRole("button", { name: "Discard and leave" }).click();
       await page.waitForURL(appOverviewUrl);
       // This fresh editor load must still contain the *saved* draft.
       await page.getByRole("link", { name: "Environment variables", exact: true }).click();
