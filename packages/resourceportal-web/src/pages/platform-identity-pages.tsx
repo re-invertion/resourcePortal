@@ -50,7 +50,7 @@ export function PlatformIdentityProvidersPage() {
     <Card className="mb-6 p-5"><h2 className="font-semibold">Legacy inbound federation — migration and retirement readiness</h2>
       <p className="mt-2 text-sm text-[#5B6678]">Switching to native login is not automatic. Confirm every affected account has usable native credentials and recovery before unlinking ZITADEL upstream providers.</p>
       {preflight.loading ? <p className="mt-3 text-sm">Checking readiness…</p> : null}
-      {preflight.error ? <p role="alert" className="mt-3 text-sm text-[#A92317]">Migration preflight unavailable.</p> : null}
+      {preflight.error ? <p role="alert" className="mt-3 text-sm text-[#C42B1C]">Migration preflight unavailable.</p> : null}
       {preflight.data ? <div className="mt-3 space-y-2 text-sm">
         <p>Mode: <strong>{preflight.data.mode}</strong></p>
         <p>Federated users: {preflight.data.federatedUsers} · Without native link: {preflight.data.usersWithoutNativeLink} · Active external sessions: {preflight.data.externalSessions}</p>

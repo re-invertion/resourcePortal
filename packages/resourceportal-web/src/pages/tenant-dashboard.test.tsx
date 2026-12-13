@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TenantDashboard } from "./tenant-dashboard";
 import { TenantStoragePage } from "./tenant-resources";
@@ -61,6 +61,25 @@ describe("TenantDashboard", () => {
     render(<TenantDashboard tenantId="t1" />);
     await waitFor(() => expect(screen.getByTestId("metric-storage").textContent).toContain("Usage not fully reported"));
     expect(screen.getByTestId("metric-storage").textContent).not.toContain("0 B /");
+  });
+
+  it("does not claim there are no issues when billing or App Groups cannot be verified", async () => {
+    mockDashboard({ "/api/tenants/t1/billing": json({ message: "unavailable" }, 503) });
+    render(<TenantDashboard tenantId="t1" />);
+
+    expect(await screen.findByText("Tenant state could not be verified")).toBeTruthy();
+    expect(screen.queryByText("No urgent issues")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("offers a retry when recent App Groups fail to load", async () => {
+    mockDashboard({ "/api/tenants/t1/app-groups": json({ message: "unavailable" }, 503) });
+    render(<TenantDashboard tenantId="t1" />);
+
+    expect(await screen.findByText("Applications are unavailable.")).toBeTruthy();
+    const retries = screen.getAllByRole("button", { name: "Retry" });
+    fireEvent.click(retries[retries.length - 1]);
+    await waitFor(() => expect((globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.filter(([url]) => String(url).endsWith("/app-groups")).length).toBeGreaterThan(1));
   });
 
   it("summarizes the tenant around runtime, balance, storage and applications", async () => {

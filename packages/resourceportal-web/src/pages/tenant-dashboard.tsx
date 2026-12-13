@@ -3,9 +3,11 @@ import { apiRequest } from "../api/client";
 import { tenantHref } from "../router/router";
 import { formatCreditAmount, formatPlnAmount, quotaBytesDisplay } from "../lib/billing-display";
 import { formatBytes } from "../hooks/use-api";
+import { applicationStatusLabel } from "./app-group/application-runtime-fields";
 import {
   ActivityIcon,
   BillingIcon,
+  Button,
   Callout,
   Card,
   EmptyState,
@@ -21,7 +23,7 @@ import {
 } from "../components/design-system";
 
 type RecordValue = Record<string, unknown>;
-type PanelState<T> = { data?: T; error?: unknown; loading: boolean };
+type PanelState<T> = { data?: T; error?: unknown; loading: boolean; reload: () => void };
 
 function isRecord(value: unknown): value is RecordValue {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -38,7 +40,8 @@ export function dashboardItems(value: unknown): RecordValue[] {
 }
 
 function usePanel<T = unknown>(path: string): PanelState<T> {
-  const [state, setState] = useState<PanelState<T>>({ loading: true });
+  const [state, setState] = useState<Omit<PanelState<T>, "reload">>({ loading: true });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     setState({ loading: true });
@@ -46,8 +49,8 @@ function usePanel<T = unknown>(path: string): PanelState<T> {
       .then((data) => { if (active) setState({ data, loading: false }); })
       .catch((error) => { if (active) setState({ error, loading: false }); });
     return () => { active = false; };
-  }, [path]);
-  return state;
+  }, [path, attempt]);
+  return { ...state, reload: () => setAttempt(value => value + 1) };
 }
 
 function text(value: unknown, fallback = "—") {
@@ -108,6 +111,7 @@ export function TenantDashboard({ tenantId }: { tenantId: string }) {
       title="Tenant Overview"
       description={tenant.loading ? "Loading tenant overview…" : tenant.error ? "Tenant details are currently unavailable." : `Here's what's happening across ${tenantName}.`}
     />
+    {tenant.error ? <div className="mb-6"><Callout tone="danger" title="Tenant details could not be loaded" action={<Button size="sm" onClick={() => tenant.reload()}>Retry</Button>}>The tenant name and metadata may be incomplete until the request succeeds.</Callout></div> : null}
 
     <section className="mb-6" aria-label="Quick actions">
       <h2 className="mb-3 text-sm font-semibold text-[#42526B]">Quick actions</h2>
@@ -131,7 +135,8 @@ export function TenantDashboard({ tenantId }: { tenantId: string }) {
           <div className="flex items-center justify-between border-b border-[#E1E7F0] px-5 py-4"><h2 className="text-base font-semibold">Needs attention</h2><span className="text-sm font-semibold text-[#B54708]">{(billingSuspended || lowBalance ? 1 : 0) + otherBlockedGroups.length}</span></div>
           <div className="space-y-3 p-4 sm:p-5">
             {billing.loading || appGroupsState.loading ? <p className="text-sm text-[#5B6678]">Checking tenant state…</p> : null}
-            {!billing.loading && !appGroupsState.loading && !billingSuspended && !lowBalance && otherBlockedGroups.length === 0 ? <Callout tone="success" title="No urgent issues">Your tenant has no known runtime or billing blockers.</Callout> : null}
+            {billing.error || appGroupsState.error ? <Callout tone="danger" title="Tenant state could not be verified" action={<Button size="sm" onClick={() => { billing.reload(); appGroupsState.reload(); }}>Retry</Button>}>Billing or App Group status is unavailable, so some blockers may not appear here.</Callout> : null}
+            {!billing.loading && !appGroupsState.loading && !billing.error && !appGroupsState.error && !billingSuspended && !lowBalance && otherBlockedGroups.length === 0 ? <Callout tone="success" title="No urgent issues">Your tenant has no known runtime or billing blockers.</Callout> : null}
             {billingSuspended ? <Callout tone="danger" title="Applications are paused because your balance is empty" action={<div className="flex flex-wrap gap-2"><LinkButton className="h-8 px-3 text-xs" href={tenantHref(tenantId, "billing")}>Go to billing</LinkButton>{billingBlockedGroups.slice(0, 2).map((g) => <LinkButton className="h-8 px-3 text-xs" key={String(g.id)} href={tenantHref(tenantId, "app-groups", String(g.id))}>Open {text(g.name, "App Group")}</LinkButton>)}</div>}>Add credits to resume workloads that are blocked by billing.</Callout> : lowBalance ? <Callout tone="warning" title="Your balance is running low" action={<LinkButton className="h-8 px-3 text-xs" href={tenantHref(tenantId, "billing")}>Review billing</LinkButton>}>Top up before workloads are suspended.</Callout> : null}
             {otherBlockedGroups.map((g) => { const blockers = (g.runtimeBlockers as unknown[]).filter((v): v is string => typeof v === "string" && v !== "BillingSuspended" && attentionBlockers.has(v)); if (!blockers.length) return null; return <Callout key={String(g.id)} tone="warning" title={`${text(g.name, "App Group")} needs attention`} action={<LinkButton className="h-8 px-3 text-xs" href={tenantHref(tenantId, "app-groups", String(g.id))}>Open App Group</LinkButton>}>{blockerLabel(blockers[0])}</Callout>; })}
           </div>
@@ -140,14 +145,14 @@ export function TenantDashboard({ tenantId }: { tenantId: string }) {
 
       <Card className="overflow-hidden">
         <div className="flex items-center justify-between border-b border-[#E1E7F0] px-5 py-4"><h2 className="text-base font-semibold">Recent App Groups</h2><a className="text-xs font-semibold text-[#0F56A7] hover:underline" href={tenantHref(tenantId, "applications")}>View all</a></div>
-        {appGroupsState.error ? <p className="p-5 text-sm text-[#B42318]">Applications are unavailable.</p> : appGroupsState.loading ? <p className="p-5 text-sm text-[#5B6678]">Loading applications…</p> : appGroups.length === 0 ? <div className="p-5"><EmptyState icon={<GridIcon/>} title="No App Groups yet" description="Create the first deployment workspace for this tenant." action={<LinkButton variant="primary" href={`${tenantHref(tenantId, "applications")}/new`}>Create App Group</LinkButton>}/></div> : <div className="divide-y divide-[#E1E7F0]">{appGroups.slice(0, 6).map((g) => { const state = text(g.effectiveRuntimeState, text(g.runtimeState, "Unknown")); const health = text(g.health, "Unknown"); const apps = Array.isArray(g.singleApps) ? g.singleApps.length : 0; return <a key={String(g.id)} href={tenantHref(tenantId, "app-groups", String(g.id))} className="grid gap-3 px-5 py-4 hover:bg-[#F8FAFD] sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"><div className="min-w-0"><strong className="block truncate text-sm">{text(g.name, "Unnamed App Group")}</strong><span className="text-xs text-[#718096]">{apps} app{apps === 1 ? "" : "s"}</span></div><div className="flex flex-wrap gap-2"><StatusBadge tone={statusTone(state)}>{state}</StatusBadge><StatusBadge tone={statusTone(health)}>{health}</StatusBadge></div></a>; })}</div>}
+        {appGroupsState.error ? <div className="p-5" role="alert"><p className="text-sm text-[#C42B1C]">Applications are unavailable.</p><Button className="mt-3" size="sm" onClick={() => appGroupsState.reload()}>Retry</Button></div> : appGroupsState.loading ? <p className="p-5 text-sm text-[#5B6678]">Loading applications…</p> : appGroups.length === 0 ? <div className="p-5"><EmptyState icon={<GridIcon/>} title="No App Groups yet" description="Create the first deployment workspace for this tenant." action={<LinkButton variant="primary" href={`${tenantHref(tenantId, "applications")}/new`}>Create App Group</LinkButton>}/></div> : <div className="divide-y divide-[#E1E7F0]">{appGroups.slice(0, 6).map((g) => { const state = text(g.effectiveRuntimeState, text(g.runtimeState, "Unknown")); const health = text(g.health, "Unknown"); const apps = Array.isArray(g.singleApps) ? g.singleApps.length : 0; return <a key={String(g.id)} href={tenantHref(tenantId, "app-groups", String(g.id))} className="grid gap-3 px-5 py-4 hover:bg-[#F8FAFD] sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"><div className="min-w-0"><strong className="block truncate text-sm">{text(g.name, "Unnamed App Group")}</strong><span className="text-xs text-[#718096]">{apps} app{apps === 1 ? "" : "s"}</span></div><div className="flex flex-wrap gap-2"><StatusBadge tone={statusTone(state)}>{applicationStatusLabel(state)}</StatusBadge><StatusBadge tone={statusTone(health)}>{applicationStatusLabel(health)}</StatusBadge></div></a>; })}</div>}
       </Card>
     </div>
 
     <div className="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1.65fr)_minmax(300px,.75fr)]">
       <Card className="overflow-hidden">
         <div className="flex items-center justify-between border-b border-[#E1E7F0] px-5 py-4"><h2 className="text-base font-semibold">Recent activity</h2><a className="text-xs font-semibold text-[#0F56A7] hover:underline" href={tenantHref(tenantId, "activity")}>View all</a></div>
-        {operationsState.error ? <p className="p-5 text-sm text-[#B42318]">Recent operations are unavailable.</p> : operationsState.loading ? <p className="p-5 text-sm text-[#5B6678]">Loading activity…</p> : operations.length === 0 ? <p className="p-5 text-sm text-[#5B6678]">No recent operations.</p> : <div className="divide-y divide-[#E1E7F0]">{operations.slice(0, 5).map((op) => <a className="flex items-start gap-3 px-5 py-3 hover:bg-[#F8FAFD]" href={tenantHref(tenantId, "operations", String(op.id))} key={String(op.id)}><span className="mt-1 text-[#1769E0]"><ActivityIcon size={15}/></span><div className="min-w-0"><strong className="block truncate text-[13px]">{text(op.type, "Operation").replaceAll("_", " ")}</strong><span className="text-xs text-[#718096]">{text(op.status, "Unknown")}</span></div></a>)}</div>}
+        {operationsState.error ? <div className="p-5" role="alert"><p className="text-sm text-[#C42B1C]">Recent operations are unavailable.</p><Button className="mt-3" size="sm" onClick={() => operationsState.reload()}>Retry</Button></div> : operationsState.loading ? <p className="p-5 text-sm text-[#5B6678]">Loading activity…</p> : operations.length === 0 ? <p className="p-5 text-sm text-[#5B6678]">No recent operations.</p> : <div className="divide-y divide-[#E1E7F0]">{operations.slice(0, 5).map((op) => <a className="flex items-start gap-3 px-5 py-3 hover:bg-[#F8FAFD]" href={tenantHref(tenantId, "operations", String(op.id))} key={String(op.id)}><span className="mt-1 text-[#1769E0]"><ActivityIcon size={15}/></span><div className="min-w-0"><strong className="block truncate text-[13px]">{text(op.type, "Operation").replaceAll("_", " ")}</strong><span className="text-xs text-[#718096]">{text(op.status, "Unknown")}</span></div></a>)}</div>}
       </Card>
 
       <Card className="p-5">

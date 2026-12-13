@@ -11,6 +11,8 @@ import { TenantOperationsPage, TenantAuditPage } from "./tenant-activity-pages";
 import { TenantHelpPage } from "./help";
 import { TenantSettingsPage } from "./tenant-settings";
 import { TenantNetworkingPage } from "./tenant-networking";
+import { Card, EmptyState, LinkButton, PageHeader } from "../components/design-system";
+import { tenantHref } from "../router/router";
 
 type TenantPageProps = {
   tenantId: string;
@@ -49,5 +51,5 @@ export function TenantPage({ tenantId, section, resourceId, segments = [], userI
   if (section === "identity-sso") return <TenantIdentitySsoPage tenantId={tenantId} />;
   if (section === "audit") return <TenantAuditPage tenantId={tenantId} />;
   if (section === "operations") return <TenantOperationsPage tenantId={tenantId} operationId={resourceId} />;
-  return <main><h1>Tenant page not found</h1><p>Unknown section: {section}</p></main>;
+  return <main><PageHeader eyebrow="Tenant" title="Page not found" description={`This tenant has no section named “${section}”. It may have been moved or removed.`} /><Card><EmptyState title="Nothing to show here" description="Choose another section from the navigation to continue." action={<LinkButton href={tenantHref(tenantId, "overview")}>Back to overview</LinkButton>} /></Card></main>;
 }
