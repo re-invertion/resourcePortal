@@ -6,6 +6,30 @@ const executionSignal = new AsyncLocalStorage<AbortSignal>();
 export function withDeploymentExecutionSignal<T>(signal: AbortSignal, callback: () => Promise<T>) {
   return executionSignal.run(signal, callback);
 }
+
+export function isDeploymentPersistenceContention(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || seen.has(current)) continue;
+    seen.add(current);
+    if (typeof current === "string") {
+      if (/lock timeout|could not obtain lock|deadlock detected|Transaction already closed|Transaction API error/i.test(current)) return true;
+      continue;
+    }
+    if (typeof current !== "object") continue;
+    const record = current as Record<string, unknown>;
+    const code = typeof record.code === "string" ? record.code : undefined;
+    if (code && ["P2028", "P2034", "55P03", "40001", "40P01"].includes(code)) return true;
+    const message = typeof record.message === "string" ? record.message : undefined;
+    if (message && /lock timeout|could not obtain lock|deadlock detected|Transaction already closed|Transaction API error/i.test(message)) return true;
+    for (const key of ["meta", "cause", "error", "response"]) {
+      if (record[key] !== undefined) pending.push(record[key]);
+    }
+  }
+  return false;
+}
 export function assertDeploymentExecutionNotAborted() {
   if (executionSignal.getStore()?.aborted) deploymentLeaseLost();
 }

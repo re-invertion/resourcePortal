@@ -106,4 +106,67 @@ describe("new deployment artifact generation", () => {
     });
     expect(updateArgs?.data.renderedAt).toBeInstanceOf(Date);
   });
+
+  it("classifies a slow GeneratingStack transaction as retryable contention without applying partial state", async () => {
+    const deployment = {
+      id: "11111111-1111-4111-8111-111111111111",
+      appGroupId: "22222222-2222-4222-8222-222222222222",
+      version: 2,
+      status: DeploymentStatus.Deploying,
+      phase: DeploymentPhase.PreparingArtifacts,
+      stackConfig: JSON.stringify({
+        appGroup: {
+          id: "22222222-2222-4222-8222-222222222222",
+          tenantId: "55555555-5555-4555-8555-555555555555",
+          name: "group",
+          runtimeState: "Running",
+          runtimeDraftRevision: 2,
+        },
+        singleApps: [],
+      }),
+      renderedStack: null,
+      renderedStackSha256: null,
+      renderedAt: null,
+      sourceDraftRevision: 2,
+      rollbackTargetVersion: null,
+      leaseOwner: "worker-a",
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+      heartbeatAt: new Date(),
+      correlationId: "33333333-3333-4333-8333-333333333333",
+      idempotencyKey: null,
+      errorCode: null,
+      errorMessage: null,
+      createdBy: "44444444-4444-4444-8444-444444444444",
+      createdAt: new Date(),
+      startedAt: new Date(),
+      completedAt: null,
+    };
+    const update = vi.fn();
+    const base = liveDeploymentLeaseFixture("worker-a");
+    const queryRaw = vi.fn((strings: TemplateStringsArray) => {
+      if (strings.join(" ").includes("set_config")) {
+        return Promise.reject(Object.assign(
+          new Error("Transaction already closed: The timeout for this transaction was 5000 ms, however 9050 ms passed since the start of the transaction."),
+          { code: "P2028" },
+        ));
+      }
+      return base.$queryRaw(strings);
+    });
+    const tx = { ...base, $queryRaw: queryRaw, appGroupDeployment: { update } };
+    const transaction = vi.fn((callback: (client: typeof tx) => Promise<unknown>) => callback(tx));
+    const fakePrisma = {
+      appGroupDeployment: { findUnique: vi.fn().mockResolvedValue(deployment) },
+      $transaction: transaction,
+    } as unknown as PrismaService;
+    const service = serviceWithPrisma(fakePrisma);
+
+    await expect(service.advanceDeployment(deployment.id, {
+      workerId: "worker-a",
+      phase: DeploymentPhase.GeneratingStack,
+    })).rejects.toMatchObject({ code: "DeploymentPersistenceContention", retryable: true });
+    expect(transaction).toHaveBeenLastCalledWith(expect.any(Function), { timeout: 10_000, maxWait: 5_000 });
+    const setConfig = queryRaw.mock.calls.find(([strings]) => strings.join(" ").includes("set_config"));
+    expect(setConfig?.[0].join(" ")).toContain("set_config('lock_timeout', '3000ms', true)");
+    expect(update).not.toHaveBeenCalled();
+  });
 });

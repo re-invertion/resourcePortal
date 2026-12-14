@@ -8,6 +8,7 @@ const RETRYABLE_ERROR_CODES = new Set([
   "DnsResolverUnavailable",
   "NetworkUnavailable",
   "StorageBackendUnavailable",
+  "DeploymentPersistenceContention",
 ]);
 
 export function computeRetryDelayMs(

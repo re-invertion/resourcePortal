@@ -277,6 +277,39 @@ describe("Stage 16 OperationsRepository", () => {
     expect(sql).toContain("NOT EXISTS");
   });
 
+  it("terminalizes the pre-apply mirrored deployment atomically with a failed Operation", async () => {
+    const { OperationsRepository } = await loadRepositoryModule();
+    const queryRaw = vi.fn().mockResolvedValue([{ ...operationRow, status: "Failed" }]);
+    const repository = new OperationsRepository({ $queryRaw: queryRaw } as unknown as PrismaService) as RepositoryLike & {
+      markFailed: (operationId: string, workerId: string, errorCode: string, errorMessage: string) => Promise<OperationRow | null>;
+    };
+
+    await repository.markFailed(operationRow.id, "worker-token", "P2028", "transaction expired");
+
+    const sql = (queryRaw.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
+    expect(sql).toContain('FOR UPDATE OF deployment');
+    expect(sql).toContain('current."deploymentPhase" IN (\'Validating\',\'PreparingArtifacts\',\'GeneratingStack\')');
+    expect(sql).toContain('current."deploymentLeaseOwner" = current."leaseOwner"');
+    expect(sql).toContain('UPDATE "AppGroupDeployment" deployment');
+    expect(sql).toContain('INSERT INTO "DeploymentEvent"');
+    expect(sql).toContain("clock_timestamp() AS checked_at");
+  });
+
+  it("fails exhausted pre-apply deployment mirrors with their events and never clears uncertain apply leases", async () => {
+    const { OperationsRepository } = await loadRepositoryModule();
+    const queryRaw = vi.fn().mockResolvedValue([]);
+    const repository = new OperationsRepository({ $queryRaw: queryRaw } as unknown as PrismaService);
+
+    await repository.failExhaustedOperations();
+
+    const sql = (queryRaw.mock.calls[0][0] as { strings?: readonly string[] }).strings?.join(" ") ?? "";
+    expect(sql).toContain("WITH exhausted AS MATERIALIZED");
+    expect(sql).toContain("failed_deployment AS (");
+    expect(sql).toContain('deployment.phase IN (\'Validating\',\'PreparingArtifacts\',\'GeneratingStack\')');
+    expect(sql).toContain('INSERT INTO "DeploymentEvent"');
+    expect(sql).toContain("deployment.status IN ('Deploying','RollingBack')");
+  });
+
   it("claim query refuses work whose execution-attempt budget is exhausted", async () => {
     const { OperationsRepository } = await loadRepositoryModule();
     const queryRaw = vi.fn().mockResolvedValue([]);
