@@ -201,8 +201,8 @@ export class OperationsRepository {
           AND (deployment."leaseOwner" IS NULL OR deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" <= NOW())
         RETURNING deployment.id, deployment.phase, deployment."errorCode", deployment."errorMessage"
       ), recorded_deployment_event AS (
-        INSERT INTO "DeploymentEvent" ("deploymentId", "phase", "level", "message")
-        SELECT failed_deployment.id, failed_deployment.phase, 'Error', failed_deployment."errorMessage"
+        INSERT INTO "DeploymentEvent" ("id", "deploymentId", "phase", "level", "message")
+        SELECT gen_random_uuid(), failed_deployment.id, failed_deployment.phase, 'Error', failed_deployment."errorMessage"
         FROM failed_deployment
         RETURNING id
       )
@@ -412,8 +412,8 @@ export class OperationsRepository {
           AND current."deploymentLeaseExpiresAt" > current.checked_at
         RETURNING deployment.id, deployment.phase
       ), recorded_deployment_event AS (
-        INSERT INTO "DeploymentEvent" ("deploymentId", "phase", "level", "message")
-        SELECT failed_deployment.id, failed_deployment.phase, 'Error', ${errorMessage}
+        INSERT INTO "DeploymentEvent" ("id", "deploymentId", "phase", "level", "message")
+        SELECT gen_random_uuid(), failed_deployment.id, failed_deployment.phase, 'Error', ${errorMessage}
         FROM failed_deployment
         RETURNING id
       )

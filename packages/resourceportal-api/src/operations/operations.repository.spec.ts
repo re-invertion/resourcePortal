@@ -291,7 +291,8 @@ describe("Stage 16 OperationsRepository", () => {
     expect(sql).toContain('current."deploymentPhase" IN (\'Validating\',\'PreparingArtifacts\',\'GeneratingStack\')');
     expect(sql).toContain('current."deploymentLeaseOwner" = current."leaseOwner"');
     expect(sql).toContain('UPDATE "AppGroupDeployment" deployment');
-    expect(sql).toContain('INSERT INTO "DeploymentEvent"');
+    expect(sql).toContain('INSERT INTO "DeploymentEvent" ("id", "deploymentId", "phase", "level", "message")');
+    expect(sql).toContain('SELECT gen_random_uuid(), failed_deployment.id');
     expect(sql).toContain("clock_timestamp() AS checked_at");
   });
 
@@ -306,7 +307,8 @@ describe("Stage 16 OperationsRepository", () => {
     expect(sql).toContain("WITH exhausted AS MATERIALIZED");
     expect(sql).toContain("failed_deployment AS (");
     expect(sql).toContain('deployment.phase IN (\'Validating\',\'PreparingArtifacts\',\'GeneratingStack\')');
-    expect(sql).toContain('INSERT INTO "DeploymentEvent"');
+    expect(sql).toContain('INSERT INTO "DeploymentEvent" ("id", "deploymentId", "phase", "level", "message")');
+    expect(sql).toContain('SELECT gen_random_uuid(), failed_deployment.id');
     expect(sql).toContain("deployment.status IN ('Deploying','RollingBack')");
   });
 
