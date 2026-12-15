@@ -77,14 +77,11 @@ describe("McpIdentityRegistrationAdminController (#585)", () => {
   });
 
   it("does not expose a tenantId route param that the global tenant guard would intercept", () => {
-    const reconcilePath = Reflect.getMetadata(
-      "path", McpIdentityRegistrationAdminController.prototype.reconcile,
-    ) as string;
-    const tenantPath = Reflect.getMetadata(
-      "path", McpIdentityRegistrationAdminController.prototype.tenant,
-    ) as string;
-    expect(reconcilePath).not.toMatch(/:tenantId\b/);
-    expect(tenantPath).not.toMatch(/:tenantId\b/);
+    const method = (name: "reconcile" | "tenant") =>
+      Object.getOwnPropertyDescriptor(McpIdentityRegistrationAdminController.prototype, name)
+        ?.value as (...args: unknown[]) => unknown;
+    expect(Reflect.getMetadata("path", method("reconcile")) as string).not.toMatch(/:tenantId\b/);
+    expect(Reflect.getMetadata("path", method("tenant")) as string).not.toMatch(/:tenantId\b/);
   });
 
   it("returns the bound upstream client for an existing registration", async () => {
