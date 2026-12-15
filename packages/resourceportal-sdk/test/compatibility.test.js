@@ -54,6 +54,8 @@ test("classifies every API controller so new public surface cannot drift silentl
     "app-consumers/app-consumer-action.controller.ts",
     // Tenant-guarded App Consumer grant management is an explicit API surface.
     "app-consumers/app-consumers.controller.ts",
+    // Tenant service-identity exact-client decision; never management data.
+    "app-consumers/app-entitlement-verification.controller.ts",
     "app-groups/app-groups.controller.ts",
     "audit/audit.controller.ts",
     "audit/platform-audit.controller.ts",
