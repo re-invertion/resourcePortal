@@ -72,6 +72,9 @@ test("classifies every API controller so new public surface cannot drift silentl
     "identity-providers/platform-identity-providers.controller.ts",
     "internal/installer-enrollment.controller.ts",
     "mcp/admin-mcp.controller.ts",
+    // Platform-admin-only MCP identity DCR diagnostics/reconcile (#585);
+    // never an SDK route.
+    "mcp/mcp-identity-registration-admin.controller.ts",
     "mcp/mcp-oauth-dcr.controller.ts",
     // Separate RP OAuth AS for MCP only: public registration, PKCE,
     // consent and revoke; no native SDK method may bypass user consent.
