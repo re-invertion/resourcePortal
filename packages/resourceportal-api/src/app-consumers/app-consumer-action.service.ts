@@ -83,6 +83,16 @@ export class AppConsumerActionService {
       return {};
     }
 
+    // Machine identities use their own ZITADEL machine client and are
+    // unrelated to user OAuth application grants.
+    try {
+      if (await this.consumers.mayIssueServiceIdentityToken(
+        issuer, subject, clientId,
+      )) return {};
+    } catch {
+      throw new ForbiddenException("OIDC client access denied");
+    }
+
     // RP Web AND the native RP CLI have independently registered OAuth
     // clients. The issuer-global pre-token action applies to both. Each now
     // requires its OWN explicit tenant-scoped native-client grant + sso-login.

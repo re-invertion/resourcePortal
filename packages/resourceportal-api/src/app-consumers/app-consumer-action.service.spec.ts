@@ -23,6 +23,7 @@ function fixture(overrides: Record<string, string> = {}) {
   };
   const config = { get: vi.fn((key: string) => env[key]) } as unknown as ConfigService;
   const mayIssueLegacyClientToken = vi.fn().mockResolvedValue(false);
+  const mayIssueServiceIdentityToken = vi.fn().mockResolvedValue(false);
   const mayIssueNativeRpToken = vi.fn().mockResolvedValue(true);
   const mayIssueMcpDcrToken = vi.fn().mockResolvedValue(false);
   const mayIssueMcpUpstreamToken = vi.fn().mockResolvedValue(false);
@@ -30,11 +31,11 @@ function fixture(overrides: Record<string, string> = {}) {
   const isTrustedMcpDcrClient = vi.fn().mockResolvedValue(false);
   const svc = new AppConsumerActionService(
     config,
-    { mayIssueLegacyClientToken, mayIssueNativeRpToken,
+    { mayIssueLegacyClientToken, mayIssueServiceIdentityToken, mayIssueNativeRpToken,
       mayIssueMcpDcrToken, mayIssueMcpUpstreamToken, isPlatformAdminIdentity } as never,
     { isTrustedMcpDcrClient } as never,
   );
-  return { svc, mayIssueLegacyClientToken, mayIssueNativeRpToken,
+  return { svc, mayIssueLegacyClientToken, mayIssueServiceIdentityToken, mayIssueNativeRpToken,
     mayIssueMcpDcrToken, mayIssueMcpUpstreamToken, isPlatformAdminIdentity,
     isTrustedMcpDcrClient };
 }
@@ -193,5 +194,44 @@ describe("fail closed ZITADEL Actions V2 production entitlement target", () => {
     f.mayIssueNativeRpToken.mockRejectedValueOnce(new Error("database unavailable"));
     await expect(f.svc.authorize(payload.raw, payload.header)).rejects.toBeInstanceOf(ForbiddenException);
     expect(f.mayIssueLegacyClientToken).not.toHaveBeenCalled();
+  });
+
+  it("issues client_credentials tokens only for an active exact-bound ServiceIdentity", async () => {
+    const f = fixture();
+    const machine = signed({
+      function: "function/preaccesstoken",
+      user: { id: "900001" },
+      application: { client_id: "atlas-entitlement-verifier-client" },
+    });
+    f.mayIssueServiceIdentityToken.mockResolvedValueOnce(true);
+    expect(await f.svc.authorize(machine.raw, machine.header)).toEqual({});
+    expect(f.mayIssueServiceIdentityToken).toHaveBeenCalledWith(
+      "https://zitadel.example.test", "900001", "atlas-entitlement-verifier-client",
+    );
+    expect(f.mayIssueLegacyClientToken).not.toHaveBeenCalled();
+    expect(f.mayIssueNativeRpToken).not.toHaveBeenCalled();
+
+    f.mayIssueServiceIdentityToken.mockResolvedValueOnce(false);
+    await expect(f.svc.authorize(machine.raw, machine.header))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    expect(f.mayIssueLegacyClientToken).toHaveBeenCalledWith(
+      "https://zitadel.example.test", "900001", "atlas-entitlement-verifier-client",
+    );
+    f.mayIssueServiceIdentityToken.mockRejectedValueOnce(new Error("database unavailable"));
+    await expect(f.svc.authorize(machine.raw, machine.header))
+      .rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it("denies machine token requests missing a numeric user or client identity", async () => {
+    for (const value of [
+      { function: "function/preaccesstoken", user: {}, application: { client_id: "atlas-entitlement-verifier-client" } },
+      { function: "function/preaccesstoken", user: { id: "machine-name" }, application: { client_id: "atlas-entitlement-verifier-client" } },
+      { function: "function/preaccesstoken", user: { id: "900001" }, application: {} },
+    ]) {
+      const f = fixture();
+      const payload = signed(value);
+      await expect(f.svc.authorize(payload.raw, payload.header)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(f.mayIssueServiceIdentityToken).not.toHaveBeenCalled();
+    }
   });
 });
