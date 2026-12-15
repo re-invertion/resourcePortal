@@ -228,8 +228,8 @@ Now:
 - Diagnostics are exposed read-only on `GET /api/health/mcp-identity-registration`
   (aggregate counts only) and, for platform admins, on
   `GET /api/platform/mcp-oauth/upstream-registrations` (sanitized states and
-  validated numeric ids) with `GET .../:tenantId` for one tenant.
-- Idempotent operator reconcile is `POST /api/platform/mcp-oauth/upstream-registrations/:tenantId/reconcile`
+  validated numeric ids) with `GET .../:targetTenantId` for one tenant.
+- Idempotent operator reconcile is `POST /api/platform/mcp-oauth/upstream-registrations/:targetTenantId/reconcile`
   (platform admin only). It binds a validated `observedClientId` or a numeric
   `upstreamClientId` that the operator independently verified in ZITADEL. It
   performs no upstream POST, DELETE, or name-based guess, and preserves every

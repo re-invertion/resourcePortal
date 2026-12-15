@@ -51,9 +51,9 @@ export class McpIdentityRegistrationAdminController {
     };
   }
 
-  @Post(":tenantId/reconcile")
+  @Post(":targetTenantId/reconcile")
   async reconcile(
-    @Param("tenantId", new ParseUUIDPipe()) tenantId: string,
+    @Param("targetTenantId", new ParseUUIDPipe()) tenantId: string,
     @Body() body: { upstreamClientId?: unknown } = {},
   ) {
     const confirmed = body?.upstreamClientId;
@@ -71,8 +71,8 @@ export class McpIdentityRegistrationAdminController {
     };
   }
 
-  @Get(":tenantId")
-  async tenant(@Param("tenantId", new ParseUUIDPipe()) tenantId: string) {
+  @Get(":targetTenantId")
+  async tenant(@Param("targetTenantId", new ParseUUIDPipe()) tenantId: string) {
     const [bound, reservation] = await Promise.all([
       this.prisma.mcpOAuthUpstreamClient.findUnique({ where: { tenantId } }),
       this.prisma.mcpOAuthUpstreamRegistration.findUnique({ where: { tenantId } }),

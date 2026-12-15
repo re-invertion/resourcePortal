@@ -76,6 +76,17 @@ describe("McpIdentityRegistrationAdminController (#585)", () => {
     await expect(f.controller.tenant(tenantId)).rejects.toBeInstanceOf(NotFoundException);
   });
 
+  it("does not expose a tenantId route param that the global tenant guard would intercept", () => {
+    const reconcilePath = Reflect.getMetadata(
+      "path", McpIdentityRegistrationAdminController.prototype.reconcile,
+    ) as string;
+    const tenantPath = Reflect.getMetadata(
+      "path", McpIdentityRegistrationAdminController.prototype.tenant,
+    ) as string;
+    expect(reconcilePath).not.toMatch(/:tenantId\b/);
+    expect(tenantPath).not.toMatch(/:tenantId\b/);
+  });
+
   it("returns the bound upstream client for an existing registration", async () => {
     const f = fixture({ bound: { tenantId, clientId: "340396026519785526" } });
     await expect(f.controller.tenant(tenantId)).resolves.toMatchObject({
