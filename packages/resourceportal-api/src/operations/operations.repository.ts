@@ -141,45 +141,72 @@ export class OperationsRepository {
 
   async failExhaustedOperations() {
     return this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
-      UPDATE "Operation"
-      SET
-        "status" = 'Failed'::"OperationStatus",
-        "errorCode" = CASE WHEN "type" = 'SINGLE_APP_RESTART'
-          THEN 'RestartOutcomeUnknown' ELSE 'OperationAttemptsExhausted' END,
-        "errorMessage" = CASE WHEN "type" = 'SINGLE_APP_RESTART'
-          THEN 'SingleApp restart lease expired; execution may have occurred; automatic replay is disabled'
-          ELSE 'Operation exhausted its execution attempts after retry or worker lease loss' END,
-        "leaseOwner" = NULL,
-        "leaseExpiresAt" = NULL,
-        "heartbeatAt" = NOW(),
-        "completedAt" = NOW()
-      WHERE "attempt" >= "maxAttempts"
-        AND (
-          ("status" = 'Pending'::"OperationStatus" AND "nextAttemptAt" <= NOW())
-          OR (
-            "status" = 'Running'::"OperationStatus"
-            AND "leaseExpiresAt" IS NOT NULL
-            AND "leaseExpiresAt" <= NOW()
+      WITH exhausted AS MATERIALIZED (
+        UPDATE "Operation"
+        SET
+          "status" = 'Failed'::"OperationStatus",
+          "errorCode" = CASE WHEN "type" = 'SINGLE_APP_RESTART'
+            THEN 'RestartOutcomeUnknown' ELSE 'OperationAttemptsExhausted' END,
+          "errorMessage" = CASE WHEN "type" = 'SINGLE_APP_RESTART'
+            THEN 'SingleApp restart lease expired; execution may have occurred; automatic replay is disabled'
+            ELSE 'Operation exhausted its execution attempts after retry or worker lease loss' END,
+          "leaseOwner" = NULL,
+          "leaseExpiresAt" = NULL,
+          "heartbeatAt" = NOW(),
+          "completedAt" = NOW()
+        WHERE "attempt" >= "maxAttempts"
+          AND (
+            ("status" = 'Pending'::"OperationStatus" AND "nextAttemptAt" <= NOW())
+            OR (
+              "status" = 'Running'::"OperationStatus"
+              AND "leaseExpiresAt" IS NOT NULL
+              AND "leaseExpiresAt" <= NOW()
+            )
+            OR (
+              "status" = 'RollingBack'::"OperationStatus"
+              AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')
+              AND "nextAttemptAt" <= NOW()
+              AND (("leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL)
+                   OR "leaseExpiresAt" <= NOW())
+            )
           )
-          OR (
-            "status" = 'RollingBack'::"OperationStatus"
-            AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')
-            AND "nextAttemptAt" <= NOW()
-            AND (("leaseOwner" IS NULL AND "leaseExpiresAt" IS NULL)
-                 OR "leaseExpiresAt" <= NOW())
+          AND (
+            "type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+            OR NOT EXISTS (
+              SELECT 1 FROM "AppGroupDeployment" deployment
+              WHERE deployment.id = "Operation"."resourceId"
+                AND deployment.status IN ('Deploying','RollingBack')
+                AND deployment."leaseOwner" IS NOT NULL
+                AND (deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" > NOW())
+            )
           )
-        )
-        AND (
-          "type" NOT IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
-          OR NOT EXISTS (
-            SELECT 1 FROM "AppGroupDeployment" deployment
-            WHERE deployment.id = "Operation"."resourceId"
-              AND deployment.status IN ('Deploying','RollingBack')
-              AND deployment."leaseOwner" IS NOT NULL
-              AND (deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" > NOW())
-          )
-        )
-      RETURNING *
+        RETURNING *
+      ), failed_deployment AS (
+        UPDATE "AppGroupDeployment" deployment
+        SET
+          "status" = 'Failed',
+          "errorCode" = exhausted."errorCode",
+          "errorMessage" = exhausted."errorMessage",
+          "completedAt" = COALESCE(exhausted."completedAt", NOW()),
+          "leaseOwner" = NULL,
+          "leaseExpiresAt" = NULL,
+          "heartbeatAt" = NULL
+        FROM exhausted
+        WHERE exhausted."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND exhausted."resourceType" = 'AppGroupDeployment'
+          AND exhausted."resourceId" = exhausted.id
+          AND deployment.id = exhausted."resourceId"
+          AND deployment.status = 'Deploying'
+          AND deployment.phase IN ('Validating','PreparingArtifacts','GeneratingStack')
+          AND (deployment."leaseOwner" IS NULL OR deployment."leaseExpiresAt" IS NULL OR deployment."leaseExpiresAt" <= NOW())
+        RETURNING deployment.id, deployment.phase, deployment."errorCode", deployment."errorMessage"
+      ), recorded_deployment_event AS (
+        INSERT INTO "DeploymentEvent" ("id", "deploymentId", "phase", "level", "message")
+        SELECT gen_random_uuid(), failed_deployment.id, failed_deployment.phase, 'Error', failed_deployment."errorMessage"
+        FROM failed_deployment
+        RETURNING id
+      )
+      SELECT * FROM exhausted
     `);
   }
 
@@ -342,13 +369,53 @@ export class OperationsRepository {
   ) {
     const rows = await this.prisma.$queryRaw<OperationRecord[]>(Prisma.sql`
       WITH locked_operation AS MATERIALIZED (
-        SELECT id, "leaseExpiresAt" FROM "Operation"
+        SELECT * FROM "Operation"
         WHERE id = ${operationId}::uuid AND (status = 'Running'::"OperationStatus" OR
           (status = 'RollingBack'::"OperationStatus" AND "input"->'rollbackReconciliation'->>'protocol' IN ('inspection-v1','restore-v1','restore-v2')))
           AND "leaseOwner" = ${workerId}
         FOR UPDATE
+      ), deployment_state AS MATERIALIZED (
+        SELECT deployment.*
+        FROM "AppGroupDeployment" deployment
+        JOIN locked_operation operation
+          ON operation."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND operation."resourceType" = 'AppGroupDeployment'
+          AND operation."resourceId" = operation.id
+          AND deployment.id = operation."resourceId"
+        FOR UPDATE OF deployment
       ), checked AS MATERIALIZED (
-        SELECT *, clock_timestamp() AS checked_at FROM locked_operation
+        SELECT operation.*, deployment.status AS "deploymentStatus",
+          deployment.phase AS "deploymentPhase", deployment."leaseOwner" AS "deploymentLeaseOwner",
+          deployment."leaseExpiresAt" AS "deploymentLeaseExpiresAt", clock_timestamp() AS checked_at
+        FROM locked_operation operation
+        LEFT JOIN deployment_state deployment ON deployment.id = operation.id
+      ), current_operation AS MATERIALIZED (
+        SELECT * FROM checked WHERE "leaseExpiresAt" > checked_at
+      ), failed_deployment AS (
+        UPDATE "AppGroupDeployment" deployment
+        SET
+          "status" = 'Failed',
+          "errorCode" = ${errorCode},
+          "errorMessage" = ${errorMessage},
+          "completedAt" = current.checked_at,
+          "leaseOwner" = NULL,
+          "leaseExpiresAt" = NULL,
+          "heartbeatAt" = NULL
+        FROM current_operation current
+        WHERE current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
+          AND current."resourceType" = 'AppGroupDeployment'
+          AND current."resourceId" = current.id
+          AND deployment.id = current."resourceId"
+          AND current."deploymentStatus" = 'Deploying'
+          AND current."deploymentPhase" IN ('Validating','PreparingArtifacts','GeneratingStack')
+          AND current."deploymentLeaseOwner" = current."leaseOwner"
+          AND current."deploymentLeaseExpiresAt" > current.checked_at
+        RETURNING deployment.id, deployment.phase
+      ), recorded_deployment_event AS (
+        INSERT INTO "DeploymentEvent" ("id", "deploymentId", "phase", "level", "message")
+        SELECT gen_random_uuid(), failed_deployment.id, failed_deployment.phase, 'Error', ${errorMessage}
+        FROM failed_deployment
+        RETURNING id
       )
       UPDATE "Operation" operation
       SET
@@ -447,7 +514,7 @@ export class OperationsRepository {
             WHEN current."type" IN ('APP_GROUP_DEPLOY','APP_GROUP_ROLLBACK')
               AND current."resourceType" = 'AppGroupDeployment'
               AND current."resourceId" = current."id"
-              AND ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive')
+              AND ${errorCode} IN ('DeploymentRuntimeBusy','DeploymentLeaseActive','DeploymentPersistenceContention')
               THEN GREATEST(operation."attempt" - 1, 0)
             WHEN current."type" IN ('APP_GROUP_START','APP_GROUP_STOP','APP_GROUP_RESTART',
               'SINGLE_APP_START','SINGLE_APP_STOP','SINGLE_APP_RESTART')

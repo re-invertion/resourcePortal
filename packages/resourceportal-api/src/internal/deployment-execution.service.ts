@@ -29,7 +29,7 @@ import {
   deploymentArtifactSha256,
 } from "./deployment-artifact";
 import { StackApplyService } from "./stack-apply.service";
-import { assertExecutionLeaseCurrent, databaseClock, finalizeDeploymentMirror, lockDeploymentExecution } from "./deployment-execution-lease";
+import { assertExecutionLeaseCurrent, databaseClock, finalizeDeploymentMirror, isDeploymentPersistenceContention, lockDeploymentExecution } from "./deployment-execution-lease";
 import { StackConfigProvisionerService } from "./stack-config-provisioner.service";
 import { StackRegistryAuthService, type RegistryLogin } from "./stack-registry-auth.service";
 import { StackRolloutService } from "./stack-rollout.service";
@@ -265,10 +265,45 @@ export class DeploymentExecutionService {
     const renderedStackSha256 = renderedStack
       ? deploymentArtifactSha256(renderedStack)
       : undefined;
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const executionLease = await lockDeploymentExecution(tx, deploymentId, dto.workerId);
+    let updated: Awaited<ReturnType<typeof this.persistPhaseTransition>>;
+    try {
+      updated = await this.persistPhaseTransition(deployment, dto, renderedStack, renderedStackSha256, completed);
+    } catch (error) {
+      if (isDeploymentPersistenceContention(error)) {
+        throw Object.assign(
+          new ConflictException("Deployment persistence contention; phase transition was not applied"),
+          { code: "DeploymentPersistenceContention", retryable: true },
+        );
+      }
+      throw error;
+    }
+
+    if (dto.phase === DeploymentPhase.ApplyingStack) {
+      return this.applyRenderedStack(updated.id, dto.workerId);
+    }
+
+    if (dto.phase === DeploymentPhase.WaitingForRollout) {
+      return this.waitForRollout(updated.id, dto.workerId);
+    }
+
+    return mapAppGroupDeployment(updated);
+  }
+
+  private persistPhaseTransition(
+    deployment: Awaited<ReturnType<DeploymentExecutionService["findWorkerDeploymentOrThrow"]>>,
+    dto: AdvanceDeploymentDto,
+    renderedStack: string | undefined,
+    renderedStackSha256: string | undefined,
+    completed: boolean,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      // Bound row-lock waits below both the Prisma transaction deadline and the
+      // execution lease, so contention is retryable instead of expiring the
+      // interactive transaction mid-flight (P2028).
+      await tx.$queryRaw`SELECT set_config('lock_timeout', '3000ms', true) IS NULL AS "set"`;
+      const executionLease = await lockDeploymentExecution(tx, deployment.id, dto.workerId);
       const next = await tx.appGroupDeployment.update({
-        where: { id: deploymentId, leaseOwner: dto.workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status, phase: deployment.phase },
+        where: { id: deployment.id, leaseOwner: dto.workerId, leaseExpiresAt: { gt: executionLease.now }, status: deployment.status, phase: deployment.phase },
         data: {
           phase: dto.phase,
           renderedStack,
@@ -284,7 +319,7 @@ export class DeploymentExecutionService {
         },
       });
 
-      await this.createDeploymentEvent(tx, deploymentId, {
+      await this.createDeploymentEvent(tx, deployment.id, {
         phase: dto.phase,
         level: "Info",
         message: dto.message ?? `Deployment advanced to ${dto.phase}`,
@@ -293,17 +328,7 @@ export class DeploymentExecutionService {
       if (completed) await finalizeDeploymentMirror(tx, executionLease, next);
       else await assertExecutionLeaseCurrent(tx, executionLease);
       return next;
-    });
-
-    if (dto.phase === DeploymentPhase.ApplyingStack) {
-      return this.applyRenderedStack(updated.id, dto.workerId);
-    }
-
-    if (dto.phase === DeploymentPhase.WaitingForRollout) {
-      return this.waitForRollout(updated.id, dto.workerId);
-    }
-
-    return mapAppGroupDeployment(updated);
+    }, { timeout: 10_000, maxWait: 5_000 });
   }
 
   private async provisionArtifacts(deploymentId: string, workerId: string) {

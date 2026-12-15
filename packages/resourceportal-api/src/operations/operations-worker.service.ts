@@ -194,7 +194,7 @@ export class OperationsWorkerService {
       ((operation.type === "APP_GROUP_DEPLOY" || operation.type === "APP_GROUP_ROLLBACK") &&
       operation.resourceType === "AppGroupDeployment" &&
       operation.resourceId === operation.id &&
-      (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive")) ||
+      (errorCode === "DeploymentRuntimeBusy" || errorCode === "DeploymentLeaseActive" || errorCode === "DeploymentPersistenceContention")) ||
       (/^(APP_GROUP|SINGLE_APP)_(START|STOP|RESTART)$/.test(operation.type) && errorCode === "RuntimeGroupBusy");
     const marker = (operation.input as Record<string, unknown> | null)?.rollbackReconciliation as
       { protocol?: string; requestedAt?: string } | undefined;

@@ -177,7 +177,7 @@ describe("v0.2 OperationsWorkerService", () => {
     expect(repo.markFailed).not.toHaveBeenCalled();
   });
 
-  it.each(["DeploymentRuntimeBusy", "DeploymentLeaseActive"])("refunds the final deployment claim on %s", async (code) => {
+  it.each(["DeploymentRuntimeBusy", "DeploymentLeaseActive", "DeploymentPersistenceContention"])("refunds the final deployment claim on %s", async (code) => {
     const { OperationsWorkerService } = await loadWorkerModule();
     const claimed: OperationRecord = {
       ...operation, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment",

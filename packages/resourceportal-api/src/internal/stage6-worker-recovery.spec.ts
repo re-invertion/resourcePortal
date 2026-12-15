@@ -451,7 +451,7 @@ describe("Stage 6 unified Worker deployment recovery", () => {
 });
 
 describe("#539 orphan rollback reconciliation", () => {
-  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean; historicalImage?: string; observedImage?: string; absent?: boolean; servicesAbsent?: boolean; sibling?: boolean; queued?: boolean; restore?: boolean; invalidArtifact?: boolean; owned?: boolean; stoppedGroup?: boolean; stoppedApp?: boolean; consent?: boolean; priorMutation?: boolean; busyAfterApply?: boolean } = {}) {
+  function fixture(options: { census?: boolean; lock?: boolean; leaseLost?: boolean; historicalImage?: string; observedImage?: string; absent?: boolean; servicesAbsent?: boolean; sibling?: boolean; queued?: boolean; restore?: boolean; invalidArtifact?: boolean; owned?: boolean; stoppedGroup?: boolean; stoppedApp?: boolean; consent?: boolean; priorMutation?: boolean; busyAfterApply?: boolean; sourceStatus?: string; sourcePhase?: string; appliedEvent?: boolean } = {}) {
     const groupId = "app-group-1";
     const tenantId = "tenant-1";
     const targetConfig = JSON.stringify({
@@ -467,7 +467,7 @@ describe("#539 orphan rollback reconciliation", () => {
     const failed = deployment({ status: DeploymentStatus.RollingBack, phase: DeploymentPhase.RollingBack, rollbackTargetVersion: options.absent ? null : 1, stackConfig: targetConfig });
     const input = {
       deploymentId: failed.id, appGroupId: groupId, correlationId: failed.correlationId, version: failed.version,
-      rollbackReconciliation: { protocol: options.restore ? "restore-v2" : "inspection-v1", restoreHistoricalRuntimeIntent: options.consent === true, requestedAt: new Date().toISOString(), key: "recover-1", requestedBy: "actor-1", targetId: options.absent ? null : target.id, targetVersion: options.absent ? null : 1, mode: options.absent ? "runtime-absent" : "previous-version" },
+      rollbackReconciliation: { protocol: options.restore ? "restore-v2" : "inspection-v1", restoreHistoricalRuntimeIntent: options.consent === true, requestedAt: new Date().toISOString(), key: "recover-1", requestedBy: "actor-1", targetId: options.absent ? null : target.id, targetVersion: options.absent ? null : 1, mode: options.absent ? "runtime-absent" : "previous-version", sourceStatus: options.sourceStatus ?? "Deploying", sourcePhase: options.sourcePhase ?? "ApplyingStack" },
     };
     const operation = { id: failed.id, type: "APP_GROUP_DEPLOY", resourceType: "AppGroupDeployment", resourceId: failed.id, tenantId,
       status: "RollingBack", leaseOwner: failed.leaseOwner, leaseExpiresAt: failed.leaseExpiresAt, attempt: 2, input };
@@ -480,11 +480,13 @@ describe("#539 orphan rollback reconciliation", () => {
     const verifyOwnership = vi.fn().mockResolvedValue(true);
     let postApply = false;
     const tx = {
-      $queryRaw: vi.fn((strings: TemplateStringsArray) => Promise.resolve(
-        strings.join(" ").includes("clock_timestamp()")
+      $queryRaw: vi.fn((strings: TemplateStringsArray) => {
+        const sql = strings.join(" ");
+        if (sql.includes('AS "applied"')) return Promise.resolve([{ applied: options.appliedEvent === true }]);
+        return Promise.resolve(sql.includes("clock_timestamp()")
           ? [{ now: new Date() }]
-          : [{ locked: options.lock !== false && !(options.busyAfterApply && postApply) }],
-      )),
+          : [{ locked: options.lock !== false && !(options.busyAfterApply && postApply) }]);
+      }),
       operation: { findMany: vi.fn().mockResolvedValue(options.queued ? [{ id: "queued-runtime" }] : []), findFirst: vi.fn().mockResolvedValueOnce(operation).mockResolvedValue(options.leaseLost ? null : operation), update: updateOperation },
       appGroupDeployment: {
         findFirst: vi.fn((args: { where?: { id?: unknown } }) => Promise.resolve(
@@ -560,6 +562,42 @@ describe("#539 orphan rollback reconciliation", () => {
     expect(f.updateDeployment).not.toHaveBeenCalled();
     expect(f.updateOperation).not.toHaveBeenCalled();
     expect(f.audit).not.toHaveBeenCalled();
+    expect(f.apply).not.toHaveBeenCalled();
+  });
+
+  it("reconciles a pre-apply GeneratingStack failure with mutable historical tags using the live immutable runtime digest", async () => {
+    const f = fixture({
+      historicalImage: "registry.example.test/api:stable",
+      observedImage: "registry.example.test/api:stable@sha256:" + "b".repeat(64),
+      sourcePhase: "GeneratingStack",
+    });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).resolves.toMatchObject({ status: "RolledBack" });
+    expect(f.apply).not.toHaveBeenCalled();
+    expect(f.updateOperation).toHaveBeenCalledOnce();
+    expect(f.inspectStackServices).toHaveBeenCalledWith("rp_app_group_1", expect.objectContaining({ requireImmutableImage: true }));
+  });
+
+  it("refuses pre-apply mutable-tag reconciliation when ApplyingStack was already entered", async () => {
+    const f = fixture({
+      historicalImage: "registry.example.test/api:stable",
+      observedImage: "registry.example.test/api:stable@sha256:" + "b".repeat(64),
+      sourcePhase: "GeneratingStack",
+      appliedEvent: true,
+    });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toThrow("RollbackReservationBoundaryUnverified");
+    expect(f.apply).not.toHaveBeenCalled();
+    expect(f.updateOperation).not.toHaveBeenCalled();
+    expect(f.updateDeployment).not.toHaveBeenCalled();
+  });
+
+  it("keeps rejecting unpinned restoration even from a pre-apply failure", async () => {
+    const f = fixture({
+      historicalImage: "registry.example.test/api:stable",
+      observedImage: "registry.example.test/api:stable@sha256:" + "b".repeat(64),
+      sourcePhase: "GeneratingStack",
+      restore: true,
+    });
+    await expect(f.recovery.reconcileOrphanedRollback(f.operation, 60)).rejects.toThrow("RollbackHistoricalImageDigestUnverified");
     expect(f.apply).not.toHaveBeenCalled();
   });
 

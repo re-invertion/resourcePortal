@@ -99,8 +99,21 @@ export class DeploymentRecoveryService {
             !marker.targetId || !Number.isSafeInteger(marker.targetVersion))) return reject("RollbackReconciliationIdentityUnverified");
     const restoration = marker.protocol === "restore-v2";
     const restoreIntent = restoration && marker.restoreHistoricalRuntimeIntent === true;
+    const preApplySource = marker.sourceStatus === "Deploying" &&
+      ["Validating", "PreparingArtifacts", "GeneratingStack"].includes(marker.sourcePhase ?? "");
+    const unpinnedPreApplyRuntime = preApplySource && !restoration && marker.mode !== "runtime-absent";
     if (marker.restoreHistoricalRuntimeIntent === true && !restoration)
       return reject("RollbackReconciliationIdentityUnverified");
+    const assertPreApplyBoundary = async (tx: Prisma.TransactionClient) => {
+      if (!preApplySource) return;
+      const [applied] = await tx.$queryRaw<Array<{ applied?: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1 FROM "DeploymentEvent"
+          WHERE "deploymentId" = ${id}::uuid AND phase = 'ApplyingStack'
+        ) AS "applied"
+      `;
+      if (applied?.applied) return reject("RollbackReservationBoundaryUnverified");
+    };
     let mutationArmed = false;
     const mutationBoundary = { operationId: id, event: "OrphanRestorationMutationBoundary",
       details: { path: ["key"], equals: marker.key } } satisfies Prisma.OperationEventWhereInput;
@@ -201,6 +214,7 @@ export class DeploymentRecoveryService {
             latest?.id !== id || conflicting || current.stackConfig !== deployment.stackConfig ||
             current.correlationId !== deployment.correlationId)
           return reject("RollbackReservationBoundaryUnverified");
+        await assertPreApplyBoundary(tx);
         if (target) {
           const persisted = await tx.appGroupDeployment.findUnique({ where: { id: target.id } });
           if (persisted?.status !== "Succeeded" || persisted.version !== marker.targetVersion ||
@@ -401,9 +415,21 @@ export class DeploymentRecoveryService {
       const expected = validateSnapshot(targetSnapshot);
       validateSnapshot(failedSnapshot, new Set());
       // The persisted successful snapshot is the authority for historical
-      // image identity, never the currently observed mutable tag.
-      if (expected.some(service => !/^[^@]+@sha256:[a-f0-9]{64}$/.test(service.image)))
-        return reject("RollbackHistoricalImageDigestUnverified");
+      // image identity, never the currently observed mutable tag. Pre-apply
+      // failures may still prove the unchanged runtime by its live immutable
+      // digest only when the deployment never entered stack application.
+      if (expected.some(service => !/^[^@]+@sha256:[a-f0-9]{64}$/.test(service.image))) {
+        if (!unpinnedPreApplyRuntime)
+          return reject("RollbackHistoricalImageDigestUnverified");
+        await this.prisma.$transaction(tx => assertPreApplyBoundary(tx));
+      }
+      const imageMatches = (expectedImage: string, actualImage: string) => {
+        if (expectedImage === actualImage) return true;
+        if (!unpinnedPreApplyRuntime || !/^[^@]+$/.test(expectedImage)) return false;
+        const prefix = expectedImage + "@sha256:";
+        return actualImage.startsWith(prefix) &&
+          /^[a-f0-9]{64}$/.test(actualImage.slice(prefix.length));
+      };
       if (restoration) {
         await assertRestoreAuthority(target);
         if (!target.renderedStack || !target.renderedStackSha256 ||
@@ -445,9 +471,9 @@ export class DeploymentRecoveryService {
           const actual = observed.find(row => row.name === service.name);
           if (!actual || actual.runningReplicas !== service.desiredReplicas ||
               actual.desiredReplicas !== service.desiredReplicas ||
-              actual.image !== service.image)
+              !imageMatches(service.image, actual.image))
             return reject("RollbackRuntimeImageOrReplicasMismatch");
-          return service;
+          return { ...service, image: actual.image };
         });
       };
       return await this.prisma.$transaction(async tx => {
@@ -503,6 +529,7 @@ export class DeploymentRecoveryService {
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended('resourceportal:capacity:swarm', 0)) IS NULL`;
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(2026, 10427) IS NULL`;
         const { live, now: lockedAt } = await lockOperation(tx);
+        await assertPreApplyBoundary(tx);
         const current = await tx.appGroupDeployment.findFirst({
           where: { id, appGroupId: deployment.appGroupId, status: "RollingBack", phase: "RollingBack",
             leaseOwner: owner, leaseExpiresAt: { gt: lockedAt }, rollbackTargetVersion: target.version },

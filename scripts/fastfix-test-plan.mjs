@@ -346,7 +346,7 @@ const classifiers = [
   // do not let Fast Fix skip the real operations and application suites.
   [/^packages\/resourceportal-api\/src\/app-groups\/(?:app-group-runtime-operations\.service|single-app-restart-dedup\.spec|stage15-runtime-capacity\.spec)\.ts$/, ["applications", "operations", "worker"]],
   [/^packages\/resourceportal-api\/src\/operations\/executors\/runtime-operation\.executor(?:\.spec)?\.ts$/, ["operations", "worker"]],
-  [/^packages\/resourceportal-api\/src\/operations\/(?:operations-worker\.service(?:\.spec)?|operations\.service)\.ts$/, ["operations", "worker"]],
+  [/^packages\/resourceportal-api\/src\/operations\/(?:operations-worker\.service(?:\.spec)?|operations\.service|operation-retry)\.ts$/, ["operations", "worker"]],
   // LAN Attachment retirements affect durable topology operations and the tenant
   // form/panel surface. Never leave these changes outside Fast Fix selection.
   [/^packages\/resourceportal-api\/src\/operations\/executors\/network-topology-operation\.executor(?:\.spec)?\.ts$/, ["networking", "operations", "platform-release"]],
