@@ -210,7 +210,8 @@ export class AppConsumersService {
     issuer: string, externalSubject: string, clientId: string,
   ): Promise<boolean> {
     if (!issuer.startsWith("https://") || !clientId ||
-        !/^\d{1,64}$/.test(externalSubject)) return false;
+        (!/^\d{1,64}$/.test(externalSubject) &&
+         !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(externalSubject))) return false;
     const serviceIdentity = await this.prisma.serviceIdentity.findUnique({
       where: { clientId },
       select: {

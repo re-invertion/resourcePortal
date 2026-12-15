@@ -325,6 +325,19 @@ describe("#430 unified membership / exact OAuth client authorization", () => {
     expect(await f.svc.mayIssueClientToken(issuer, "123456", "foreign-client")).toBe(false);
   });
 
+  it("matches the UUID assigned by RP to the exact machine user", async () => {
+    const f = fixture();
+    const id = "316b7fa5-0535-4adb-9e93-963a91b1010c";
+    const active = { status: "Active", zitadelUserId: id, tenantId, tenant: { status: "Active" } };
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce(active);
+    expect(await f.svc.mayIssueServiceIdentityToken(issuer, id, `rp-si-${id}`)).toBe(true);
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce({ ...active, zitadelUserId: "900001" });
+    expect(await f.svc.mayIssueServiceIdentityToken(issuer, id, `rp-si-${id}`)).toBe(false);
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "316b7fa5-0535-1adb-9e93-963a91b1010c", `rp-si-${id}`,
+    )).toBe(false);
+  });
+
   it("authorizes only an active exact-bound ServiceIdentity machine client", async () => {
     const f = fixture();
     const active = {
