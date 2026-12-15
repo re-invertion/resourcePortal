@@ -50,6 +50,7 @@ function fixture() {
       findUnique: vi.fn().mockResolvedValue(app),
     },
     mcpOAuthUpstreamClient: { findUnique: vi.fn().mockResolvedValue(null) },
+    serviceIdentity: { findUnique: vi.fn().mockResolvedValue(null) },
     userIdentity: { findUnique: vi.fn().mockResolvedValue(identity) },
     $transaction: vi.fn(async (callback: (tx: typeof tx) => Promise<unknown>) => callback(tx)),
   };
@@ -322,5 +323,49 @@ describe("#430 unified membership / exact OAuth client authorization", () => {
       tenant: { status: "Active", tenantOidcProvider: provider } });
     f.prisma.tenantMembership.findUnique.mockResolvedValueOnce(null);
     expect(await f.svc.mayIssueClientToken(issuer, "123456", "foreign-client")).toBe(false);
+  });
+
+  it("authorizes only an active exact-bound ServiceIdentity machine client", async () => {
+    const f = fixture();
+    const active = {
+      status: "Active", zitadelUserId: "900001", tenantId,
+      tenant: { status: "Active" },
+    };
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce(active);
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "900001", "atlas-entitlement-verifier",
+    )).toBe(true);
+    expect(f.prisma.serviceIdentity.findUnique).toHaveBeenCalledWith({
+      where: { clientId: "atlas-entitlement-verifier" },
+      select: {
+        status: true, zitadelUserId: true, tenantId: true,
+        tenant: { select: { status: true } },
+      },
+    });
+
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce({ ...active, status: "Suspended" });
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "900001", "atlas-entitlement-verifier",
+    )).toBe(false);
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce({ ...active, zitadelUserId: "900002" });
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "900001", "atlas-entitlement-verifier",
+    )).toBe(false);
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce({
+      ...active, tenant: { status: "Suspended" },
+    });
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "900001", "atlas-entitlement-verifier",
+    )).toBe(false);
+    f.prisma.serviceIdentity.findUnique.mockResolvedValueOnce(null);
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "900001", "unknown-service-client",
+    )).toBe(false);
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      "http://bad", "900001", "atlas-entitlement-verifier",
+    )).toBe(false);
+    expect(await f.svc.mayIssueServiceIdentityToken(
+      issuer, "not-numeric", "atlas-entitlement-verifier",
+    )).toBe(false);
   });
 });

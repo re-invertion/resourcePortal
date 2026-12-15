@@ -202,6 +202,28 @@ export class AppConsumersService {
   }
 
   /**
+   * Tenant/platform machine identities obtain tokens through their own
+   * ZITADEL machine client. Bind the physical client to the exact ZITADEL
+   * machine user and require the owning tenant to remain active.
+   */
+  async mayIssueServiceIdentityToken(
+    issuer: string, externalSubject: string, clientId: string,
+  ): Promise<boolean> {
+    if (!issuer.startsWith("https://") || !clientId ||
+        !/^\d{1,64}$/.test(externalSubject)) return false;
+    const serviceIdentity = await this.prisma.serviceIdentity.findUnique({
+      where: { clientId },
+      select: {
+        status: true, zitadelUserId: true, tenantId: true,
+        tenant: { select: { status: true } },
+      },
+    });
+    if (!serviceIdentity || serviceIdentity.status !== "Active" ||
+        serviceIdentity.zitadelUserId !== externalSubject) return false;
+    return serviceIdentity.tenantId === null || serviceIdentity.tenant?.status === "Active";
+  }
+
+  /**
    * Only registered tenant OAuth applications are covered by this entitlement.
    * An unknown client, platform OAuth app or MCP DCR is not a fallback from the
    * issuer-global pre-token hook; onboard it via a separately certified policy.
