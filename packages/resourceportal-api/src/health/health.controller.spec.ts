@@ -46,6 +46,28 @@ describe("HealthController", () => {
     expect(queryRaw).not.toHaveBeenCalled();
   });
 
+  it("exposes sanitized MCP identity registration counts for diagnostics (#585)", async () => {
+    const prisma = { $queryRaw: vi.fn() } as unknown as PrismaService;
+    const diagnostics = vi.fn().mockResolvedValue({
+      pending: 1, uncertain: 2, uncertainWithObservedClient: 1,
+      uncertainWithoutClient: 1, bound: 4,
+    });
+    const controller = new HealthController(prisma, undefined, undefined, undefined,
+      undefined, { registrationDiagnostics: diagnostics } as never);
+    await expect(controller.getMcpIdentityRegistrationHealth()).resolves.toEqual({
+      status: "degraded", service: "resource-portal-mcp-identity-registration",
+      pending: 1, uncertain: 2, uncertainWithObservedClient: 1,
+      uncertainWithoutClient: 1, bound: 4,
+    });
+    diagnostics.mockResolvedValueOnce({
+      pending: 0, uncertain: 0, uncertainWithObservedClient: 0,
+      uncertainWithoutClient: 0, bound: 4,
+    });
+    await expect(controller.getMcpIdentityRegistrationHealth()).resolves.toMatchObject({ status: "ok" });
+    await expect(new HealthController(prisma).getMcpIdentityRegistrationHealth())
+      .rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
   it("checks postgres readiness", async () => {
     const queryRaw = vi.fn().mockResolvedValue([{ "?column?": 1 }]);
     const prisma = {

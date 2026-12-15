@@ -214,11 +214,15 @@ async function proveIdentityRegistrationReservation() {
     };
     first = makeService(prisma).start(input(A), origin);
     await Promise.race([started, first.then(() => { throw new Error("reservation did not hold provider request"); })]);
-    await assert.rejects(() => makeService(replica).start(input(A), origin),
-      hasCode("MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED"));
+    // #585: a concurrent /authorize on another replica waits cooperatively
+    // (bounded) for the in-flight winner instead of failing with an ambiguous
+    // 503. While it waits it must never dispatch a second provider POST.
+    const concurrent = makeService(replica).start(input(A), origin);
+    await new Promise(resolve => setTimeout(resolve, 500));
     assert.equal(dispatched, 1);
     release();
     await first;
+    await concurrent;
     await makeService(replica).start(input(A), origin);
     assert.equal(dispatched, 1);
     assert.equal((await replica.mcpOAuthUpstreamClient.findUnique({ where: { tenantId: A } })).clientId, "532000001");
@@ -268,7 +272,7 @@ async function proveIdentityRegistrationReservation() {
       assert.equal(await restarted.mcpOAuthGrant.count(), grantBefore);
       console.log("PASS isolated PostgreSQL operator reconciliation CAS: synthetic provider absence, stale evidence rejection, one controlled retry and unrelated binding preservation");
     } finally { await restarted.$disconnect(); }
-    console.log("PASS real PostgreSQL durable per-tenant identity DCR reservation: replica race, restart, uncertain outcome, no additional provider POST, no grant mutation");
+    console.log("PASS real PostgreSQL durable per-tenant identity DCR reservation: replica race converges on one provider POST, restart, uncertain outcome, no additional provider POST, no grant mutation");
   } finally {
     release();
     if (first) await first.catch(() => undefined);
