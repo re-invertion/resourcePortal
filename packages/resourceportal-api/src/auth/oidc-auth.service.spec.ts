@@ -1100,3 +1100,80 @@ describe("#442 signed isolated MCP-only identity proof without Web grant", () =>
       client, nonce)).rejects.toThrow("not an active linked account");
   });
 });
+
+describe("#576 tenant identity assertion verification", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function prepareAssertion(options: {
+    tokenIssuer?: string;
+    expiration?: string | number | undefined;
+    jwksStatus?: number;
+  } = {}) {
+    const issuer = "https://issuer.example.com";
+    const { privateKey, publicKey } = await generateKeyPair("RS256");
+    const publicJwk = await exportJWK(publicKey);
+    publicJwk.kid = "assertion-key";
+    publicJwk.alg = "RS256";
+    publicJwk.use = "sig";
+    const jwt = new SignJWT({ client_id: "client-ha", azp: "client-ha" })
+      .setProtectedHeader({ alg: "RS256", kid: "assertion-key" })
+      .setIssuer(options.tokenIssuer ?? issuer)
+      .setAudience(["client-ha"])
+      .setSubject("1002");
+    if (options.expiration !== undefined) jwt.setExpirationTime(options.expiration);
+    const token = await jwt.sign(privateKey);
+    const jwksUri = `${issuer}/oauth/v2/keys`;
+    vi.stubGlobal("fetch", vi.fn((input: string | URL | Request) => {
+      const url = requestUrl(input);
+      if (url === `${issuer}/.well-known/openid-configuration`) {
+        return Promise.resolve(new Response(JSON.stringify({
+          issuer, authorization_endpoint: `${issuer}/authorize`,
+          token_endpoint: `${issuer}/token`, jwks_uri: jwksUri,
+        }), { status: 200, headers: { "content-type": "application/json" } }));
+      }
+      if (url === jwksUri) {
+        return Promise.resolve(options.jwksStatus === 503
+          ? new Response("unavailable", { status: 503 })
+          : new Response(JSON.stringify({ keys: [publicJwk] }), {
+            status: 200, headers: { "content-type": "application/json" },
+          }));
+      }
+      return Promise.resolve(new Response("not found", { status: 404 }));
+    }));
+    const service = new OidcAuthService(
+      createConfig({ OIDC_ISSUER_URL: issuer }),
+      {} as PrismaService,
+    );
+    return { service, token };
+  }
+
+  it("accepts a correctly signed, unexpired assertion from the configured issuer", async () => {
+    const { service, token } = await prepareAssertion({ expiration: "5m" });
+    await expect(service.verifyTenantIdentityAssertion(token))
+      .resolves.toMatchObject({ sub: "1002", client_id: "client-ha" });
+  });
+
+  it("rejects expired, wrong-issuer and non-expiring assertions", async () => {
+    const expired = await prepareAssertion({ expiration: Math.floor(Date.now() / 1000) - 60 });
+    await expect(expired.service.verifyTenantIdentityAssertion(expired.token))
+      .rejects.toMatchObject({ status: 401 });
+    const wrongIssuer = await prepareAssertion({ tokenIssuer: "https://evil.example.com", expiration: "5m" });
+    await expect(wrongIssuer.service.verifyTenantIdentityAssertion(wrongIssuer.token))
+      .rejects.toMatchObject({ status: 401 });
+    const withoutExpiry = await prepareAssertion({ expiration: undefined });
+    await expect(withoutExpiry.service.verifyTenantIdentityAssertion(withoutExpiry.token))
+      .rejects.toMatchObject({ status: 401 });
+  });
+
+  it("classifies JWKS outage as 503 and invalid signature as 401", async () => {
+    const outage = await prepareAssertion({ jwksStatus: 503, expiration: "5m" });
+    await expect(outage.service.verifyTenantIdentityAssertion(outage.token))
+      .rejects.toMatchObject({ status: 503 });
+    const first = await prepareAssertion({ expiration: "5m" });
+    const wrongKey = await prepareAssertion({ expiration: "5m" });
+    await expect(wrongKey.service.verifyTenantIdentityAssertion(first.token))
+      .rejects.toMatchObject({ status: 401 });
+  });
+});

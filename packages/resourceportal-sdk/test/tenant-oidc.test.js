@@ -34,6 +34,21 @@ test("tenant OIDC SDK only sends tenant-scoped requests to the corresponding end
     ["/api/tenants/tenant%201/oidc-provider", "DELETE"],
   ]);
 });
+test("app entitlement verification sends only tenant-scoped client and assertion", async () => {
+  const { client, requests } = mockClient();
+  await client.appEntitlements.verify("tenant 1", {
+    clientId: "client-atlas",
+    assertion: "signed-user-assertion",
+  });
+  assert.equal(new URL(requests[0].url).pathname,
+    "/api/tenants/tenant%201/app-entitlements/verify");
+  assert.equal(requests[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(requests[0].init.body), {
+    clientId: "client-atlas",
+    assertion: "signed-user-assertion",
+  });
+});
+
 test("retirement preflight in SDK is read-only", async () => {
   const { client, requests } = mockClient();
   await client.nativeLoginMigration.preflight();

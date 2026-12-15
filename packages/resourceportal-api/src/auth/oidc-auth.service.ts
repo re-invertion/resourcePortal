@@ -624,6 +624,39 @@ export class OidcAuthService {
     return this.jwks;
   }
 
+  /**
+   * Verifies a tenant application's user assertion (access or ID token) from
+   * the configured RP OIDC issuer. Signature, issuer and expiry are verified
+   * here; audience/client binding is enforced by the app-entitlement caller
+   * against a registered tenant application. Never returns decoded claims
+   * without a verified signature.
+   */
+  async verifyTenantIdentityAssertion(token: string): Promise<JWTPayload> {
+    const { jwtVerify } = await import("jose");
+    const issuer = this.getIssuer();
+    const jwks = await this.getJwks();
+    let payload: JWTPayload;
+    try {
+      ({ payload } = await jwtVerify(token, jwks, {
+        issuer,
+        algorithms: [
+          "RS256", "RS384", "RS512",
+          "ES256", "ES384", "ES512",
+          "PS256", "PS384", "PS512",
+        ],
+      }));
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new UnauthorizedException("OIDC user assertion is invalid");
+    }
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) ||
+        payload.exp <= nowSeconds) {
+      throw new UnauthorizedException("OIDC user assertion is expired");
+    }
+    return payload;
+  }
+
   async getDiscovery(): Promise<OidcDiscovery> {
     if (this.discovery) return this.discovery;
     this.discoveryPromise ??= this.fetchDiscovery();

@@ -48,6 +48,10 @@ export type TenantNetwork = {
   lastError?: string | null;
 };
 
+export type AppEntitlementVerificationResult =
+  | { authorized: true; principal: { id: string } }
+  | { authorized: false };
+
 export type ResourcePortalGate = {
   id:string;tenantId:string;name:string;description?:string|null;status:string;
   configRevision:number;agentVersion?:string|null;serverListenPort?:number|null;
@@ -297,6 +301,22 @@ export class ResourcePortalClient {
       this.request<TenantOidcProvider>(`/tenants/${encode(tenantId)}/oidc-provider/disable`, { method: "POST" }),
     delete: (tenantId: string) =>
       this.request<{ deleted: boolean }>(`/tenants/${encode(tenantId)}/oidc-provider`, { method: "DELETE" }),
+  };
+
+  /**
+   * Runtime exact-client entitlement decision for multi-interface tenant
+   * applications. Call with a tenant Service Identity token and the user's
+   * assertion from a registered client of the same tenant.
+   */
+  readonly appEntitlements = {
+    verify: (
+      tenantId: string,
+      body: { clientId: string; assertion: string },
+    ) =>
+      this.request<AppEntitlementVerificationResult>(
+        `/tenants/${encode(tenantId)}/app-entitlements/verify`,
+        { method: "POST", body },
+      ),
   };
 
   /** @deprecated Incoming IdP federation for RP is retired in native-only mode. */

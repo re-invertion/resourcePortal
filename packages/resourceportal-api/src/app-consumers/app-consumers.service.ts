@@ -217,7 +217,22 @@ export class AppConsumersService {
   }
 
   async mayIssueClientToken(issuer: string, externalSubject: string, clientId: string): Promise<boolean> {
-    if (!issuer.startsWith("https://") || !/^\d{1,64}$/.test(externalSubject) || !clientId) return false;
+    return Boolean(await this.evaluateClientToken(issuer, externalSubject, clientId));
+  }
+
+  /**
+   * Canonical exact-client entitlement decision. Returns the stable RP
+   * principal only when the application, provider, tenant, verified native
+   * identity, active membership, SSO role and enabled app grant all match.
+   * `expectedTenantId` confines the target client to one tenant.
+   */
+  async evaluateClientToken(
+    issuer: string,
+    externalSubject: string,
+    clientId: string,
+    expectedTenantId?: string,
+  ): Promise<{ userId: string } | null> {
+    if (!issuer.startsWith("https://") || !/^\d{1,64}$/.test(externalSubject) || !clientId) return null;
     const application = await this.prisma.oAuthApplication.findUnique({
       where: { clientId },
       select: {
@@ -229,13 +244,14 @@ export class AppConsumersService {
     });
     const tenantId = application?.tenantId;
     const provider = application?.tenant?.tenantOidcProvider;
-    if (!tenantId || !application?.zitadelProjectId || !provider?.enabled ||
+    if (!tenantId || (expectedTenantId && tenantId !== expectedTenantId) ||
+        !application?.zitadelProjectId || !provider?.enabled ||
         provider.issuer?.replace(/\/$/, "") !== issuer.replace(/\/$/, "") ||
         provider.zitadelProjectId !== application.zitadelProjectId ||
-        application.tenant?.status !== "Active") return false;
+        application.tenant?.status !== "Active") return null;
 
     const identity = await this.verifiedIdentity(issuer, externalSubject);
-    if (!identity) return false;
+    if (!identity) return null;
     const membership = await this.prisma.tenantMembership.findUnique({
       where: { userId_tenantId: { userId: identity.userId, tenantId } },
       include: {
@@ -247,11 +263,13 @@ export class AppConsumersService {
           select: { id: true } },
       },
     });
-    if (!membership || membership.status !== MembershipStatus.Active) return false;
+    if (!membership || membership.status !== MembershipStatus.Active) return null;
     const sso = membership.roles.some((row) => row.roleId === SSO_ROLE) ||
       membership.groupMemberships.some((row) =>
         row.group.roles.some((role) => role.roleId === SSO_ROLE));
-    return sso && membership.appGrants.length > 0;
+    return sso && membership.appGrants.length > 0
+      ? { userId: identity.userId }
+      : null;
   }
 
   /**

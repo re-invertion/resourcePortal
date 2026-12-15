@@ -7,6 +7,7 @@ import {
 } from "@nestjs/common";
 import { describe, expect, it } from "vitest";
 import { AppGroupsController } from "../app-groups/app-groups.controller";
+import { AppEntitlementVerificationController } from "../app-consumers/app-entitlement-verification.controller";
 import { AuditController } from "../audit/audit.controller";
 import { PlatformAuditController } from "../audit/platform-audit.controller";
 import { DomainsController } from "../domains/domains.controller";
@@ -49,6 +50,7 @@ import { AuthController } from "./auth.controller";
 import { PlatformAdminGuard } from "./platform-admin.guard";
 
 const controllers = [
+  AppEntitlementVerificationController,
   AppGroupsController,
   BugReportsController,
   PlatformBugReportsController,
