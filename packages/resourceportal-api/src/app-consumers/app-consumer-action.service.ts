@@ -59,7 +59,7 @@ export class AppConsumerActionService {
     }
     const subject = payload.user?.id;
     const clientId = payload.application?.client_id;
-    if (typeof subject !== "string" || !/^\d{1,64}$/.test(subject) ||
+    if (typeof subject !== "string" ||
       typeof clientId !== "string" || !clientId.trim()) {
       throw new ForbiddenException("ZITADEL Action user or client identity missing");
     }
@@ -67,6 +67,17 @@ export class AppConsumerActionService {
     const issuer = this.config.get<string>("OIDC_ISSUER_URL")?.replace(/\/$/, "");
     if (!issuer?.startsWith("https://")) {
       throw new ServiceUnavailableException("Issuer not configured");
+    }
+    // RP provisions machine users with a UUIDv4. Never route UUIDs to human grants.
+    if (!/^\d{1,64}$/.test(subject)) {
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(subject)) {
+        try {
+          if (await this.consumers.mayIssueServiceIdentityToken(issuer, subject, clientId)) return {};
+        } catch {
+          throw new ForbiddenException("OIDC client access denied");
+        }
+      }
+      throw new ForbiddenException("OIDC client access denied");
     }
     // A strictly separate confidential identity-only client may perform
     // first-time invitation verification. It requests no RP project audience

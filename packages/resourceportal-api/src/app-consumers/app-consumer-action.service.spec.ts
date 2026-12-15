@@ -196,6 +196,24 @@ describe("fail closed ZITADEL Actions V2 production entitlement target", () => {
     expect(f.mayIssueLegacyClientToken).not.toHaveBeenCalled();
   });
 
+  it("confines UUID subjects to the machine identity check", async () => {
+    const f = fixture();
+    const id = "316b7fa5-0535-4adb-9e93-963a91b1010c";
+    const machine = signed({
+      function: "function/preaccesstoken",
+      user: { id }, application: { client_id: `rp-si-${id}` },
+    });
+    f.mayIssueServiceIdentityToken.mockResolvedValueOnce(true);
+    expect(await f.svc.authorize(machine.raw, machine.header)).toEqual({});
+    expect(f.mayIssueServiceIdentityToken).toHaveBeenCalledWith(
+      "https://zitadel.example.test", id, `rp-si-${id}`,
+    );
+    f.mayIssueServiceIdentityToken.mockResolvedValueOnce(false);
+    await expect(f.svc.authorize(machine.raw, machine.header)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(f.mayIssueLegacyClientToken).not.toHaveBeenCalled();
+    expect(f.mayIssueNativeRpToken).not.toHaveBeenCalled();
+  });
+
   it("issues client_credentials tokens only for an active exact-bound ServiceIdentity", async () => {
     const f = fixture();
     const machine = signed({
