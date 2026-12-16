@@ -1,4 +1,4 @@
-import { Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { createHash, randomBytes } from "node:crypto";
 import { OidcAuthService } from "./oidc-auth.service";
@@ -9,6 +9,15 @@ import type { AuthenticatedUser } from "./types";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const codeToken = () => randomBytes(32).toString("base64url");
+const numericClientId = (value: unknown): value is string =>
+  typeof value === "string" && /^\d{1,64}$/.test(value);
+
+/** Bounded cooperative wait for an in-flight first registration made by a
+ * concurrent /authorize request for the same tenant. Late callers converge on
+ * the winner's binding instead of failing with an ambiguous 503, but never
+ * dispatch a second non-idempotent DCR POST. */
+const inFlightRegistrationWaitMs = 10_000;
+const inFlightRegistrationPollMs = 250;
 
 type LoginInput = {
   tenantId: string; clientId: string; resource: string; redirectUri: string;
@@ -108,11 +117,19 @@ export class McpUpstreamLoginService {
     if (claimed.count !== 1) {
       // A completed binding is authoritative; a pending/uncertain reservation
       // is never treated as proof and is not reset by a timer or request.
-      const bound = await this.prisma.mcpOAuthUpstreamClient.findUnique({ where: { tenantId } });
-      if (bound) return bound.clientId;
+      const existing = await this.convergeRegistration(tenantId);
+      if (existing) return existing;
+      const reservation = await this.prisma.mcpOAuthUpstreamRegistration.findUnique({
+        where: { tenantId },
+      });
+      const pending = reservation?.status === "Pending";
       throw new ServiceUnavailableException({
-        code: "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED",
-        message: "An identity registration is pending or uncertain; reconcile the exact upstream client before retrying",
+        code: pending
+          ? "MCP_IDENTITY_DCR_REGISTRATION_PENDING"
+          : "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED",
+        message: pending
+          ? "An identity registration is in progress; retry the authorization request shortly"
+          : "An identity registration is pending or uncertain; reconcile the exact upstream client before retrying",
       });
     }
     // A caller may have committed the binding after our initial read (e.g.
@@ -167,35 +184,39 @@ export class McpUpstreamLoginService {
       });
     }
     const clientId = raw.client_id;
-    if (typeof clientId !== "string" || !/^\d{1,64}$/.test(clientId) ||
+    if (!numericClientId(clientId) ||
         !Array.isArray(raw.redirect_uris) ||
         raw.redirect_uris.length !== 1 || raw.redirect_uris[0] !== callbackUri ||
         raw.token_endpoint_auth_method !== "none") {
+      // Retain the numeric id for diagnostics only. Its metadata failed
+      // validation, so it must never converge automatically or enter the
+      // issuer-global trusted allowlist without explicit operator verification.
       await this.markRegistrationUncertain(tenantId,
-        typeof clientId === "string" && /^\d{1,64}$/.test(clientId) ? clientId : undefined);
+        numericClientId(clientId) ? clientId : undefined, false);
       throw new ServiceUnavailableException({
         code: "MCP_IDENTITY_DCR_REGISTRATION_OUTCOME_UNCERTAIN",
         message: "ZITADEL MCP identity registration returned invalid accepted metadata; reconcile upstream clients before retrying",
-        ...(typeof clientId === "string" && /^\d{1,64}$/.test(clientId) ? { clientId } : {}),
+        ...(numericClientId(clientId) ? { clientId } : {}),
       });
     }
-    // Record the observed numeric client ID before attempting the binding;
-    // a failure or restart must leave enough non-secret data to reconcile.
-    await this.markRegistrationUncertain(tenantId, clientId);
+    // Record the validated observed numeric client ID before attempting the
+    // binding; a failure or restart must leave enough non-secret data to reconcile.
+    await this.markRegistrationUncertain(tenantId, clientId, true);
     try {
-      await this.prisma.$transaction(async tx => {
-        await tx.mcpOAuthUpstreamClient.create({ data: { tenantId, clientId } });
-        const updated = await tx.mcpOAuthUpstreamRegistration.updateMany({
-          where: { tenantId, status: { in: ["Pending", "Uncertain"] } },
-          data: { status: "Bound", observedClientId: clientId },
-        });
-        if (updated.count !== 1) throw new Error("Missing durable MCP identity registration reservation");
-      });
+      await this.bindRegistration(tenantId, clientId);
       return clientId;
     } catch {
-      // Binding and final state are atomic. An uncertain commit can be
-      // resolved by reading the existing binding on the next request.
-      // Never create another external client or expose the registration bearer.
+      // Binding and final state are atomic. A concurrent caller may have
+      // committed the binding first; accept the authoritative binding when it
+      // already permits this exact client. Never create another external
+      // client or expose the registration bearer.
+      const converged = await this.prisma.mcpOAuthUpstreamClient.findUnique({
+        where: { tenantId },
+      });
+      if (converged) {
+        await this.completeBoundRegistration(tenantId, converged.clientId);
+        return converged.clientId;
+      }
       throw new ServiceUnavailableException({
         code: "MCP_IDENTITY_DCR_PARTIAL_REGISTRATION",
         message: "ZITADEL MCP identity client was registered but its local binding was not confirmed; reconcile this client before retrying",
@@ -204,16 +225,169 @@ export class McpUpstreamLoginService {
     }
   }
 
-  private async markRegistrationUncertain(tenantId: string, clientId?: string) {
+  private async bindRegistration(tenantId: string, clientId: string) {
+    return this.prisma.$transaction(async tx => {
+      await tx.mcpOAuthUpstreamClient.create({ data: { tenantId, clientId } });
+      const updated = await tx.mcpOAuthUpstreamRegistration.updateMany({
+        where: { tenantId, status: { in: ["Pending", "Uncertain"] } },
+        data: { status: "Bound", observedClientId: clientId, observedClientValidated: true },
+      });
+      if (updated.count !== 1) throw new Error("Missing durable MCP identity registration reservation");
+    });
+  }
+
+  /** Deterministic convergence for an existing reservation. A binding is
+   * authoritative. A *validated* `observedClientId` (a numeric id parsed from
+   * an accepted ZITADEL 201 response whose complete metadata passed
+   * validation) is the exact upstream client; its local binding is completed
+   * atomically without any new provider POST. A Pending reservation is waited
+   * on (bounded) for the concurrent winner. Uncertain without validated
+   * evidence is never guessed. */
+  private async convergeRegistration(tenantId: string): Promise<string | null> {
+    const deadline = Date.now() + inFlightRegistrationWaitMs;
+    for (;;) {
+      const bound = await this.prisma.mcpOAuthUpstreamClient.findUnique({
+        where: { tenantId },
+      });
+      if (bound) {
+        if (bound.clientId !== undefined) {
+          await this.completeBoundRegistration(tenantId, bound.clientId);
+        }
+        return bound.clientId;
+      }
+      const reservation = await this.prisma.mcpOAuthUpstreamRegistration.findUnique({
+        where: { tenantId },
+      });
+      if (!reservation) return null;
+      if (reservation.status !== "Pending" && reservation.observedClientValidated &&
+          numericClientId(reservation.observedClientId)) {
+        try {
+          await this.bindRegistration(tenantId, reservation.observedClientId);
+          return reservation.observedClientId;
+        } catch {
+          const converged = await this.prisma.mcpOAuthUpstreamClient.findUnique({
+            where: { tenantId },
+          });
+          if (converged) return converged.clientId;
+          throw new ServiceUnavailableException({
+            code: "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED",
+            message: "An identity registration is pending or uncertain; reconcile the exact upstream client before retrying",
+          });
+        }
+      }
+      if (reservation.status !== "Pending" || Date.now() >= deadline) return null;
+      await new Promise(resolve => setTimeout(resolve, inFlightRegistrationPollMs));
+    }
+  }
+
+  private async completeBoundRegistration(tenantId: string, clientId: string) {
     try {
       await this.prisma.mcpOAuthUpstreamRegistration.updateMany({
         where: { tenantId, status: { in: ["Pending", "Uncertain"] } },
-        data: { status: "Uncertain", ...(clientId === undefined ? {} : { observedClientId: clientId }) },
+        data: { status: "Bound", observedClientId: clientId, observedClientValidated: true },
+      });
+    } catch {
+      // The authoritative McpOAuthUpstreamClient row already permits login.
+    }
+  }
+
+  private async markRegistrationUncertain(
+    tenantId: string, clientId?: string, validated = false,
+  ) {
+    try {
+      await this.prisma.mcpOAuthUpstreamRegistration.updateMany({
+        where: { tenantId, status: { in: ["Pending", "Uncertain"] } },
+        data: {
+          status: "Uncertain",
+          ...(clientId === undefined ? {} : { observedClientId: clientId, observedClientValidated: validated }),
+        },
       });
     } catch {
       // The initial committed Pending row is itself a permanent fail-closed
       // barrier. Do not mask the sanitized registration outcome with DB details.
     }
+  }
+
+  /** Aggregate sanitized counts for health/diagnostics. No tenant ids or
+   * client ids are exposed here before a client fails. */
+  async registrationDiagnostics() {
+    const rows = await this.prisma.mcpOAuthUpstreamRegistration.groupBy({
+      by: ["status"],
+      _count: { _all: true },
+    });
+    const pending = rows.find(row => row.status === "Pending")?._count._all ?? 0;
+    const uncertain = rows.find(row => row.status === "Uncertain")?._count._all ?? 0;
+    const uncertainWithClient = await this.prisma.mcpOAuthUpstreamRegistration.count({
+      where: { status: "Uncertain", observedClientId: { not: null } },
+    });
+    const uncertainWithValidatedClient = await this.prisma.mcpOAuthUpstreamRegistration.count({
+      where: {
+        status: "Uncertain", observedClientId: { not: null },
+        observedClientValidated: true,
+      },
+    });
+    const bound = await this.prisma.mcpOAuthUpstreamClient.count();
+    return {
+      pending,
+      uncertain,
+      uncertainWithObservedClient: uncertainWithClient,
+      uncertainWithValidatedClient,
+      uncertainWithoutClient: uncertain - uncertainWithClient,
+      bound,
+    };
+  }
+
+  /** Supported idempotent reconcile operation. Completes local convergence for
+   * a validated observed client without any upstream mutation; returns the
+   * distinct state of the exact pending/uncertain registration otherwise.
+   * An authorized operator who independently verified the exact upstream
+   * numeric client id in ZITADEL may pass it as `confirmedClientId`; that
+   * completes the local binding without any upstream POST or deletion. */
+  async reconcileRegistration(tenantId: string, confirmedClientId?: string) {
+    if (confirmedClientId !== undefined && !numericClientId(confirmedClientId)) {
+      throw new BadRequestException("A numeric upstream client id is required");
+    }
+    const existing = await this.prisma.mcpOAuthUpstreamClient.findUnique({
+      where: { tenantId },
+    });
+    if (existing) {
+      await this.completeBoundRegistration(tenantId, existing.clientId);
+      return { state: "Bound" as const, upstreamClientId: existing.clientId };
+    }
+    const reservation = await this.prisma.mcpOAuthUpstreamRegistration.findUnique({
+      where: { tenantId },
+    });
+    if (!reservation) return { state: "Missing" as const };
+    // A validated observed id from an accepted 201 takes precedence; an
+    // operator-confirmed id applies when the provider acceptance was ambiguous
+    // or the observed metadata failed validation. Neither is ever inferred
+    // from name alone.
+    const candidate = reservation.status !== "Pending" &&
+      reservation.observedClientValidated &&
+      numericClientId(reservation.observedClientId)
+      ? reservation.observedClientId
+      : confirmedClientId;
+    if (candidate !== undefined) {
+      try {
+        await this.bindRegistration(tenantId, candidate);
+        return { state: "Bound" as const, upstreamClientId: candidate };
+      } catch {
+        const converged = await this.prisma.mcpOAuthUpstreamClient.findUnique({
+          where: { tenantId },
+        });
+        if (converged) {
+          return { state: "Bound" as const, upstreamClientId: converged.clientId };
+        }
+      }
+    }
+    const current = await this.prisma.mcpOAuthUpstreamRegistration.findUnique({
+      where: { tenantId },
+    });
+    return {
+      state: current?.status === "Pending" ? "Pending" as const : "Uncertain" as const,
+      ...(numericClientId(current?.observedClientId)
+        ? { observedClientId: current.observedClientId } : {}),
+    };
   }
 
   async start(input: LoginInput, origin: string) {

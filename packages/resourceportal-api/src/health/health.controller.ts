@@ -6,6 +6,7 @@ import { WorkerRuntimeObservabilityService } from "../observability/worker-runti
 import { AllowDuringPlatformMaintenance } from "../platform-maintenance/allow-during-platform-maintenance.decorator";
 import { PrismaService } from "../prisma/prisma.service";
 import { TenantOidcAutoRolloutService } from "../tenant-oidc/tenant-oidc-auto-rollout.service";
+import { McpUpstreamLoginService } from "../auth/mcp-upstream-login.service";
 
 @Public()
 @AllowDuringPlatformMaintenance()
@@ -20,6 +21,7 @@ export class HealthController {
     @Optional()
     private readonly tenantOidcRollout?: TenantOidcAutoRolloutService,
     @Optional() private readonly oidcAuth?: OidcAuthService,
+    @Optional() private readonly mcpUpstreamLogin?: McpUpstreamLoginService,
   ) {}
 
   @Get()
@@ -103,6 +105,21 @@ export class HealthController {
       throw new ServiceUnavailableException({ status: readiness.status });
     }
     return { status: "ready", service: "resource-portal-tenant-oidc" };
+  }
+
+  // Aggregate, sanitized counts only. No tenant ids, client ids or secrets
+  // are returned before an authenticated operator inspects a specific client.
+  @Get("mcp-identity-registration")
+  async getMcpIdentityRegistrationHealth() {
+    if (!this.mcpUpstreamLogin) {
+      throw new ServiceUnavailableException("MCP identity registration diagnostics are unavailable");
+    }
+    const summary = await this.mcpUpstreamLogin.registrationDiagnostics();
+    return {
+      status: summary.pending === 0 && summary.uncertain === 0 ? "ok" : "degraded",
+      service: "resource-portal-mcp-identity-registration",
+      ...summary,
+    };
   }
 
   private releaseVersion() {

@@ -31,8 +31,36 @@ function fixture() {
     verifierCipher: string; expiresAt: Date;
   }>();
   let client: { tenantId: string; clientId: string } | null = null;
-  const reservations = new Map<string, { status: string; observedClientId?: string }>();
+  const reservations = new Map<string, { status: string; observedClientId?: string; observedClientValidated?: boolean }>();
   const registration = {
+    findUnique: vi.fn((args: { where: { tenantId: string } }) => {
+      const row = reservations.get(args.where.tenantId);
+      return Promise.resolve(row ? { tenantId: args.where.tenantId, ...row } : null);
+    }),
+    findMany: vi.fn((args: { where?: { status?: string; observedClientId?: unknown } } = {}) =>
+      Promise.resolve([...reservations.entries()]
+        .filter(([, row]) => args.where?.status ? row.status === args.where.status : true)
+        .filter(([, row]) => {
+          if (!args.where || !("observedClientId" in args.where)) return true;
+          return args.where.observedClientId !== null || row.observedClientId !== undefined;
+        })
+        .map(([tenantId, row]) => ({ tenantId, ...row })))),
+    count: vi.fn((args: { where?: { status?: string; observedClientId?: { not?: null };
+      observedClientValidated?: boolean } } = {}) =>
+      Promise.resolve([...reservations.values()]
+        .filter(row => args.where?.status ? row.status === args.where.status : true)
+        .filter(row => args.where?.observedClientId?.not === null ? row.observedClientId !== undefined : true)
+        .filter(row => args.where?.observedClientValidated === undefined
+          ? true : row.observedClientValidated === args.where.observedClientValidated)
+        .length)),
+    groupBy: vi.fn((args: { by: string[] }) => {
+      void args;
+      const groups = new Map<string, number>();
+      for (const row of reservations.values()) {
+        groups.set(row.status, (groups.get(row.status) ?? 0) + 1);
+      }
+      return [...groups.entries()].map(([status, count]) => ({ status, _count: { _all: count } }));
+    }),
     createMany: vi.fn((args: { data: { tenantId: string; status: string }; skipDuplicates: boolean }) => {
       expect(args.skipDuplicates).toBe(true);
       if (reservations.has(args.data.tenantId)) return Promise.resolve({ count: 0 });
@@ -40,11 +68,12 @@ function fixture() {
       return Promise.resolve({ count: 1 });
     }),
     updateMany: vi.fn((args: { where: { tenantId: string; status: { in: string[] } };
-      data: { status: string; observedClientId?: string } }) => {
+      data: { status: string; observedClientId?: string; observedClientValidated?: boolean } }) => {
       const reservation = reservations.get(args.where.tenantId);
       if (!reservation || !args.where.status.in.includes(reservation.status)) return Promise.resolve({ count: 0 });
       reservation.status = args.data.status;
       if (args.data.observedClientId !== undefined) reservation.observedClientId = args.data.observedClientId;
+      if (args.data.observedClientValidated !== undefined) reservation.observedClientValidated = args.data.observedClientValidated;
       return Promise.resolve({ count: 1 });
     }),
   };
@@ -66,6 +95,7 @@ function fixture() {
         client = args.data;
         return Promise.resolve(client);
       }),
+      count: vi.fn().mockImplementation(() => Promise.resolve(client ? 1 : 0)),
     },
     mcpOAuthUpstreamLogin: {
       create: vi.fn().mockImplementation((args: { data: typeof input & {
@@ -134,7 +164,8 @@ function fixture() {
     prisma as unknown as PrismaService, config as unknown as ConfigService,
     oidc as unknown as OidcAuthService, encryption as unknown as EncryptionService,
   );
-  return { svc, prisma, encryption, transport, logins, oidc, reservations, restart, config };
+  const setClient = (value: { tenantId: string; clientId: string } | null) => { client = value; };
+  return { svc, prisma, encryption, transport, logins, oidc, reservations, restart, config, setClient };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -151,7 +182,7 @@ describe("#442 MCP identity-only upstream OAuth PKCE, tenant scope and replay", 
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
     expect(url.searchParams.get("nonce")).toBe(flow.state);
     expect(f.prisma.mcpOAuthUpstreamClient.create).toHaveBeenCalledTimes(1);
-    expect(f.reservations.get(tenant)).toEqual({ status: "Bound", observedClientId: upstreamClientId });
+    expect(f.reservations.get(tenant)).toEqual({ status: "Bound", observedClientId: upstreamClientId, observedClientValidated: true });
     const login = [...f.logins.values()][0];
     expect(login.resource).toBe(input.resource);
     expect(login.tenantId).toBe(tenant);
@@ -245,11 +276,12 @@ describe("#442 MCP identity-only upstream OAuth PKCE, tenant scope and replay", 
       code: "MCP_IDENTITY_DCR_PARTIAL_REGISTRATION", clientId: upstreamClientId,
     });
     expect(JSON.stringify(response)).not.toContain("secret DB internals");
-    expect(f.reservations.get(tenant)).toEqual({ status: "Uncertain", observedClientId: upstreamClientId });
-    await expect(f.restart().start(input, origin)).rejects.toMatchObject({
-      response: { code: "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED" },
-    });
-    expect(f.prisma.mcpOAuthUpstreamLogin.create).not.toHaveBeenCalled();
+    expect(f.reservations.get(tenant)).toEqual({ status: "Uncertain", observedClientId: upstreamClientId, observedClientValidated: true });
+    // #585: a validated observed upstream client converges on the next request
+    // (local binding only), never re-submitting DCR and never exposing secrets.
+    await expect(f.restart().start(input, origin)).resolves.toHaveProperty("url");
+    expect(f.reservations.get(tenant)).toEqual({ status: "Bound", observedClientId: upstreamClientId, observedClientValidated: true });
+    expect(f.prisma.mcpOAuthUpstreamLogin.create).toHaveBeenCalledTimes(1);
     expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration"))
       .toHaveLength(1);
   });
@@ -271,11 +303,14 @@ describe("#442 MCP identity-only upstream OAuth PKCE, tenant scope and replay", 
     });
     const first = f.svc.start(input, origin);
     await started;
-    await expect(f.restart().start(input, origin)).rejects.toMatchObject({
-      response: { code: "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED" },
-    });
+    // #585 regression: a concurrent /authorize for the same tenant must not
+    // return an ambiguous 503 while the winner's DCR POST is still in flight;
+    // it cooperatively waits (bounded) and converges on the winner's binding.
+    const concurrent = f.restart().start(input, origin);
+    await new Promise(resolve => setTimeout(resolve, 400));
     release();
     await expect(first).resolves.toHaveProperty("url");
+    await expect(concurrent).resolves.toHaveProperty("url");
     await expect(f.restart().start(input, origin)).resolves.toHaveProperty("url");
     expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration")).toHaveLength(1);
     expect(f.prisma.mcpOAuthUpstreamClient.create).toHaveBeenCalledTimes(1);
@@ -319,6 +354,51 @@ describe("#442 MCP identity-only upstream OAuth PKCE, tenant scope and replay", 
     });
     expect(f.prisma.mcpOAuthUpstreamClient.create).not.toHaveBeenCalled();
     expect(f.prisma.mcpOAuthUpstreamLogin.create).not.toHaveBeenCalled();
+    // #585 review P1: a numeric id from invalid metadata is diagnostic only;
+    // it must not converge automatically or bypass operator verification.
+    expect(f.reservations.get(tenant)).toEqual({
+      status: "Uncertain", observedClientId: upstreamClientId,
+      observedClientValidated: false,
+    });
+    await expect(f.restart().start(input, origin)).rejects.toMatchObject({
+      response: { code: "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED" },
+    });
+    expect(f.prisma.mcpOAuthUpstreamClient.create).not.toHaveBeenCalled();
+    expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration"))
+      .toHaveLength(1);
+    await expect(f.svc.reconcileRegistration(tenant)).resolves.toEqual({
+      state: "Uncertain", observedClientId: upstreamClientId,
+    });
+    expect(f.prisma.mcpOAuthUpstreamClient.create).not.toHaveBeenCalled();
+    await expect(f.svc.reconcileRegistration(tenant, "340396026519785527")).resolves.toEqual({
+      state: "Bound", upstreamClientId: "340396026519785527",
+    });
+    expect(f.reservations.get(tenant)).toEqual({
+      status: "Bound", observedClientId: "340396026519785527",
+      observedClientValidated: true,
+    });
+  });
+
+  it("accepts an existing binding when a concurrent caller wins the bind race (#585 review P2)", async () => {
+    const f = fixture();
+    let winner: { tenantId: string; clientId: string } | null = null;
+    f.prisma.mcpOAuthUpstreamClient.findUnique.mockImplementation(
+      (args: { where: { tenantId?: string } }) =>
+        Promise.resolve(winner?.tenantId === args.where.tenantId ? winner : null));
+    f.prisma.mcpOAuthUpstreamClient.create.mockImplementationOnce(() => {
+      // The competing caller committed the binding after our reservation was
+      // marked Uncertain (validated evidence) and before this create ran.
+      winner = { tenantId: tenant, clientId: upstreamClientId };
+      return Promise.reject(new Error("Unique constraint failed on McpOAuthUpstreamClient"));
+    });
+    const flow = await f.svc.start(input, origin);
+    expect(new URL(flow.url).searchParams.get("client_id")).toBe(upstreamClientId);
+    expect(f.prisma.mcpOAuthUpstreamClient.create).toHaveBeenCalledTimes(1);
+    expect(f.reservations.get(tenant)).toEqual({
+      status: "Bound", observedClientId: upstreamClientId, observedClientValidated: true,
+    });
+    expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration"))
+      .toHaveLength(1);
   });
 
   it("classifies dropped identity DCR registration responses as uncertain without automatic retries", async () => {
@@ -338,6 +418,127 @@ describe("#442 MCP identity-only upstream OAuth PKCE, tenant scope and replay", 
       .toHaveLength(1);
     expect(f.prisma.mcpOAuthUpstreamClient.create).not.toHaveBeenCalled();
     expect(f.prisma.mcpOAuthUpstreamLogin.create).not.toHaveBeenCalled();
+  });
+
+  it("converges a concurrent /authorize onto the in-flight registration without a second DCR POST (#585)", async () => {
+    const f = fixture();
+    let release!: () => void;
+    let dispatched!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { dispatched = resolve; });
+    f.transport.mockImplementationOnce(async () => {
+      dispatched();
+      await gate;
+      return Response.json({
+        client_id: upstreamClientId,
+        redirect_uris: [`${origin}/api/mcp/oauth/upstream/callback`],
+        token_endpoint_auth_method: "none",
+      }, { status: 201 });
+    });
+    const first = f.svc.start(input, origin);
+    await started;
+    const second = f.restart().start({ ...input, clientId: "rpocli_other" }, origin);
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.url).toBeTruthy();
+    expect(b.url).toBeTruthy();
+    expect(new URL(b.url).searchParams.get("client_id")).toBe(upstreamClientId);
+    expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration")).toHaveLength(1);
+    expect(f.prisma.mcpOAuthUpstreamClient.create).toHaveBeenCalledTimes(1);
+    expect(f.reservations.get(tenant)).toEqual({ status: "Bound", observedClientId: upstreamClientId, observedClientValidated: true });
+  });
+
+  it("returns a distinct pending code (not reconciliation 503) while registration is in flight past the wait", async () => {
+    const f = fixture();
+    const origNow = Date.now;
+    let release!: () => void;
+    let dispatched!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { dispatched = resolve; });
+    f.transport.mockImplementationOnce(async () => {
+      dispatched();
+      await gate;
+      return Response.json({
+        client_id: upstreamClientId,
+        redirect_uris: [`${origin}/api/mcp/oauth/upstream/callback`],
+        token_endpoint_auth_method: "none",
+      }, { status: 201 });
+    });
+    const first = f.svc.start(input, origin);
+    await started;
+    // Simulate the bounded wait expiring without a real 10s delay.
+    let ticks = 0;
+    const fakeNow = () => origNow() + (ticks++ > 0 ? 60_000 : 0);
+    const spy = vi.spyOn(Date, "now").mockImplementation(fakeNow);
+    let response: unknown;
+    try {
+      await f.restart().start(input, origin);
+    } catch (error) {
+      response = error && typeof error === "object" && "getResponse" in error
+        ? (error as { getResponse: () => unknown }).getResponse() : error;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(response).toMatchObject({ code: "MCP_IDENTITY_DCR_REGISTRATION_PENDING" });
+    expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration")).toHaveLength(1);
+    release();
+    await expect(first).resolves.toHaveProperty("url");
+  });
+
+  it("still refuses to guess when an uncertain registration has no validated upstream client id", async () => {
+    const f = fixture();
+    f.reservations.set(tenant, { status: "Uncertain" });
+    await expect(f.restart().start(input, origin)).rejects.toMatchObject({
+      response: { code: "MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED" },
+    });
+    expect(f.transport.mock.calls.filter(([, stage]) => stage === "registration")).toHaveLength(0);
+    expect(f.prisma.mcpOAuthUpstreamClient.create).not.toHaveBeenCalled();
+  });
+
+  it("reconcileRegistration converges a validated observed client idempotently without upstream POSTs", async () => {
+    const f = fixture();
+    f.reservations.set(tenant, { status: "Uncertain", observedClientId: upstreamClientId, observedClientValidated: true });
+    await expect(f.svc.reconcileRegistration(tenant)).resolves.toEqual({
+      state: "Bound", upstreamClientId,
+    });
+    expect(f.reservations.get(tenant)).toEqual({ status: "Bound", observedClientId: upstreamClientId, observedClientValidated: true });
+    // Idempotent on repeat.
+    await expect(f.svc.reconcileRegistration(tenant)).resolves.toEqual({
+      state: "Bound", upstreamClientId,
+    });
+    expect(f.transport).not.toHaveBeenCalled();
+  });
+
+  it("reconcileRegistration completes an operator-confirmed exact client id without upstream POSTs", async () => {
+    const f = fixture();
+    f.reservations.set(tenant, { status: "Uncertain" });
+    await expect(f.svc.reconcileRegistration(tenant, "340396026519785526")).resolves.toEqual({
+      state: "Bound", upstreamClientId: "340396026519785526",
+    });
+    expect(f.reservations.get(tenant)).toEqual({ status: "Bound", observedClientId: "340396026519785526", observedClientValidated: true });
+    expect(f.transport).not.toHaveBeenCalled();
+  });
+
+  it("reconcileRegistration rejects a non-numeric operator client id and never guesses", async () => {
+    const f = fixture();
+    f.reservations.set(tenant, { status: "Uncertain" });
+    await expect(f.svc.reconcileRegistration(tenant, "not-numeric"))
+      .rejects.toMatchObject({ message: "A numeric upstream client id is required" });
+    await expect(f.svc.reconcileRegistration(tenant)).resolves.toEqual({ state: "Uncertain" });
+    expect(f.reservations.get(tenant)).toEqual({ status: "Uncertain" });
+    expect(f.transport).not.toHaveBeenCalled();
+  });
+
+  it("reconcileRegistration and diagnostics never invent upstream state", async () => {
+    const f = fixture();
+    await expect(f.svc.reconcileRegistration(otherTenant)).resolves.toEqual({ state: "Missing" });
+    f.reservations.set(otherTenant, { status: "Uncertain" });
+    await expect(f.svc.reconcileRegistration(otherTenant)).resolves.toEqual({ state: "Uncertain" });
+    f.reservations.set(tenant, { status: "Uncertain", observedClientId: upstreamClientId, observedClientValidated: true });
+    await expect(f.svc.registrationDiagnostics()).resolves.toEqual({
+      pending: 0, uncertain: 2, uncertainWithObservedClient: 1,
+      uncertainWithValidatedClient: 1, uncertainWithoutClient: 1, bound: 0,
+    });
   });
 
   it("exchanges once with exact persisted client and refuses replay with another tenant", async () => {

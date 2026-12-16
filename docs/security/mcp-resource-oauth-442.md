@@ -204,3 +204,42 @@ they do **not** automatically clean up an orphan, do not establish a live
 ZITADEL unknown-response reconciliation, and are not evidence of a real
 RP/ZITADEL eventstore/database release rollback. Both #442 and #213 retain
 those outstanding acceptance criteria.
+
+## MCP identity-only upstream DCR convergence (#585)
+
+DCR itself (`POST /api/mcp/oauth/register`) only registers the ResourcePortal
+OAuth client; the upstream ZITADEL identity client is created lazily by the
+first `/api/mcp/oauth/authorize`. Previously a durable per-tenant `Pending`
+reservation with no binding produced a permanent `503
+MCP_IDENTITY_DCR_RECONCILIATION_REQUIRED` on every subsequent `/authorize`,
+even after a transient upstream failure had cleared.
+
+Now:
+
+- A concurrent `/authorize` for the same tenant waits (bounded) for the
+  in-flight registration to converge instead of failing ambiguously, and
+  never issues a second upstream DCR POST.
+- When a numeric `observedClientId` was recorded from an accepted `201` whose
+  complete registration metadata (exact RP callback and `none` authentication
+  method) passed validation (`observedClientValidated = true`) and the local
+  binding failed, the next `/authorize` completes the local binding without
+  any upstream mutation once the conflicting state is gone.
+- A numeric id from a `201` with invalid metadata is retained only for
+  diagnostics (`observedClientValidated = false`). It never converges
+  automatically and never enters the trusted allowlist without explicit
+  operator verification (`upstreamClientId` on reconcile).
+- Registrations whose upstream acceptance is genuinely ambiguous (no validated
+  observed id) stay fail-closed `Uncertain`; no client is ever inferred or
+  retried automatically.
+- Diagnostics are exposed read-only on `GET /api/health/mcp-identity-registration`
+  (aggregate counts only, including `uncertainWithValidatedClient` and
+  `uncertainWithObservedClient`) and, for platform admins, on
+  `GET /api/platform/mcp-oauth/upstream-registrations` (sanitized states and
+  validated numeric ids) with `GET .../:targetTenantId` for one tenant.
+- Idempotent operator reconcile is `POST /api/platform/mcp-oauth/upstream-registrations/:targetTenantId/reconcile`
+  (platform admin only). It binds a validated `observedClientId` or a numeric
+  `upstreamClientId` that the operator independently verified in ZITADEL. A
+  concurrent caller that wins the local binding race is accepted instead of
+  returning a spurious partial-registration `503`. It
+  performs no upstream POST, DELETE, or name-based guess, and preserves every
+  #442/#213 constraint above.
