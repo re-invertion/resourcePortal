@@ -229,6 +229,7 @@ async function proveIdentityRegistrationReservation() {
     const bound = await replica.mcpOAuthUpstreamRegistration.findUnique({ where: { tenantId: A } });
     assert.equal(bound.status, "Bound");
     assert.equal(bound.observedClientId, "532000001");
+    assert.equal(bound.observedClientValidated, true);
     await assert.rejects(() => makeService(prisma).start(input(B), origin),
       hasCode("MCP_IDENTITY_DCR_REGISTRATION_OUTCOME_UNCERTAIN"));
     const restarted = new PrismaClient();
@@ -256,7 +257,9 @@ async function proveIdentityRegistrationReservation() {
         await tx.$queryRaw`SELECT "id" FROM "Tenant" WHERE "id" = ${B}::uuid FOR UPDATE`;
         assert.equal(await tx.mcpOAuthUpstreamClient.findUnique({ where: { tenantId: B } }), null);
         const exact = { tenantId: B, status: reservation.status,
-          observedClientId: reservation.observedClientId, updatedAt: reservation.updatedAt };
+          observedClientId: reservation.observedClientId,
+          observedClientValidated: reservation.observedClientValidated,
+          updatedAt: reservation.updatedAt };
         const stale = await tx.mcpOAuthUpstreamRegistration.deleteMany({
           where: { ...exact, updatedAt: new Date(reservation.updatedAt.getTime() - 1) },
         });

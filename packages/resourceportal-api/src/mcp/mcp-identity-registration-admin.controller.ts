@@ -33,7 +33,7 @@ export class McpIdentityRegistrationAdminController {
       this.prisma.mcpOAuthUpstreamRegistration.findMany({
         select: {
           tenantId: true, status: true, observedClientId: true,
-          createdAt: true, updatedAt: true,
+          observedClientValidated: true, createdAt: true, updatedAt: true,
         },
         orderBy: { createdAt: "asc" },
         take: 200,
@@ -45,6 +45,7 @@ export class McpIdentityRegistrationAdminController {
         tenantId: row.tenantId,
         state: this.describe(row.status),
         observedClientId: this.safeClientId(row.observedClientId),
+        observedClientValidated: row.status === "Bound" ? true : row.observedClientValidated,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       })),
@@ -83,6 +84,7 @@ export class McpIdentityRegistrationAdminController {
       state: bound ? "Bound" : this.describe(reservation!.status),
       upstreamClientId: bound?.clientId ?? undefined,
       observedClientId: this.safeClientId(reservation?.observedClientId),
+      observedClientValidated: bound ? true : reservation?.observedClientValidated ?? false,
     };
   }
 

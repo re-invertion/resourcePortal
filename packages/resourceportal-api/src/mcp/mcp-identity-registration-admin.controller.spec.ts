@@ -18,7 +18,7 @@ function fixture(overrides: {
   const upstream = {
     registrationDiagnostics: vi.fn().mockResolvedValue(overrides.diagnostics ?? {
       pending: 1, uncertain: 0, uncertainWithObservedClient: 0,
-      uncertainWithoutClient: 0, bound: 3,
+      uncertainWithValidatedClient: 0, uncertainWithoutClient: 0, bound: 3,
     }),
     reconcileRegistration: vi.fn().mockResolvedValue(overrides.reconcile ?? {
       state: "Bound", upstreamClientId: "340396026519785526",
@@ -44,9 +44,12 @@ describe("McpIdentityRegistrationAdminController (#585)", () => {
   it("exposes sanitized registration counts and states", async () => {
     const f = fixture({
       rows: [
-        { tenantId, status: "Pending", observedClientId: null, createdAt, updatedAt },
-        { tenantId, status: "Uncertain", observedClientId: "secret-not-numeric", createdAt, updatedAt },
-        { tenantId, status: "Bound", observedClientId: "340396026519785526", createdAt, updatedAt },
+        { tenantId, status: "Pending", observedClientId: null,
+          observedClientValidated: false, createdAt, updatedAt },
+        { tenantId, status: "Uncertain", observedClientId: "secret-not-numeric",
+          observedClientValidated: false, createdAt, updatedAt },
+        { tenantId, status: "Bound", observedClientId: "340396026519785526",
+          observedClientValidated: true, createdAt, updatedAt },
       ],
     });
     const result = await f.controller.diagnostics();
