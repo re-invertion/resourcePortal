@@ -104,6 +104,12 @@ export class RemoteLanLifecycleService {
     });
   }
 
+  /**
+   * Only the privileged Swarm global node agent may emit these Docker
+   * service logs; only the enrolled Gate bearer may populate observedL2.
+   * Both must match current DB revision and the current successful task
+   * cycle before any attachment becomes Active.
+   */
   async reconcileActivation(nodePolicyHealthy=true){
     if(this.config.get<string>("REMOTE_LAN_L2_ENABLED")!=="true")
       return {activated:0,revoked:0,degraded:0,disabled:true};
