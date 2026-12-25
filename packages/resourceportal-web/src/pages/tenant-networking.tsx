@@ -71,7 +71,7 @@ export function TenantNetworkingPage({tenantId, section = "networks"}:{tenantId:
 
   const polling = networks.some(network =>
     ["Pending", "Provisioning", "Revoking"].includes(network.status)) ||
-    gates.some(gate => ["Pending", "Provisioning", "Revoking"].includes(gate.status ?? ""));
+    gates.some(gate => ["PendingEnrollment", "Deleting"].includes(gate.status ?? ""));
   useConditionalPolling(polling, topology.reload);
 
   const visibleTopology = useMemo<Topology>(() => {
