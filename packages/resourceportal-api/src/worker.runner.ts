@@ -138,6 +138,9 @@ async function main() {
 
   const workerId = config.get<string>("WORKER_ID") ?? `worker-${process.pid}`;
   const pollIntervalMs = readInt(config, "WORKER_POLL_INTERVAL_MS", 5_000);
+  const criticalDelayWarnMs = readInt(
+    config, "WORKER_CRITICAL_DELAY_WARN_MS", 1_000, 100,
+  );
   const leaseSeconds = readInt(config, "WORKER_LEASE_SECONDS", 300, 15);
   const heartbeatIntervalMs = readInt(
     config,
