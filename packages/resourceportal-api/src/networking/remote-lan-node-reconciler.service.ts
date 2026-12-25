@@ -10,6 +10,38 @@ import { normalizeSwarmCapabilityAdd } from "./swarm-capabilities";
 import {verifiedManagedLan} from "./remote-lan-addressing";
 
 const POLICY_ENV = "RESOURCEPORTAL_REMOTE_LAN_NODES_B64";
+const NODE_WITHHELD_REASONS = {
+  gate: "Gate is not ready",
+  network: "Tenant Network is not ready",
+  app: "Application is not ready for Remote LAN",
+  authorization: "Remote LAN authorization is invalid",
+  observation: "Gate LAN observation is missing or stale",
+  staleContinuity: "Gate LAN observation is stale and no valid authorization grant remains",
+  subnet: "Managed Gate LAN subnet changed",
+  gateway: "Remote LAN gateway runtime is unavailable",
+} as const;
+const NODE_WITHHELD_REASON_SET = new Set<string>(Object.values(NODE_WITHHELD_REASONS));
+class NodePolicyWithheldError extends Error {
+  constructor(readonly reason: string) { super(reason); }
+}
+function canonicalNodeAttachment(item: NodeLanAttachment): NodeLanAttachment {
+  return {
+    attachmentId: item.attachmentId,
+    tenantId: item.tenantId,
+    singleAppId: item.singleAppId,
+    gateId: item.gateId,
+    networkName: item.networkName,
+    overlayCidr: item.overlayCidr,
+    lanCidr: item.lanCidr,
+    gatewayOverlayIp: item.gatewayOverlayIp,
+    macAddress: item.macAddress,
+    configurationRevision: item.configurationRevision,
+    uplinkMode: item.uplinkMode,
+    addressMode: item.addressMode,
+    staticAddress: item.staticAddress,
+    staticGateway: item.staticGateway,
+  };
+}
 
 /**
  * Node-local Ethernet connections require BOTH a valid tenant attachment
@@ -172,10 +204,36 @@ export class RemoteLanNodeReconcilerService {
       },
       orderBy: { createdAt: "asc" },
     }) : [];
-    // Managed LAN observation is a *fresh provisioning prerequisite*, not
-    // an instruction to destroy a previously installed v4 attachment during
-    // a short control-plane partition. Do not write any new service policy,
-    // renew authorization or admit a new app from a stale observation.
+    const stack = this.config.get<string>("RESOURCEPORTAL_CONTROL_PLANE_STACK_NAME",
+      "resourceportal-control-plane");
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(stack))
+      throw new Error("Invalid control-plane Swarm stack name");
+    const serviceName = stack + "_remote-lan-node";
+
+    let current: string[] = [];
+    const existing = new Map<string, NodeLanAttachment>();
+    if (featureOn) {
+      const decoded = JSON.parse(this.docker(["service", "inspect", serviceName,
+        "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
+      if (!Array.isArray(decoded) || !decoded.every(value => typeof value === "string"))
+        throw new Error("Invalid node LAN service environment");
+      current = decoded;
+      const encoded = current.find(value => value.startsWith(POLICY_ENV + "="));
+      if (encoded) {
+        if (encoded.length > 300_000)
+          throw new Error("Untrusted existing node LAN snapshot");
+        let snapshot: unknown;
+        try {
+          snapshot = JSON.parse(Buffer.from(encoded.slice(POLICY_ENV.length + 1),
+            "base64").toString("utf8")) as unknown;
+        } catch {
+          throw new Error("Untrusted existing node LAN snapshot");
+        }
+        for (const item of validateNodeLanSnapshot(snapshot))
+          existing.set(item.attachmentId, canonicalNodeAttachment(item));
+      }
+    }
+
     const managedObservationStale = (row: (typeof rows)[number]): boolean => {
       if (row.uplinkMode !== "ManagedSharedUplink") return false;
       try {
@@ -184,155 +242,153 @@ export class RemoteLanNodeReconcilerService {
         return observed.networkCidr !== row.lanCidr;
       } catch { return true; }
     };
-    const stale = rows.some(managedObservationStale);
-    if (stale && featureOn) {
-      const stack = this.config.get<string>("RESOURCEPORTAL_CONTROL_PLANE_STACK_NAME",
-        "resourceportal-control-plane");
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(stack))
-        throw new Error("Invalid control-plane Swarm stack");
-      const service = stack + "_remote-lan-node";
-      const env = JSON.parse(this.docker(["service", "inspect", service, "--format",
-        "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
-      if (!Array.isArray(env) || !env.every(item => typeof item === "string") ||
-          !env.includes("RP_REMOTE_LAN_NODE_ENABLED=true"))
-        throw new Error("Node LAN continuity has no active verified policy");
-      const encoded = env.find((item:string) => item.startsWith(POLICY_ENV + "="));
-      if (!encoded || encoded.length > 300_000)
-        throw new Error("Missing existing node LAN grant snapshot");
-      const snapshot = JSON.parse(Buffer.from(encoded.slice(POLICY_ENV.length + 1),
-        "base64").toString("utf8")) as unknown;
-      if (!snapshot || typeof snapshot !== "object" ||
-          (snapshot as {version?:unknown}).version !== 1 ||
-          !Array.isArray((snapshot as {attachments?:unknown}).attachments))
-        throw new Error("Untrusted existing node LAN snapshot");
-      const existing = validateNodeLanSnapshot(snapshot);
-      const now = Date.now();
-      const keyed = new Map(rows.map(row => [row.id, row]));
-      // A newly pending/provisioning row is NOT itself a reason to revoke
-      // an existing lease, but it must not be added to the old node policy.
-      if (existing.length > rows.length || existing.some(item => {
-          const row = keyed.get(item.attachmentId);
-          if (!row || !["Provisioning","Active"].includes(row.status) ||
-              row.gate.revokedAt ||
-              row.gate.status !== "Ready" || row.network.status !== "Ready" ||
-              row.gate.tenantId !== row.tenantId ||
-              row.network.tenantId !== row.tenantId ||
-              row.singleApp.appGroup.tenantId !== row.tenantId ||
-              row.singleApp.pendingDeletion || row.singleApp.desiredReplicas !== 1 ||
-              !["gate-l2-v3","gate-l2-v4"].includes(row.gate.agentVersion ?? "") ||
-              !row.gate.serverTunnelAddress || !row.gate.clientTunnelAddress)
-            return true;
-          // A managed Gate with CURRENT authenticated LAN evidence does not
-          // need to borrow another Gate's offline grant. This is essential in
-          // mixed v3/v4 installs: v3 never has a v4 offline lease.
-          // Dedicated handoffs instead need a fresh authenticated heartbeat.
-          const fresh = row.uplinkMode === "ManagedSharedUplink" ?
-            !managedObservationStale(row) :
-            !!row.gate.lastSeenAt && row.gate.lastSeenAt.getTime() <= now + 5_000 &&
-            now - row.gate.lastSeenAt.getTime() < 60_000;
-          // Only the Gate whose own observation is stale needs a v4
-          // offline authorization and an ALREADY Active attachment. Another
-          // healthy Gate may have an unchanged, previously installed
-          // Provisioning attachment (e.g. waiting for DHCP). Requiring
-          // Active globally would revoke the shared node service, including
-          // all otherwise authorized leased v4 attachments.
-          if (!fresh && (row.status !== "Active" ||
-            remoteLanAuthorizationExpiry({
-              ...row.gate, gateId:row.gate.id,
-            },{
-              attachmentId:row.id,tenantId:row.tenantId,gateId:row.gateId,
-              singleAppId:row.singleAppId,networkId:row.networkId,
-              macAddress:row.macAddress,configurationRevision:row.configurationRevision,
-            },now)===null)) return true;
-          return item.tenantId !== row.tenantId ||
-            item.gateId !== row.gateId || item.singleAppId !== row.singleAppId ||
-            item.configurationRevision !== row.configurationRevision ||
-            item.macAddress.toLowerCase() !== row.macAddress.toLowerCase() ||
-            item.networkName !== row.network.swarmNetworkName ||
-            item.overlayCidr !== row.network.overlayCidr ||
-            item.lanCidr !== row.lanCidr ||
-            item.addressMode !== row.addressMode ||
-            item.staticAddress !== row.staticAddress ||
-            item.staticGateway !== row.staticGateway;
-        }))
-        throw new Error("Stale Gate observation has no matching active authorization");
-      return { changed:false, attachments:existing.length,agentTasks:0,
-        disabled:false, degraded:true };
-    }
-    const gatewayIp = new Map<string, string>();
-    const records: NodeLanAttachment[] = [];
-
-    for(const row of rows) {
+    const writeLastError = async (row: (typeof rows)[number], reason: string | null) => {
+      const currentReason = row.lastError ?? null;
+      if (currentReason === reason) return;
+      if (reason === null && (currentReason === null || !NODE_WITHHELD_REASON_SET.has(currentReason)))
+        return;
+      await this.prisma.remoteLanAttachment.updateMany({
+        where: {
+          id: row.id, tenantId: row.tenantId,
+          ...(row.configurationRevision === undefined
+            ? {} : { configurationRevision: row.configurationRevision }),
+          status: { in: ["Provisioning", "Active"] },
+        },
+        data: { lastError: reason },
+      });
+    };
+    const preserveStale = (row: (typeof rows)[number], item: NodeLanAttachment, now: number) => {
+      if (row.status !== "Active" || row.gate.revokedAt) return false;
       if (row.gate.tenantId !== row.tenantId || row.network.tenantId !== row.tenantId ||
           row.singleApp.appGroup.tenantId !== row.tenantId ||
-          row.gate.revokedAt || row.gate.status !== "Ready" ||
-          row.network.status !== "Ready" || row.singleApp.pendingDeletion ||
-          row.singleApp.desiredReplicas !== 1 ||
-          !["gate-l2-v3","gate-l2-v4"].includes(row.gate.agentVersion ?? "") ||
+          row.singleApp.pendingDeletion || row.singleApp.desiredReplicas !== 1)
+        return false;
+      if (!["Ready", "Error"].includes(row.gate.status) || row.network.status !== "Ready")
+        return false;
+      if (!["gate-l2-v3", "gate-l2-v4"].includes(row.gate.agentVersion ?? "") ||
           !row.gate.serverTunnelAddress || !row.gate.clientTunnelAddress)
-        throw new Error("Remote LAN attachment lacks certified Gate, app or network authorization");
+        return false;
+      if (remoteLanAuthorizationExpiry({ ...row.gate, gateId: row.gate.id }, {
+        attachmentId: row.id, tenantId: row.tenantId, gateId: row.gateId,
+        singleAppId: row.singleAppId, networkId: row.networkId,
+        macAddress: row.macAddress, configurationRevision: row.configurationRevision,
+      }, now) === null) return false;
+      return item.tenantId === row.tenantId &&
+        item.gateId === row.gateId && item.singleAppId === row.singleAppId &&
+        item.configurationRevision === row.configurationRevision &&
+        item.macAddress.toLowerCase() === row.macAddress.toLowerCase() &&
+        item.networkName === row.network.swarmNetworkName &&
+        item.overlayCidr === row.network.overlayCidr &&
+        item.lanCidr === row.lanCidr &&
+        item.addressMode === row.addressMode &&
+        item.staticAddress === row.staticAddress &&
+        item.staticGateway === row.staticGateway &&
+        item.uplinkMode === row.uplinkMode;
+    };
+    const assertFreshRowAuthorized = (row: (typeof rows)[number]) => {
+      if (row.gate.tenantId !== row.tenantId || row.network.tenantId !== row.tenantId ||
+          row.singleApp.appGroup.tenantId !== row.tenantId ||
+          row.gate.revokedAt ||
+          ["Deleting", "Revoked"].includes(row.gate.status))
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.authorization);
+      if (row.gate.status !== "Ready")
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.gate);
+      if (row.network.status !== "Ready")
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.network);
+      if (row.singleApp.pendingDeletion || row.singleApp.desiredReplicas !== 1)
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.app);
+      if (!["gate-l2-v3", "gate-l2-v4"].includes(row.gate.agentVersion ?? "") ||
+          !row.gate.serverTunnelAddress || !row.gate.clientTunnelAddress)
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.authorization);
+    };
 
-      if(row.uplinkMode==="ManagedSharedUplink") {
-        const segment=verifiedManagedLan(row.gateId,row.lanInterface,
-          row.gate.observedLan,row.gate.observedLanAt);
-        if(segment.networkCidr!==row.lanCidr)
-          throw new Error("Managed Gate LAN subnet changed; revoking app grants");
+    const gatewayIp = new Map<string, string>();
+    const records: NodeLanAttachment[] = [];
+    const now = Date.now();
+    let staleSeen = false;
+    for (const row of rows) {
+      if (managedObservationStale(row)) {
+        staleSeen = true;
+        const item = existing.get(row.id);
+        if (item && preserveStale(row, item, now)) {
+          records.push(item);
+          await writeLastError(row, null);
+        } else {
+          await writeLastError(row, NODE_WITHHELD_REASONS.staleContinuity);
+        }
+        continue;
       }
-      const key = row.gateId + ":" + row.networkId;
-      if (!gatewayIp.has(key)) {
-        gatewayIp.set(key, await this.taskGatewayIp(row.gateId,
-          row.network.swarmNetworkName, row.network.overlayCidr));
+      try {
+        assertFreshRowAuthorized(row);
+        if (row.uplinkMode === "ManagedSharedUplink") {
+          let segment;
+          try {
+            segment = verifiedManagedLan(row.gateId, row.lanInterface,
+              row.gate.observedLan, row.gate.observedLanAt);
+          } catch {
+            throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.observation);
+          }
+          if (segment.networkCidr !== row.lanCidr)
+            throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.subnet);
+        }
+        const key = row.gateId + ":" + row.networkId;
+        if (!gatewayIp.has(key)) {
+          try {
+            gatewayIp.set(key, await this.taskGatewayIp(row.gateId,
+              row.network.swarmNetworkName, row.network.overlayCidr));
+          } catch {
+            throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.gateway);
+          }
+        }
+        records.push(canonicalNodeAttachment({
+          attachmentId: row.id,
+          tenantId: row.tenantId,
+          singleAppId: row.singleAppId,
+          gateId: row.gateId,
+          networkName: row.network.swarmNetworkName,
+          overlayCidr: row.network.overlayCidr,
+          lanCidr: row.lanCidr,
+          gatewayOverlayIp: gatewayIp.get(key)!,
+          macAddress: row.macAddress,
+          configurationRevision: row.configurationRevision,
+          uplinkMode: row.uplinkMode as "DedicatedUnnumbered"|"ManagedSharedUplink",
+          addressMode: row.addressMode as "DHCP"|"Static",
+          staticAddress: row.staticAddress, staticGateway: row.staticGateway,
+        }));
+        await writeLastError(row, null);
+      } catch (error) {
+        await writeLastError(row, error instanceof NodePolicyWithheldError
+          ? error.reason : NODE_WITHHELD_REASONS.authorization);
       }
-      records.push({
-        attachmentId: row.id,
-        tenantId: row.tenantId,
-        singleAppId: row.singleAppId,
-        gateId: row.gateId,
-        networkName: row.network.swarmNetworkName,
-        overlayCidr: row.network.overlayCidr,
-        lanCidr: row.lanCidr,
-        configurationRevision: row.configurationRevision,
-        uplinkMode: row.uplinkMode as "DedicatedUnnumbered"|"ManagedSharedUplink",
-        addressMode: row.addressMode as "DHCP"|"Static",
-        staticAddress: row.staticAddress,staticGateway: row.staticGateway,
-        gatewayOverlayIp: gatewayIp.get(key)!,
-        macAddress: row.macAddress,
-      });
     }
 
     const snapshot = { version: 1, attachments: records };
     validateNodeLanSnapshot(snapshot);
     const encoded = Buffer.from(JSON.stringify(snapshot), "utf8").toString("base64");
-    const stack = this.config.get<string>("RESOURCEPORTAL_CONTROL_PLANE_STACK_NAME",
-      "resourceportal-control-plane");
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(stack))
-      throw new Error("Invalid control-plane Swarm stack name");
-    const serviceName = stack + "_remote-lan-node";
 
-    // An older platform may lack the new service. When disabled and empty,
-    // there is nothing to revoke. When enabled, missing service blocks rollout.
-    let current: string[];
-    try {
-      const decoded = JSON.parse(this.docker(["service", "inspect", serviceName,
-        "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
-      if (!Array.isArray(decoded) || !decoded.every(v => typeof v === "string"))
-        throw new Error("Invalid node LAN service environment");
-      current = decoded;
-    } catch (error) {
-      // An older stack may genuinely lack the service. Docker outages or
-      // permission failures must NOT be misreported as safe revocation.
-      if (!featureOn && records.length === 0 &&
-          /(?:no such service|service .* not found)/i.test(String(error)))
-        return { changed: false, attachments: 0, agentTasks: 0, disabled: true };
-      throw error;
+    if (!featureOn) {
+      // An older platform may lack the new service. When disabled and empty,
+      // there is nothing to revoke. When enabled, missing service blocks rollout.
+      try {
+        const decoded = JSON.parse(this.docker(["service", "inspect", serviceName,
+          "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
+        if (!Array.isArray(decoded) || !decoded.every(v => typeof v === "string"))
+          throw new Error("Invalid node LAN service environment");
+        current = decoded;
+      } catch (error) {
+        // An older stack may genuinely lack the service. Docker outages or
+        // permission failures must NOT be misreported as safe revocation.
+        if (records.length === 0 &&
+            /(?:no such service|service .* not found)/i.test(String(error)))
+          return { changed: false, attachments: 0, agentTasks: 0, disabled: true };
+        throw error;
+      }
     }
-    if (featureOn && records.length) {
+    const shouldEnable = featureOn && records.length > 0;
+    if (shouldEnable) {
       this.ensureNodeCapabilities(serviceName);
       // Capability changes restart the Swarm service. ensureNodeCapabilities
       // first revokes any old grants, so the environment read above is stale.
-      // Re-read the actual service spec before deciding whether the desired
-      // policy must be re-published. Never infer successful rollout from an
-      // environment snapshot captured before emergency revocation.
       const refreshed = JSON.parse(this.docker(["service", "inspect", serviceName,
         "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
       if (!Array.isArray(refreshed) || !refreshed.every(v => typeof v === "string"))
@@ -342,22 +398,26 @@ export class RemoteLanNodeReconcilerService {
     const enableKey = "RP_REMOTE_LAN_NODE_ENABLED";
     const updates = [
       POLICY_ENV + "=" + encoded,
-      enableKey + "=" + (featureOn ? "true" : "false"),
+      enableKey + "=" + (shouldEnable ? "true" : "false"),
     ];
     const changed = updates.some(value => !current.includes(value));
-    if(changed) {
+    if (changed) {
       const removals = [POLICY_ENV, enableKey].filter(key =>
         current.some(value => value.startsWith(key + "=")));
-      this.docker(["service","update","--detach=false",
-        ...removals.flatMap(key => ["--env-rm",key]),
-        ...updates.flatMap(value => ["--env-add",value]),
+      this.docker(["service", "update", "--detach=false",
+        ...removals.flatMap(key => ["--env-rm", key]),
+        ...updates.flatMap(value => ["--env-add", value]),
         serviceName]);
     }
-    const states = this.docker(["service","ps","--filter","desired-state=running",
-      "--format","{{.CurrentState}}",serviceName]).split("\n").filter(Boolean);
-    if (featureOn && records.length > 0 &&
+    const states = this.docker(["service", "ps", "--filter", "desired-state=running",
+      "--format", "{{.CurrentState}}", serviceName]).split("\n").filter(Boolean);
+    if (shouldEnable &&
         (!states.length || !states.every(state => /^Running(?:\s|$)/.test(state))))
       throw new Error("Remote LAN node agent did not converge on Swarm nodes");
-    return { changed, attachments: records.length, agentTasks: states.length, disabled: !featureOn };
+    return {
+      changed, attachments: records.length, agentTasks: states.length,
+      disabled: !shouldEnable,
+      ...(featureOn && (records.length === 0 || staleSeen) ? { degraded: true } : {}),
+    };
   }
 }

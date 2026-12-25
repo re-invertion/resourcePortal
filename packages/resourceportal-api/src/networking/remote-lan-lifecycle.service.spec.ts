@@ -49,7 +49,7 @@ describe("Remote LAN Pending -> Provisioning handoff",()=>{
     expect(await service.reconcile()).toEqual({provisioned:0,waiting:0,disabled:true});
     expect(prisma.remoteLanAttachment.findMany).not.toHaveBeenCalled();
   });
-  it("waits without touching data for untrusted Gate, foreign tenant, or detached workload",async()=>{
+  it("waits without provisioning data and records a safe reason for untrusted Gate, foreign tenant, or detached workload",async()=>{
     for(const patch of [
       {gate:{...row.gate,agentVersion:"gate-shell-v3"}},
       {gate:{...row.gate,revokedAt:new Date()}},
@@ -61,13 +61,33 @@ describe("Remote LAN Pending -> Provisioning handoff",()=>{
     ]){
       const {prisma,service}=fixture("true",[{...row,...patch}]);
       expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
-      expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
+      const calls=prisma.remoteLanAttachment.updateMany.mock.calls;
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.[0]).toMatchObject({data:{lastError:expect.any(String)}});
+      expect(calls.some(call => (call[0] as {data:{status?:string}}).data.status==="Provisioning"))
+        .toBe(false);
     }
   });
   it("does not count a concurrent revoked/changed attachment as provisioned",async()=>{
     const {prisma,service}=fixture();
     prisma.remoteLanAttachment.updateMany.mockResolvedValue({count:0});
     expect(await service.reconcile()).toEqual({provisioned:0,waiting:0,disabled:false});
+  });
+  it("persists a stable safe reason when a Pending attachment is not provisionable",async()=>{
+    const pending={...row,lastError:null,gate:{...row.gate,status:"Error"}};
+    const {prisma,service}=fixture("true",[pending]);
+    expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
+    expect(prisma.remoteLanAttachment.updateMany).toHaveBeenCalledWith({
+      where:{id:row.id,tenantId,status:"Pending",lastError:null},
+      data:{lastError:"Gate is not ready"},
+    });
+  });
+  it("does not rewrite an unchanged Pending reason",async()=>{
+    const pending={...row,lastError:"Gate is not ready",
+      gate:{...row.gate,status:"Error"}};
+    const {prisma,service}=fixture("true",[pending]);
+    expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
+    expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
   });
   it("does not touch Revoking or Active: cleanup and lease proof are separate gates",async()=>{
     const {prisma,service}=fixture("true",[]);

@@ -41,30 +41,45 @@ export class RemoteLanLifecycleService {
     let provisioned = 0;
     let waiting = 0;
     for (const row of pending) {
-      let managedReady=true;
+      let managedReason: string | null = null;
       if(row.uplinkMode==="ManagedSharedUplink") {
         try {
           const observed=verifiedManagedLan(row.gateId,row.lanInterface,
             row.gate.observedLan,row.gate.observedLanAt);
-          managedReady=observed.networkCidr===row.lanCidr;
-        } catch { managedReady=false; }
+          if(observed.networkCidr!==row.lanCidr)
+            managedReason="Managed Gate LAN subnet changed";
+        } catch { managedReason="Gate LAN observation is missing or stale"; }
       }
-      const ready = managedReady &&
-        row.gate.tenantId === row.tenantId &&
-        row.network.tenantId === row.tenantId &&
-        row.singleApp.appGroup.tenantId === row.tenantId &&
-        row.gate.revokedAt === null &&
-        row.gate.status === "Ready" &&
-        ["gate-l2-v3","gate-l2-v4"].includes(row.gate.agentVersion ?? "") &&
-        row.network.status === "Ready" &&
-        row.singleApp.pendingDeletion === false &&
-        row.singleApp.desiredReplicas === 1 &&
-        row.singleApp.networkAttachments.some(link => link.networkId === row.networkId) &&
+      const reason = managedReason ??
+        (row.gate.tenantId !== row.tenantId ||
+         row.network.tenantId !== row.tenantId ||
+         row.singleApp.appGroup.tenantId !== row.tenantId
+          ? "Tenant authorization is invalid" :
+        row.gate.revokedAt !== null ? "Gate is revoked" :
+        row.gate.status !== "Ready" ? "Gate is not ready" :
+        !["gate-l2-v3","gate-l2-v4"].includes(row.gate.agentVersion ?? "")
+          ? "Gate is not certified for Remote LAN" :
+        row.network.status !== "Ready" ? "Tenant Network is not ready" :
+        row.singleApp.pendingDeletion || row.singleApp.desiredReplicas !== 1
+          ? "Application is not ready for Remote LAN" :
+        !row.singleApp.networkAttachments.some(link => link.networkId === row.networkId)
+          ? "Application is not attached to the Network" :
         // Dedicated unnumbered LAN handoffs have NO routable Gate-side
         // prefix to report. The Gate enforces the physical link boundary.
-        !!row.gate.serverTunnelAddress && !!row.gate.clientTunnelAddress;
-      if (!ready) {
+        !row.gate.serverTunnelAddress || !row.gate.clientTunnelAddress
+          ? "Gate LAN tunnel is not configured" : null);
+      if (reason) {
         waiting += 1;
+        if ((row.lastError ?? null) !== reason)
+          await this.prisma.remoteLanAttachment.updateMany({
+            where: {
+              id: row.id, tenantId: row.tenantId, status: "Pending",
+              lastError: row.lastError ?? null,
+              ...(row.configurationRevision === undefined
+                ? {} : { configurationRevision: row.configurationRevision }),
+            },
+            data: { lastError: reason },
+          });
         continue;
       }
       const claimed = await this.prisma.remoteLanAttachment.updateMany({

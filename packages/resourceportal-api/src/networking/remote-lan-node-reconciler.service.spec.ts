@@ -83,7 +83,10 @@ class Harness extends RemoteLanNodeReconcilerService {
   }
 }
 function fixture(flag="true", rows: unknown[]=[row]){
-  const prisma={remoteLanAttachment:{findMany:vi.fn().mockResolvedValue(rows)}};
+  const prisma={remoteLanAttachment:{
+    findMany:vi.fn().mockResolvedValue(rows),
+    updateMany:vi.fn().mockResolvedValue({count:1}),
+  }};
   const config={get:vi.fn((key:string, fallback?:string)=>key==="REMOTE_LAN_L2_ENABLED"
     ? flag : fallback)};
   const service=new Harness(prisma as unknown as PrismaService,
@@ -113,14 +116,24 @@ describe("Remote LAN node policy rollout",()=>{
     const {service}=fixture("true",[authorized]);
     service.policyEnv=["RESOURCEPORTAL_REMOTE_LAN_NODES_B64="+encoded,
       "RP_REMOTE_LAN_NODE_ENABLED=true"];
+    service.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
     expect(await service.reconcile()).toMatchObject({
       changed:false,attachments:1,disabled:false,degraded:true,
     });
     expect(service.calls.every(x=>x[0]!=="service"||x[1]!=="update")).toBe(true);
+    // A revision mismatch can no longer borrow the old offline grant. The
+    // row is withheld and the previously published grant is removed without
+    // touching unrelated attachments; the empty policy disables the agent.
     const bad=fixture("true",[{...authorized,configurationRevision:3}]).service;
     bad.policyEnv=[...service.policyEnv];
-    await expect(bad.reconcile()).rejects.toThrow(/Stale Gate observation/);
+    bad.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
+    expect(await bad.reconcile()).toMatchObject({
+      changed:true,attachments:0,disabled:true,degraded:true,
+    });
     expect(bad.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+    const badPolicy=JSON.parse(Buffer.from(bad.policyEnv.find(x=>
+      x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+    expect(badPolicy).toEqual({version:1,attachments:[]});
   });
   it("preserves fresh legacy v3 source grants while a DIFFERENT Gate v4 is offline",async()=>{
     const now=Date.now(), legacyGateId="aaaaaaaa-bbbb-4ccc-8ddd-cccccccccccc";
@@ -170,6 +183,7 @@ describe("Remote LAN node policy rollout",()=>{
         Buffer.from(JSON.stringify(snapshot)).toString("base64"),
       "RP_REMOTE_LAN_NODE_ENABLED=true",
     ];
+    service.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
     expect(await service.reconcile()).toMatchObject({
       changed:false,attachments:2,disabled:false,degraded:true,
     });
@@ -181,38 +195,59 @@ describe("Remote LAN node policy rollout",()=>{
     const provisioning={...freshV3,status:"Provisioning"};
     const pending=fixture("true",[staleV4,provisioning]).service;
     pending.policyEnv=[...service.policyEnv];
+    pending.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
     expect(await pending.reconcile()).toMatchObject({
       changed:false,attachments:2,disabled:false,degraded:true,
     });
     expect(pending.calls.filter(a=>a[0]==="service"&&a[1]==="update")).toHaveLength(0);
     expect(pending.policyEnv).toEqual(service.policyEnv);
 
-    // The exception does NOT permit a fresh Gate to change an attachment's
-    // previously installed scope or revision during another Gate's outage.
+    // Equally safe per-row behavior: a fresh Gate may update ONLY its own
+    // attachment revision; the stale Gate keeps its exact old grant. No other
+    // tenant is revoked and the new scope still requires fresh observation.
     const changedProvisioning=fixture("true",[
       staleV4,{...provisioning,configurationRevision:2},
     ]).service;
     changedProvisioning.policyEnv=[...service.policyEnv];
-    await expect(changedProvisioning.reconcile()).rejects.toThrow(/Stale Gate observation/);
-    expect(changedProvisioning.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+    changedProvisioning.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
+    expect(await changedProvisioning.reconcile()).toMatchObject({
+      changed:true,attachments:2,disabled:false,
+    });
+    const changedPolicy=JSON.parse(Buffer.from(changedProvisioning.policyEnv.find(x=>
+      x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+    expect(changedPolicy.attachments.find((i:{attachmentId:string})=>
+      i.attachmentId===legacyAttachmentId).configurationRevision).toBe(2);
 
-    // An offline Gate may not borrow this provisioning exception even when
-    // it previously held an otherwise exact v4 authorization stamp.
+    // Equally safe: a Provisioning row on the stale Gate cannot borrow an old
+    // v4 stamp. Only that row is withheld and removed; the healthy fresh Gate
+    // remains authorized.
     const staleProvisioning=fixture("true",[
       {...staleV4,status:"Provisioning"},freshV3,
     ]).service;
     staleProvisioning.policyEnv=[...service.policyEnv];
-    await expect(staleProvisioning.reconcile()).rejects.toThrow(/Stale Gate observation/);
-    expect(staleProvisioning.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+    staleProvisioning.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
+    expect(await staleProvisioning.reconcile()).toMatchObject({
+      changed:true,attachments:1,disabled:false,
+    });
+    const stalePolicy=JSON.parse(Buffer.from(staleProvisioning.policyEnv.find(x=>
+      x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+    expect(stalePolicy.attachments.map((i:{attachmentId:string})=>i.attachmentId))
+      .toEqual([legacyAttachmentId]);
 
-    // A legacy Gate that itself loses its own fresh managed observation has
-    // no v4 offline grant; the shared policy MUST then fail closed.
+    // Equally safe: a third-party legacy Gate with a stale observation has no
+    // v4 grant and is removed by itself; the lease-backed Gate keeps its grant.
     const legacyStale={...freshV3,gate:{...freshV3.gate,
       observedLanAt:new Date(now-100_000)}};
     const failed=fixture("true",[staleV4,legacyStale]).service;
     failed.policyEnv=[...service.policyEnv];
-    await expect(failed.reconcile()).rejects.toThrow(/Stale Gate observation/);
-    expect(failed.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+    failed.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
+    expect(await failed.reconcile()).toMatchObject({
+      changed:true,attachments:1,disabled:false,
+    });
+    const failedPolicy=JSON.parse(Buffer.from(failed.policyEnv.find(x=>
+      x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+    expect(failedPolicy.attachments.map((i:{attachmentId:string})=>i.attachmentId))
+      .toEqual([attachmentId]);
   });
   it("binds policy to exactly one observed running Gateway task on the tenant overlay",async()=>{
     const {service,prisma}=fixture();
@@ -282,8 +317,15 @@ describe("Remote LAN node policy rollout",()=>{
       {singleApp:{...row.singleApp,desiredReplicas:2}},
     ]){
       const {service}=fixture("true",[{...row,...patch}]);
-      await expect(service.reconcile()).rejects.toThrow(/authorization/);
+      // Equally safe: the unauthorized row is omitted from the published
+      // policy, resulting in an empty disabled snapshot (never a grant).
+      expect(await service.reconcile()).toMatchObject({
+        attachments:0,disabled:true,degraded:true,
+      });
       expect(service.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+      const published=JSON.parse(Buffer.from(service.policyEnv.find(x=>
+        x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+      expect(published).toEqual({version:1,attachments:[]});
       expect(service.calls.filter(x=>x[0]==="service"&&x[1]==="update")).toHaveLength(1);
     }
   });
@@ -293,7 +335,10 @@ describe("Remote LAN node policy rollout",()=>{
     expect(service.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=true");
     const failed=fixture("true",[{...row,network:{...row.network,tenantId:gateId}}]).service;
     failed.policyEnv=[...service.policyEnv];
-    await expect(failed.reconcile()).rejects.toThrow(/authorization/);
+    // Equally safe: withheld tenant row produces an empty disabled snapshot.
+    expect(await failed.reconcile()).toMatchObject({
+      changed:true,attachments:0,disabled:true,degraded:true,
+    });
     expect(failed.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
     const policy=JSON.parse(Buffer.from(failed.policyEnv.find(x=>
       x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
@@ -326,24 +371,201 @@ describe("Remote LAN node policy rollout",()=>{
     expect(result).toMatchObject({attachments:1});
     expect(service.taskAttempts).toBe(2);
   });
-  it("does not publish a guessed Gateway IP when tasks stay absent or ambiguous",async()=>{
+  it("withholds the row without a guessed Gateway IP when tasks stay absent or ambiguous",async()=>{
     const missing=fixture().service;
     missing.currentTask=false;
-    await expect(missing.reconcile()).rejects.toThrow(/tasks=1,running=0,addresses=0/);
+    // Equally safe: no guessed policy is published; the row is withheld,
+    // recorded as a safe error and the node policy is disabled/empty.
+    expect(await missing.reconcile()).toMatchObject({
+      changed:true,attachments:0,disabled:true,degraded:true,
+    });
     expect(missing.taskAttempts).toBe(3);
     expect(missing.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
     const ambiguous=fixture().service;
     ambiguous.taskCopies=2;
-    await expect(ambiguous.reconcile()).rejects.toThrow(/tasks=2,running=2,addresses=2/);
+    expect(await ambiguous.reconcile()).toMatchObject({
+      changed:true,attachments:0,disabled:true,degraded:true,
+    });
     expect(ambiguous.taskAttempts).toBe(3);
     expect(ambiguous.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
   });
-  it("fails closed for missing, duplicate or foreign Gate task IP",async()=>{
+  it("withholds missing, duplicate or foreign Gate task IP without granting access",async()=>{
     const {service}=fixture();
     service.currentTask=false;
-    await expect(service.reconcile()).rejects.toThrow(/exactly one/);
+    // Equally safe: the single bad row is omitted and no policy is granted.
+    expect(await service.reconcile()).toMatchObject({
+      changed:true,attachments:0,disabled:true,degraded:true,
+    });
     const next=fixture().service;
     next.taskNetwork="not-a-docker-id";
-    await expect(next.reconcile()).rejects.toThrow(/Docker network/);
+    expect(await next.reconcile()).toMatchObject({
+      changed:true,attachments:0,disabled:true,degraded:true,
+    });
+    expect(next.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+  });
+  it("withholds only an unauthorized attachment without revoking another tenant's healthy grant",async()=>{
+    const otherTenant="bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const otherGate="bbbbbbbb-bbbb-4ccc-8ddd-bbbbbbbbbbbb";
+    const otherApp="bbbbbbbb-bbbb-4ccc-8ddd-aaaaaaaaaaaa";
+    const otherNetwork="bbbbbbbb-bbbb-4ccc-8ddd-121212121212";
+    const otherAttachment="bbbbbbbb-bbbb-4ccc-8ddd-111111111111";
+    const badTenantA={...row,configurationRevision:1,
+      singleApp:{...row.singleApp,desiredReplicas:2}};
+    const healthyTenantB={...row,id:otherAttachment,tenantId:otherTenant,
+      gateId:otherGate,singleAppId:otherApp,networkId:otherNetwork,
+      macAddress:"02:aa:bb:cc:dd:ff",status:"Active",
+      uplinkMode:"DedicatedUnnumbered",addressMode:"DHCP",
+      configurationRevision:1,
+      gate:{...row.gate,id:otherGate,tenantId:otherTenant},
+      network:{...row.network,id:otherNetwork,tenantId:otherTenant,
+        swarmNetworkName:"rp-network-"+otherNetwork},
+      singleApp:{...row.singleApp,id:otherApp,appGroup:{tenantId:otherTenant}},
+    };
+    const {service,prisma}=fixture("true",[badTenantA,healthyTenantB]);
+    const result=await service.reconcile();
+    expect(result).toMatchObject({changed:true,attachments:1,disabled:false});
+    const encoded=service.policyEnv.find(item=>
+      item.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!;
+    const policy=JSON.parse(Buffer.from(encoded.split("=")[1],"base64").toString("utf8"));
+    expect(policy.attachments.map((item:{attachmentId:string})=>item.attachmentId))
+      .toEqual([otherAttachment]);
+    expect(service.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=true");
+    expect(prisma.remoteLanAttachment.updateMany).toHaveBeenCalledWith({
+      where:{id:badTenantA.id,tenantId:badTenantA.tenantId,
+        configurationRevision:1,status:{in:["Provisioning","Active"]}},
+      data:{lastError:"Application is not ready for Remote LAN"},
+    });
+  });
+  it("drops a revoked attachment from node policy while preserving an unchanged stale Gate grant",async()=>{
+    const now=Date.now();
+    const staleActive={...row,status:"Active",uplinkMode:"ManagedSharedUplink",
+      lanInterface:"eth0",addressMode:"DHCP",staticAddress:null,staticGateway:null,
+      configurationRevision:2,
+      gate:{...row.gate,agentVersion:"gate-l2-v4",
+        observedLan:null,observedLanAt:new Date(now-100_000),
+        observedL2Diagnostic:{authorizationLease:{issuedAtMs:now-1000,
+          grants:[{attachmentId,tenantId,gateId,singleAppId:appId,networkId,
+            macAddress:row.macAddress,configurationRevision:2}]}}}};
+    const record={attachmentId,tenantId,singleAppId:appId,gateId,networkName,
+      overlayCidr:"10.200.42.0/24",lanCidr:"192.168.50.0/24",
+      gatewayOverlayIp:"10.200.42.20",macAddress:row.macAddress,
+      configurationRevision:2,uplinkMode:"ManagedSharedUplink",addressMode:"DHCP",
+      staticAddress:null,staticGateway:null};
+    const revokedRecord={...record,
+      attachmentId:"aaaaaaaa-bbbb-4ccc-8ddd-444444444444",
+      singleAppId:"aaaaaaaa-bbbb-4ccc-8ddd-555555555555",
+      macAddress:"02:aa:bb:cc:dd:44"};
+    const snapshot={version:1,attachments:[record,revokedRecord]};
+    const {service}=fixture("true",[staleActive]);
+    service.policyEnv=[
+      "RESOURCEPORTAL_REMOTE_LAN_NODES_B64="+
+        Buffer.from(JSON.stringify(snapshot)).toString("base64"),
+      "RP_REMOTE_LAN_NODE_ENABLED=true",
+    ];
+    const result=await service.reconcile();
+    expect(result).toMatchObject({changed:true,attachments:1,disabled:false});
+    const encoded=service.policyEnv.find(item=>
+      item.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!;
+    const published=JSON.parse(Buffer.from(encoded.split("=")[1],"base64").toString("utf8"));
+    expect(published.attachments.map((item:{attachmentId:string})=>item.attachmentId))
+      .toEqual([attachmentId]);
+  });
+  it("does not let one stale managed Gate block a fresh attachment on another Gate",async()=>{
+    const now=Date.now();
+    const otherTenant="cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const otherGate="cccccccc-bbbb-4ccc-8ddd-bbbbbbbbbbbb";
+    const otherApp="cccccccc-bbbb-4ccc-8ddd-aaaaaaaaaaaa";
+    const otherNetwork="cccccccc-bbbb-4ccc-8ddd-121212121212";
+    const otherAttachment="cccccccc-bbbb-4ccc-8ddd-111111111111";
+    const staleActive={...row,status:"Active",uplinkMode:"ManagedSharedUplink",
+      lanInterface:"eth0",addressMode:"DHCP",staticAddress:null,staticGateway:null,
+      configurationRevision:2,
+      gate:{...row.gate,agentVersion:"gate-l2-v4",
+        observedLan:null,observedLanAt:new Date(now-100_000),
+        observedL2Diagnostic:{authorizationLease:{issuedAtMs:now-1000,
+          grants:[{attachmentId,tenantId,gateId,singleAppId:appId,networkId,
+            macAddress:row.macAddress,configurationRevision:2}]}}}};
+    const freshOther={...row,id:otherAttachment,tenantId:otherTenant,
+      gateId:otherGate,singleAppId:otherApp,networkId:otherNetwork,
+      macAddress:"02:aa:bb:cc:dd:cc",status:"Provisioning",
+      uplinkMode:"ManagedSharedUplink",lanInterface:"eth0",
+      addressMode:"DHCP",staticAddress:null,staticGateway:null,
+      configurationRevision:1,
+      gate:{...row.gate,id:otherGate,tenantId:otherTenant,
+        agentVersion:"gate-l2-v4",observedLanAt:new Date(now),
+        observedLan:{protocol:1,gateId:otherGate,physicalInterface:"eth0",
+          bridge:managedBridgeName(otherGate,"eth0"),
+          networkCidr:"192.168.50.0/24",gateway:"192.168.50.1",
+          state:"Ready",observedAt:new Date(now).toISOString(),
+          agentVersion:"gate-l2-v4",
+          segmentId:createHash("sha256")
+            .update(otherGate+":eth0:192.168.50.0/24").digest("hex").slice(0,24)}},
+      network:{...row.network,id:otherNetwork,tenantId:otherTenant,
+        swarmNetworkName:"rp-network-"+otherNetwork},
+      singleApp:{...row.singleApp,id:otherApp,appGroup:{tenantId:otherTenant}},
+    };
+    const record={attachmentId,tenantId,singleAppId:appId,gateId,networkName,
+      overlayCidr:"10.200.42.0/24",lanCidr:"192.168.50.0/24",
+      gatewayOverlayIp:"10.200.42.20",macAddress:row.macAddress,
+      configurationRevision:2,uplinkMode:"ManagedSharedUplink",addressMode:"DHCP",
+      staticAddress:null,staticGateway:null};
+    const {service}=fixture("true",[staleActive,freshOther]);
+    service.policyEnv=[
+      "RESOURCEPORTAL_REMOTE_LAN_NODES_B64="+
+        Buffer.from(JSON.stringify({version:1,attachments:[record]})).toString("base64"),
+      "RP_REMOTE_LAN_NODE_ENABLED=true",
+    ];
+    const result=await service.reconcile();
+    expect(result).toMatchObject({changed:true,attachments:2,disabled:false});
+    const encoded=service.policyEnv.find(item=>
+      item.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!;
+    const published=JSON.parse(Buffer.from(encoded.split("=")[1],"base64").toString("utf8"));
+    expect(published.attachments.map((item:{attachmentId:string})=>item.attachmentId))
+      .toEqual(expect.arrayContaining([attachmentId,otherAttachment]));
+  });
+  it("returns degraded without throwing or rewriting when observation is stale and policy is already disabled",async()=>{
+    const now=Date.now();
+    const staleActive={...row,status:"Active",uplinkMode:"ManagedSharedUplink",
+      lanInterface:"eth0",addressMode:"DHCP",staticAddress:null,staticGateway:null,
+      configurationRevision:2,
+      gate:{...row.gate,agentVersion:"gate-l2-v4",
+        observedLan:null,observedLanAt:new Date(now-100_000)}};
+    const {service}=fixture("true",[staleActive]);
+    service.policyEnv=[
+      "RESOURCEPORTAL_REMOTE_LAN_NODES_B64="+
+        Buffer.from(JSON.stringify({version:1,attachments:[]})).toString("base64"),
+      "RP_REMOTE_LAN_NODE_ENABLED=false",
+    ];
+    const before=service.calls.length;
+    await expect(service.reconcile()).resolves.toMatchObject({
+      changed:false,attachments:0,disabled:true,degraded:true,
+    });
+    expect(service.calls.slice(before).filter(args=>args[0]==="service"&&args[1]==="update"))
+      .toHaveLength(0);
+  });
+  it("globally revokes existing grants when authorization rows cannot be read",async()=>{
+    const {service,prisma}=fixture("true",[row]);
+    service.policyEnv=[
+      "RESOURCEPORTAL_REMOTE_LAN_NODES_B64="+Buffer.from(JSON.stringify({version:1,attachments:[]})).toString("base64"),
+      "RP_REMOTE_LAN_NODE_ENABLED=true",
+    ];
+    service.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
+    prisma.remoteLanAttachment.findMany.mockRejectedValue(new Error("database unavailable"));
+    await expect(service.reconcile()).rejects.toThrow(/database unavailable/);
+    expect(service.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+    const policy=JSON.parse(Buffer.from(service.policyEnv.find(x=>
+      x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+    expect(policy).toEqual({version:1,attachments:[]});
+  });
+  it("globally revokes and rejects an unreadable or untrusted existing policy",async()=>{
+    const {service}=fixture("true",[row]);
+    service.policyEnv=["RESOURCEPORTAL_REMOTE_LAN_NODES_B64=not-valid-json",
+      "RP_REMOTE_LAN_NODE_ENABLED=true"];
+    service.capabilities=["CAP_NET_ADMIN","CAP_SYS_ADMIN","CAP_SYS_PTRACE"];
+    await expect(service.reconcile()).rejects.toThrow(/Untrusted existing node LAN snapshot/);
+    expect(service.policyEnv).toContain("RP_REMOTE_LAN_NODE_ENABLED=false");
+    const policy=JSON.parse(Buffer.from(service.policyEnv.find(x=>
+      x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
+    expect(policy).toEqual({version:1,attachments:[]});
   });
 });
