@@ -49,7 +49,7 @@ describe("Remote LAN Pending -> Provisioning handoff",()=>{
     expect(await service.reconcile()).toEqual({provisioned:0,waiting:0,disabled:true});
     expect(prisma.remoteLanAttachment.findMany).not.toHaveBeenCalled();
   });
-  it("waits without touching data for untrusted Gate, foreign tenant, or detached workload",async()=>{
+  it("waits without provisioning data and records a safe reason for untrusted Gate, foreign tenant, or detached workload",async()=>{
     for(const patch of [
       {gate:{...row.gate,agentVersion:"gate-shell-v3"}},
       {gate:{...row.gate,revokedAt:new Date()}},
@@ -61,13 +61,33 @@ describe("Remote LAN Pending -> Provisioning handoff",()=>{
     ]){
       const {prisma,service}=fixture("true",[{...row,...patch}]);
       expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
-      expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
+      const calls=prisma.remoteLanAttachment.updateMany.mock.calls;
+      expect(calls).toHaveLength(1);
+      const write=(calls[0]?.[0] as {data:{status?:string;lastError?:unknown}}).data;
+      expect(typeof write.lastError).toBe("string");
+      expect(write.status).not.toBe("Provisioning");
     }
   });
   it("does not count a concurrent revoked/changed attachment as provisioned",async()=>{
     const {prisma,service}=fixture();
     prisma.remoteLanAttachment.updateMany.mockResolvedValue({count:0});
     expect(await service.reconcile()).toEqual({provisioned:0,waiting:0,disabled:false});
+  });
+  it("persists a stable safe reason when a Pending attachment is not provisionable",async()=>{
+    const pending={...row,lastError:null,gate:{...row.gate,status:"Error"}};
+    const {prisma,service}=fixture("true",[pending]);
+    expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
+    expect(prisma.remoteLanAttachment.updateMany).toHaveBeenCalledWith({
+      where:{id:row.id,tenantId,status:"Pending",lastError:null},
+      data:{lastError:"Gate is not ready"},
+    });
+  });
+  it("does not rewrite an unchanged Pending reason",async()=>{
+    const pending={...row,lastError:"Gate is not ready",
+      gate:{...row.gate,status:"Error"}};
+    const {prisma,service}=fixture("true",[pending]);
+    expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
+    expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
   });
   it("does not touch Revoking or Active: cleanup and lease proof are separate gates",async()=>{
     const {prisma,service}=fixture("true",[]);
@@ -230,5 +250,28 @@ describe("production LAN activation and revocation ingestion",()=>{
     expect(write).toMatchObject({data:{
       status:"Provisioning",dhcpAddress:null,leaseExpiresAt:null,
     }});
+  });
+  it("preserves a node policy withheld reason instead of overwriting it every cycle",async()=>{
+    const now=Date.now();
+    const {prisma,service}=make(now,"Provisioning",false);
+    const rows=await prisma.remoteLanAttachment.findMany() as unknown as
+      Array<Record<string,unknown>>;
+    prisma.remoteLanAttachment.findMany.mockResolvedValueOnce([{...rows[0],
+      lastError:"Remote LAN authorization is invalid"}]);
+    expect(await service.reconcileActivation()).toMatchObject({activated:0});
+    expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
+  });
+  it("demotes an Active grant with the node withheld reason rather than a generic proof error",async()=>{
+    const now=Date.now();
+    const {prisma,service}=make(now,"Active",false);
+    const rows=await prisma.remoteLanAttachment.findMany() as unknown as
+      Array<Record<string,unknown>>;
+    prisma.remoteLanAttachment.findMany.mockResolvedValueOnce([{...rows[0],
+      lastError:"Managed Gate LAN subnet changed"}]);
+    expect(await service.reconcileActivation()).toMatchObject({degraded:1});
+    const write=prisma.remoteLanAttachment.updateMany.mock.calls[0]?.[0] as {
+      data:{status:string;lastError:string}};
+    expect(write.data.status).toBe("Provisioning");
+    expect(write.data.lastError).toBe("Managed Gate LAN subnet changed");
   });
 });

@@ -6,7 +6,7 @@ import {
   Button, Callout, Card, ConfirmActionButton, Dialog, Field, PageHeader,
   Select, StatusBadge, TextInput, statusTone,
 } from "../components/design-system";
-import { formatDate, useApi } from "../hooks/use-api";
+import { formatDate, useApi, useConditionalPolling } from "../hooks/use-api";
 import { toast } from "../components/toast";
 import { NetworkingTabs } from "../components/tenant-section-tabs";
 import {
@@ -68,6 +68,11 @@ export function TenantNetworkingPage({tenantId, section = "networks"}:{tenantId:
     id:app.id,label:group.name+" / "+app.name,
     networkIds:app.networkAttachments.map(link=>link.networkId),
   })))??[];
+
+  const polling = networks.some(network =>
+    ["Pending", "Provisioning", "Revoking", "Deleting"].includes(network.status)) ||
+    gates.some(gate => ["PendingEnrollment", "Deleting"].includes(gate.status ?? ""));
+  useConditionalPolling(polling, topology.reload);
 
   const visibleTopology = useMemo<Topology>(() => {
     if (!topology.data) return { networks: [], gates: [], appGroups: [] };

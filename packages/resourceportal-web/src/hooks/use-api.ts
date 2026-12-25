@@ -11,6 +11,68 @@ export function items<T = Record<string, unknown>>(value: unknown): T[] {
   return [];
 }
 
+export function useConditionalPolling(
+  active: boolean,
+  reload: () => Promise<unknown>,
+  intervalMs = 5_000,
+) {
+  const mounted = useRef(false);
+  const activeRef = useRef(active);
+  const reloadRef = useRef(reload);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runningRef = useRef(false);
+  const scheduleRef = useRef<(delay?: number) => void>(() => {});
+  const clearRef = useRef<() => void>(() => {});
+  activeRef.current = active;
+  reloadRef.current = reload;
+
+  useEffect(() => {
+    mounted.current = true;
+    const clear = () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+    const schedule = (delay = intervalMs) => {
+      if (!mounted.current || !activeRef.current || document.hidden ||
+          runningRef.current || timerRef.current !== null) return;
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        void run();
+      }, delay);
+    };
+    const run = async () => {
+      if (!mounted.current || !activeRef.current || document.hidden || runningRef.current) return;
+      runningRef.current = true;
+      try { await reloadRef.current(); }
+      catch { /* next poll retries */ }
+      finally { runningRef.current = false; }
+      if (mounted.current && activeRef.current && !document.hidden) schedule(intervalMs);
+    };
+    const visibility = () => {
+      if (document.hidden) clear();
+      else if (activeRef.current) schedule(0);
+    };
+    scheduleRef.current = schedule;
+    clearRef.current = clear;
+    document.addEventListener("visibilitychange", visibility);
+    schedule(intervalMs);
+    return () => {
+      mounted.current = false;
+      clear();
+      document.removeEventListener("visibilitychange", visibility);
+      scheduleRef.current = () => {};
+      clearRef.current = () => {};
+    };
+  }, [intervalMs]);
+
+  useEffect(() => {
+    if (active) scheduleRef.current(intervalMs);
+    else clearRef.current();
+  }, [active, intervalMs]);
+}
+
 export function useApi<T>(path: string | undefined, initial?: T) {
   const [data, setData] = useState<T | undefined>(initial);
   const [loading, setLoading] = useState(Boolean(path));

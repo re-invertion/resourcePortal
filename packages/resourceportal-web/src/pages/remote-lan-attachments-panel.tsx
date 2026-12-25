@@ -3,7 +3,7 @@ import { apiRequest } from "../api/client";
 import {
   Button, Callout, Card, Field, Select, StatusBadge, TextInput,
 } from "../components/design-system";
-import { useApi } from "../hooks/use-api";
+import { useApi, useConditionalPolling } from "../hooks/use-api";
 import { toast } from "../components/toast";
 import type { Topology } from "./tenant-networking-graph";
 
@@ -46,6 +46,8 @@ export function RemoteLanAttachmentsPanel({
   const root = "/api/tenants/" + encodeURIComponent(tenantId) + "/networking/lan-attachments";
   const attachments = useApi<RemoteAttachment[]>(root);
   const rows = Array.isArray(attachments.data) ? attachments.data : [];
+  const polling = rows.some(item => ["Pending", "Provisioning", "Revoking"].includes(item.status));
+  useConditionalPolling(polling, attachments.reload);
   const [singleAppId, setApp] = useState("");
   const [networkId, setNetwork] = useState("");
   const [gateId, setGate] = useState("");
