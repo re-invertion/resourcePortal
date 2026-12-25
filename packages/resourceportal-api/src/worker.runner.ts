@@ -27,7 +27,7 @@ import { OperationsWorkerService } from "./operations/operations-worker.service"
 import { DeploymentArtifactSecurityMigrationService } from "./security/deployment-artifact-security-migration.service";
 import { LegacySecretMigrationService } from "./security/legacy-secret-migration.service";
 import { VolumeUsageReconcilerService } from "./volumes/volume-usage-reconciler.service";
-import { runIndependentReconcileLane } from "./worker-reconcile-lane";
+import { runReconcileLane } from "./worker-reconcile-lane";
 import { isTransientDatabaseConnectivityError } from "./prisma/database-connectivity";
 import { WorkerModule } from "./worker.module";
 
@@ -138,9 +138,6 @@ async function main() {
 
   const workerId = config.get<string>("WORKER_ID") ?? `worker-${process.pid}`;
   const pollIntervalMs = readInt(config, "WORKER_POLL_INTERVAL_MS", 5_000);
-  const criticalDelayWarnMs = readInt(
-    config, "WORKER_CRITICAL_DELAY_WARN_MS", 1_000, 100,
-  );
   const leaseSeconds = readInt(config, "WORKER_LEASE_SECONDS", 300, 15);
   const heartbeatIntervalMs = readInt(
     config,
@@ -428,14 +425,13 @@ async function main() {
     if (!once) {
       // Start before startup resync: a 365-second volume walk MUST NOT delay
       // Gate policy, Node discovery or fail-closed Activation decisions.
-      // This lane is independent per key and disjoint from the slow background lane.
-      criticalLoop = runIndependentReconcileLane([
+      // This lane is serial and disjoint from the slow background lane.
+      criticalLoop = runReconcileLane([
         { key: "gateRuntime", intervalMs: intervals.gateRuntime,
           run: () => reconcile("gateRuntime", () => gateRuntime.reconcile(), true) },
         { key: "remoteLanLifecycle", intervalMs: intervals.remoteLanLifecycle,
           run: () => reconcile("remoteLanLifecycle", () => remoteLanLifecycle.reconcile(), true) },
-        { key: "remoteLanNode", after: "remoteLanLifecycle",
-          intervalMs: intervals.remoteLanNode,
+        { key: "remoteLanNode", intervalMs: intervals.remoteLanNode,
           run: () => reconcile("remoteLanNode", async () => {
             try {
               const result = await remoteLanNode.reconcile();
@@ -448,10 +444,11 @@ async function main() {
           }, true) },
       ], {
         signal: workerAbort.signal,
+        pollIntervalMs,
         onMetric: metric => {
-          if (metric.delayMs > criticalDelayWarnMs || metric.missedCycles) {
+          if (metric.delayMs > pollIntervalMs || metric.missedCycles) {
             structuredLog(logger, "warn", serviceName, "worker.critical_reconcile.scheduler_delay", {
-              workerId, ...metric, warnThresholdMs: criticalDelayWarnMs,
+              workerId, ...metric,
             });
           }
         },

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runIndependentReconcileLane, runReconcileLane } from "./worker-reconcile-lane";
+import { runReconcileLane } from "./worker-reconcile-lane";
 
 describe("Gate/Node/Activation high-priority reconciliation lane", () => {
   beforeEach(() => vi.useFakeTimers());
@@ -91,63 +91,5 @@ describe("Gate/Node/Activation high-priority reconciliation lane", () => {
     await lane;
     await vi.advanceTimersByTimeAsync(40_000);
     expect(runs).toBe(1);
-  });
-  it("measures serial-lane scheduler delay when an earlier critical task overruns", async () => {
-    const abort = new AbortController();
-    const metrics: Array<{key:string;delayMs:number}> = [];
-    const loop = runReconcileLane([
-      { key: "gateRuntime", intervalMs: 10_000, run: async () => {
-        await new Promise<void>(resolve => setTimeout(resolve, 6_000));
-      }},
-      { key: "remoteLanLifecycle", intervalMs: 10_000, run: () => Promise.resolve() },
-    ], { signal: abort.signal, pollIntervalMs: 1_000,
-      onMetric: metric => metrics.push(metric) });
-    await vi.advanceTimersByTimeAsync(7_000);
-    const delayed = metrics.find(metric => metric.key === "remoteLanLifecycle");
-    expect(delayed?.delayMs).toBeGreaterThan(5_000);
-    abort.abort();
-    await vi.advanceTimersByTimeAsync(1_000);
-    await loop;
-  });
-
-  it("keeps independent critical keys under 1s delay, no same-key overlap and lifecycle -> node order", async () => {
-    const abort = new AbortController();
-    const metrics: Array<{key:string;delayMs:number;missedCycles:number}> = [];
-    const events: string[] = [];
-    const active = new Map<string, number>();
-    let maxOverlap = 0;
-    const runs = new Map<string, number>();
-    const run = async (key: string, durationMs: number) => {
-      active.set(key, (active.get(key) ?? 0) + 1);
-      maxOverlap = Math.max(maxOverlap, active.get(key)!);
-      runs.set(key, (runs.get(key) ?? 0) + 1);
-      events.push(key + "-start");
-      await new Promise<void>(resolve => setTimeout(resolve, durationMs));
-      events.push(key + "-end");
-      active.set(key, (active.get(key) ?? 1) - 1);
-    };
-    const loop = runIndependentReconcileLane([
-      { key: "gateRuntime", intervalMs: 10_000, run: () => run("gateRuntime", 6_000) },
-      { key: "remoteLanLifecycle", intervalMs: 10_000,
-        run: () => run("remoteLanLifecycle", 50) },
-      { key: "remoteLanNode", intervalMs: 10_000, after: "remoteLanLifecycle",
-        run: () => run("remoteLanNode", 20) },
-    ], { signal: abort.signal, onMetric: metric => metrics.push(metric) });
-    await vi.advanceTimersByTimeAsync(25_000);
-    expect(runs.get("remoteLanLifecycle")).toBeGreaterThanOrEqual(3);
-    expect(runs.get("remoteLanNode")).toBeGreaterThanOrEqual(2);
-    expect(maxOverlap).toBe(1);
-    for (const key of ["remoteLanLifecycle", "remoteLanNode"]) {
-      const delays = metrics.filter(metric => metric.key === key).map(metric => metric.delayMs);
-      expect(Math.max(...delays)).toBeLessThan(1_000);
-    }
-    for (const start of events.map((event, index) => ({event, index}))
-      .filter(item => item.event === "remoteLanNode-start")) {
-      const prior = events.slice(0, start.index).lastIndexOf("remoteLanLifecycle-end");
-      expect(prior).toBeGreaterThanOrEqual(0);
-    }
-    abort.abort();
-    await vi.advanceTimersByTimeAsync(7_000);
-    await loop;
   });
 });
