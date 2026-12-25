@@ -2,7 +2,7 @@ import { remoteLanAuthorizationExpiry } from "./remote-lan-authorization-lease";
 import {REMOTE_LAN_PROOF_MAX_AGE_MS} from "./remote-lan-proof-age";
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import {spawnSync} from "node:child_process";
+import {spawn} from "node:child_process";
 import {parseNodeLanServiceLogs,type NodeLanSnapshot} from "./remote-lan-proof-logs";
 import {validateLanActivationProof,type GateLanProof} from "./remote-lan-activation-proof";
 import { PrismaService } from "../prisma/prisma.service";
@@ -96,14 +96,42 @@ export class RemoteLanLifecycleService {
     return { provisioned, waiting, disabled: false };
   }
 
-  private docker(args:string[]):string {
+  private docker(args:string[]):Promise<string> {
     const context=this.config.get<string>("DOCKER_CONTEXT");
-    const result=spawnSync("docker",context?["--context",context,...args]:args,{
-      encoding:"utf8",timeout:15_000,maxBuffer:2_000_000,
+    return new Promise((resolve,reject)=>{
+      const child=spawn("docker",context?["--context",context,...args]:args,
+        {stdio:["ignore","pipe","pipe"]});
+      let stdout="",stderr="",settled=false;
+      const finish=(error?:Error)=>{
+        if(settled)return;
+        settled=true;
+        clearTimeout(timer);
+        if(error)reject(error);else resolve(stdout.trim());
+      };
+      const timer=setTimeout(()=>{
+        stderr+=(stderr?"\n":"")+"docker command timed out";
+        child.kill("SIGTERM");
+      },15_000);
+      let outputSize=0;
+      const collect=(target:"stdout"|"stderr")=>(chunk:Buffer)=>{
+        outputSize+=chunk.length;
+        if(outputSize>2_000_000){
+          child.kill("SIGTERM");
+          stderr+=(stderr?"\n":"")+"output limit exceeded";
+          return;
+        }
+        if(target==="stdout")stdout+=chunk.toString();
+        else stderr+=chunk.toString();
+      };
+      child.stdout.on("data",collect("stdout"));
+      child.stderr.on("data",collect("stderr"));
+      child.on("error",error=>finish(new Error("Remote LAN observation Docker read failed: "+error.message)));
+      child.on("close",(code,signal)=>{
+        if(code!==0)finish(new Error("Remote LAN observation Docker read failed: "+
+          (stderr.trim()||(signal?"signal "+signal:String(code)))));
+        else finish();
+      });
     });
-    if(result.status!==0)throw new Error("Remote LAN observation Docker read failed: "+
-      (result.stderr||result.error?.message||result.status));
-    return (result.stdout??"").trim();
   }
 
   /**
@@ -131,15 +159,15 @@ export class RemoteLanLifecycleService {
     let nodeProofsReady=false;
     if(nodePolicyHealthy){
       try{
-        const taskLines=this.docker(["service","ps","--no-trunc",
+        const taskLines=(await this.docker(["service","ps","--no-trunc",
           "--filter","desired-state=running","--format",
-          "{{.ID}} {{.CurrentState}}",service]).split(/\r?\n/).filter(Boolean);
+          "{{.ID}} {{.CurrentState}}",service])).split(/\r?\n/).filter(Boolean);
         const taskIds=taskLines.map(line=>{
           const match=line.match(/^([a-z0-9]{12,64})\s+Running(?:\s|$)/);
           if(!match)throw new Error("Node agent Swarm rollout is not converged");
           return match[1];
         });
-        const logs=this.docker(["service","logs","--timestamps","--since","45s",
+        const logs=await this.docker(["service","logs","--timestamps","--since","45s",
           "--tail","5000",service]);
         nodes=parseNodeLanServiceLogs(logs,taskIds,now);
         nodeProofsReady=true;

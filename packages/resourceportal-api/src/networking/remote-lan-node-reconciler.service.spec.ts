@@ -1,10 +1,14 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import { describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { managedBridgeName } from "./remote-lan-managed-uplink";
 import type { PrismaService } from "../prisma/prisma.service";
 import type { ConfigService } from "@nestjs/config";
 import { RemoteLanNodeReconcilerService } from "./remote-lan-node-reconciler.service";
+
+const spawnMock = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ spawn: spawnMock }));
 
 const tenantId="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const gateId="aaaaaaaa-bbbb-4ccc-8ddd-bbbbbbbbbbbb";
@@ -567,5 +571,26 @@ describe("Remote LAN node policy rollout",()=>{
     const policy=JSON.parse(Buffer.from(service.policyEnv.find(x=>
       x.startsWith("RESOURCEPORTAL_REMOTE_LAN_NODES_B64="))!.split("=")[1],"base64").toString("utf8"));
     expect(policy).toEqual({version:1,attachments:[]});
+  });
+  it("runs production Docker reads asynchronously without blocking timers",async()=>{
+    const child=Object.assign(new EventEmitter(),{
+      stdout:new EventEmitter(),stderr:new EventEmitter(),kill:vi.fn(),
+    });
+    spawnMock.mockReset().mockReturnValue(child as never);
+    const config={get:vi.fn(()=>undefined)};
+    const service=new RemoteLanNodeReconcilerService({} as PrismaService,
+      config as unknown as ConfigService);
+    const pending=(service as unknown as {docker:(args:string[])=>Promise<string>})
+      .docker(["service","inspect","demo"]);
+    let ticked=false;
+    setTimeout(()=>{ticked=true;},0);
+    await new Promise(resolve=>setTimeout(resolve,5));
+    expect(ticked).toBe(true);
+    expect(pending).toBeInstanceOf(Promise);
+    child.stdout.emit("data",Buffer.from("ok\n"));
+    child.emit("close",0,null);
+    await expect(pending).resolves.toBe("ok");
+    expect(spawnMock).toHaveBeenCalledWith("docker",["service","inspect","demo"],
+      {stdio:["ignore","pipe","pipe"]});
   });
 });

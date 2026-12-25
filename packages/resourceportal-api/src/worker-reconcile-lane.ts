@@ -81,3 +81,69 @@ export async function runReconcileLane(
     await sleepUntil(options.pollIntervalMs, options.signal);
   }
 }
+
+export type IndependentReconcileLaneTask = ReconcileLaneTask & {
+  /** A dependent key waits for any in-flight run of this earlier task. */
+  after?: string;
+};
+
+/**
+ * Independent per-key timing avoids a slow critical reconciler delaying the
+ * next key's cadence. A key never overlaps itself; an `after` dependency
+ * preserves the ordered lifecycle -> node/activation chain.
+ */
+export async function runIndependentReconcileLane(
+  tasks: readonly IndependentReconcileLaneTask[],
+  options: {
+    signal: AbortSignal;
+    onMetric?: (metric: ReconcileLaneMetric) => void;
+    onError?: (key: string, error: unknown) => void;
+  },
+): Promise<void> {
+  const states = new Map<string, { inFlight: Promise<void> | null }>();
+  tasks.forEach((task, index) => {
+    if (!task.key || states.has(task.key) || !Number.isSafeInteger(task.intervalMs) ||
+        task.intervalMs <= 0)
+      throw new Error("Invalid or duplicate reconciliation lane key");
+    if (task.after) {
+      const priorIndex = tasks.findIndex(candidate => candidate.key === task.after);
+      if (priorIndex < 0 || priorIndex >= index || task.after === task.key)
+        throw new Error("Invalid reconciliation lane dependency");
+    }
+    states.set(task.key, { inFlight: null });
+  });
+  await Promise.all(tasks.map(async task => {
+    let next = Date.now();
+    const state = states.get(task.key)!;
+    while (!options.signal.aborted) {
+      await sleepUntil(Math.max(0, next - Date.now()), options.signal);
+      if (options.signal.aborted) break;
+      const prior = task.after ? states.get(task.after) : undefined;
+      while (prior?.inFlight && !options.signal.aborted) await prior.inFlight;
+      if (options.signal.aborted) break;
+      const dueAt = next;
+      const now = Date.now();
+      const delayMs = Math.max(0, now - dueAt);
+      options.onMetric?.({
+        key: task.key, delayMs,
+        missedCycles: Math.floor(delayMs / task.intervalMs),
+      });
+      const startedAt = Date.now();
+      const run = (async () => {
+        try { await task.run(); }
+        catch (error) { options.onError?.(task.key, error); }
+      })();
+      state.inFlight = run;
+      await run;
+      state.inFlight = null;
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const overrunCycles = Math.floor(durationMs / task.intervalMs);
+      if (overrunCycles) {
+        options.onMetric?.({
+          key: task.key, delayMs: 0, missedCycles: overrunCycles, durationMs,
+        });
+      }
+      next = Date.now() + task.intervalMs;
+    }
+  }));
+}

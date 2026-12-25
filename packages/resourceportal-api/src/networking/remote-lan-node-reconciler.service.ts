@@ -1,7 +1,7 @@
 import { remoteLanAuthorizationExpiry } from "./remote-lan-authorization-lease";
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { PrismaService } from "../prisma/prisma.service";
 import { gateStackName } from "./network-runtime-names";
 import { containsIpv4, parseIpv4Cidr } from "./network-addressing";
@@ -58,13 +58,31 @@ export class RemoteLanNodeReconcilerService {
     private readonly config: ConfigService,
   ) {}
 
-  protected docker(args: string[]): string {
+  protected docker(args: string[]): Promise<string> | string {
     const context = this.config.get<string>("DOCKER_CONTEXT");
-    const result = spawnSync("docker", context ? ["--context", context, ...args] : args,
-      { encoding: "utf8", timeout: 15000 });
-    if (result.status !== 0) throw new Error("LAN agent Docker operation failed: " +
-      (result.stderr || result.error?.message || result.status));
-    return (result.stdout ?? "").trim();
+    return new Promise((resolve, reject) => {
+      const child = spawn("docker", context ? ["--context", context, ...args] : args,
+        { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "", stderr = "", settled = false;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error) reject(error); else resolve(stdout.trim());
+      };
+      const timer = setTimeout(() => {
+        stderr += (stderr ? "\n" : "") + "docker command timed out";
+        child.kill("SIGTERM");
+      }, 15_000);
+      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.on("error", error => finish(new Error("LAN agent Docker operation failed: " + error.message)));
+      child.on("close", (code, signal) => {
+        if (code !== 0) finish(new Error("LAN agent Docker operation failed: " +
+          (stderr.trim() || (signal ? "signal " + signal : String(code)))));
+        else finish();
+      });
+    });
   }
 
   protected async pauseForGatewayTaskChange(): Promise<void> {
@@ -75,7 +93,7 @@ export class RemoteLanNodeReconcilerService {
     const network = parseIpv4Cidr(overlayCidr);
     if (!network || !/^rp-network-[0-9a-f-]{36}$/i.test(networkName))
       throw new Error("Invalid tenant overlay identity");
-    const dockerNetworkId = this.docker(["network", "inspect", networkName,
+    const dockerNetworkId = await this.docker(["network", "inspect", networkName,
       "--format", "{{.ID}}"]);
     if (!/^[a-z0-9]{12,64}$/i.test(dockerNetworkId))
       throw new Error("Missing Docker network identity");
@@ -85,8 +103,8 @@ export class RemoteLanNodeReconcilerService {
     // missing/ambiguous address never authorizes a stale or guessed endpoint.
     const observations: string[] = [];
     for (let attempt = 0; attempt < 3; attempt++) {
-      const taskIds = this.docker(["service", "ps", "-q", "--no-trunc",
-        "--filter", "desired-state=running", serviceName]).split(/\s+/).filter(Boolean);
+      const taskIds = (await this.docker(["service", "ps", "-q", "--no-trunc",
+        "--filter", "desired-state=running", serviceName])).split(/\s+/).filter(Boolean);
       const valid: string[] = [];
       let running = 0;
       let disappeared = 0;
@@ -97,7 +115,7 @@ export class RemoteLanNodeReconcilerService {
           NetworksAttachments?: Array<{ Network?: { ID?: string }; Addresses?: string[] }>;
         };
         try {
-          task = JSON.parse(this.docker(["inspect", "--type", "task", id,
+          task = JSON.parse(await this.docker(["inspect", "--type", "task", id,
             "--format", "{{json .}}"])) as typeof task;
         } catch (error) {
           // Tasks can disappear between service ps and inspect during a
@@ -139,7 +157,7 @@ export class RemoteLanNodeReconcilerService {
       return await this.reconcileAuthorized();
     } catch (error) {
       try {
-        this.revokeNodeGrants();
+        await this.revokeNodeGrants();
       } catch (revokeError) {
         throw new Error("Remote LAN authorization failed and node revocation was not confirmed: " +
           String(revokeError), { cause: error });
@@ -148,13 +166,13 @@ export class RemoteLanNodeReconcilerService {
     }
   }
 
-  private revokeNodeGrants() {
+  private async revokeNodeGrants() {
     const stack = this.config.get<string>("RESOURCEPORTAL_CONTROL_PLANE_STACK_NAME",
       "resourceportal-control-plane");
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(stack))
       throw new Error("Invalid control-plane stack for emergency LAN revocation");
     const name = stack + "_remote-lan-node";
-    const current = JSON.parse(this.docker(["service", "inspect", name,
+    const current = JSON.parse(await this.docker(["service", "inspect", name,
       "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
     if (!Array.isArray(current) || !current.every(item => typeof item === "string"))
       throw new Error("Cannot verify current node policy during emergency revocation");
@@ -164,7 +182,7 @@ export class RemoteLanNodeReconcilerService {
     if (current.includes(policy) && current.includes(off)) return;
     const removes = [POLICY_ENV, "RP_REMOTE_LAN_NODE_ENABLED"].filter(key =>
       current.some(value => value.startsWith(key + "=")));
-    this.docker(["service", "update", "--detach=false",
+    await this.docker(["service", "update", "--detach=false",
       ...removes.flatMap(key => ["--env-rm", key]),
       "--env-add", policy, "--env-add", off, name]);
   }
@@ -173,22 +191,23 @@ export class RemoteLanNodeReconcilerService {
    * Docker Stack cap_add is not sufficient proof of effective Swarm task
    * permissions. Set and re-read the service spec before enabling L2.
    */
-  private ensureNodeCapabilities(serviceName: string) {
+  private async ensureNodeCapabilities(serviceName: string) {
     const required = ["NET_ADMIN", "SYS_ADMIN", "SYS_PTRACE"];
     const inspect = ["service", "inspect", serviceName, "--format",
       "{{json .Spec.TaskTemplate.ContainerSpec.CapabilityAdd}}"];
-    const read = () => normalizeSwarmCapabilityAdd(JSON.parse(this.docker(inspect) || "null") as unknown);
-    const current = read();
+    const read = async () => normalizeSwarmCapabilityAdd(
+      JSON.parse(await this.docker(inspect) || "null") as unknown);
+    const current = await read();
     const missing = required.filter(cap => !current.includes(cap));
     if (missing.length) {
       // A capability upgrade restarts Swarm tasks. Never let that restart
       // load an old privileged LAN policy before the fresh tenant checks
       // and service environment rollout have completed.
-      this.revokeNodeGrants();
-      this.docker(["service", "update", "--detach=false",
+      await this.revokeNodeGrants();
+      await this.docker(["service", "update", "--detach=false",
         ...missing.flatMap(cap => ["--cap-add",cap]), serviceName]);
     }
-    const actual = read();
+    const actual = await read();
     if (!required.every(cap => actual.includes(cap)))
       throw new Error("Remote LAN node capabilities were not applied to Swarm service");
   }
@@ -213,7 +232,7 @@ export class RemoteLanNodeReconcilerService {
     let current: string[] = [];
     const existing = new Map<string, NodeLanAttachment>();
     if (featureOn) {
-      const decoded = JSON.parse(this.docker(["service", "inspect", serviceName,
+      const decoded = JSON.parse(await this.docker(["service", "inspect", serviceName,
         "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
       if (!Array.isArray(decoded) || !decoded.every(value => typeof value === "string"))
         throw new Error("Invalid node LAN service environment");
@@ -370,7 +389,7 @@ export class RemoteLanNodeReconcilerService {
       // An older platform may lack the new service. When disabled and empty,
       // there is nothing to revoke. When enabled, missing service blocks rollout.
       try {
-        const decoded = JSON.parse(this.docker(["service", "inspect", serviceName,
+        const decoded = JSON.parse(await this.docker(["service", "inspect", serviceName,
           "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
         if (!Array.isArray(decoded) || !decoded.every(v => typeof v === "string"))
           throw new Error("Invalid node LAN service environment");
@@ -386,10 +405,10 @@ export class RemoteLanNodeReconcilerService {
     }
     const shouldEnable = featureOn && records.length > 0;
     if (shouldEnable) {
-      this.ensureNodeCapabilities(serviceName);
+      await this.ensureNodeCapabilities(serviceName);
       // Capability changes restart the Swarm service. ensureNodeCapabilities
       // first revokes any old grants, so the environment read above is stale.
-      const refreshed = JSON.parse(this.docker(["service", "inspect", serviceName,
+      const refreshed = JSON.parse(await this.docker(["service", "inspect", serviceName,
         "--format", "{{json .Spec.TaskTemplate.ContainerSpec.Env}}"]) || "[]") as unknown;
       if (!Array.isArray(refreshed) || !refreshed.every(v => typeof v === "string"))
         throw new Error("Cannot verify LAN node policy after capability reconciliation");
@@ -404,13 +423,13 @@ export class RemoteLanNodeReconcilerService {
     if (changed) {
       const removals = [POLICY_ENV, enableKey].filter(key =>
         current.some(value => value.startsWith(key + "=")));
-      this.docker(["service", "update", "--detach=false",
+      await this.docker(["service", "update", "--detach=false",
         ...removals.flatMap(key => ["--env-rm", key]),
         ...updates.flatMap(value => ["--env-add", value]),
         serviceName]);
     }
-    const states = this.docker(["service", "ps", "--filter", "desired-state=running",
-      "--format", "{{.CurrentState}}", serviceName]).split("\n").filter(Boolean);
+    const states = (await this.docker(["service", "ps", "--filter", "desired-state=running",
+      "--format", "{{.CurrentState}}", serviceName])).split("\n").filter(Boolean);
     if (shouldEnable &&
         (!states.length || !states.every(state => /^Running(?:\s|$)/.test(state))))
       throw new Error("Remote LAN node agent did not converge on Swarm nodes");

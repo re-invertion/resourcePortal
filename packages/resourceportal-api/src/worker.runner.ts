@@ -27,7 +27,7 @@ import { OperationsWorkerService } from "./operations/operations-worker.service"
 import { DeploymentArtifactSecurityMigrationService } from "./security/deployment-artifact-security-migration.service";
 import { LegacySecretMigrationService } from "./security/legacy-secret-migration.service";
 import { VolumeUsageReconcilerService } from "./volumes/volume-usage-reconciler.service";
-import { runReconcileLane } from "./worker-reconcile-lane";
+import { runIndependentReconcileLane } from "./worker-reconcile-lane";
 import { isTransientDatabaseConnectivityError } from "./prisma/database-connectivity";
 import { WorkerModule } from "./worker.module";
 
@@ -425,13 +425,14 @@ async function main() {
     if (!once) {
       // Start before startup resync: a 365-second volume walk MUST NOT delay
       // Gate policy, Node discovery or fail-closed Activation decisions.
-      // This lane is serial and disjoint from the slow background lane.
-      criticalLoop = runReconcileLane([
+      // This lane is independent per key and disjoint from the slow background lane.
+      criticalLoop = runIndependentReconcileLane([
         { key: "gateRuntime", intervalMs: intervals.gateRuntime,
           run: () => reconcile("gateRuntime", () => gateRuntime.reconcile(), true) },
         { key: "remoteLanLifecycle", intervalMs: intervals.remoteLanLifecycle,
           run: () => reconcile("remoteLanLifecycle", () => remoteLanLifecycle.reconcile(), true) },
-        { key: "remoteLanNode", intervalMs: intervals.remoteLanNode,
+        { key: "remoteLanNode", after: "remoteLanLifecycle",
+          intervalMs: intervals.remoteLanNode,
           run: () => reconcile("remoteLanNode", async () => {
             try {
               const result = await remoteLanNode.reconcile();
@@ -444,11 +445,10 @@ async function main() {
           }, true) },
       ], {
         signal: workerAbort.signal,
-        pollIntervalMs,
         onMetric: metric => {
-          if (metric.delayMs > pollIntervalMs || metric.missedCycles) {
+          if (metric.delayMs > criticalDelayWarnMs || metric.missedCycles) {
             structuredLog(logger, "warn", serviceName, "worker.critical_reconcile.scheduler_delay", {
-              workerId, ...metric,
+              workerId, ...metric, warnThresholdMs: criticalDelayWarnMs,
             });
           }
         },
