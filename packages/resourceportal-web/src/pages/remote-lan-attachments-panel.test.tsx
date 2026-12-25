@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteLanAttachmentsPanel, availableRemoteLanApps } from "./remote-lan-attachments-panel";
 import type { Topology } from "./tenant-networking-graph";
@@ -119,6 +119,91 @@ describe("Remote LAN Attachments tenant UI",()=>{
     }
   });
 
+  it("refreshes Pending/Provisioning attachments without clearing the form and stops after settle",async()=>{
+    vi.useFakeTimers();
+    let calls=0;
+    mockRequest.mockImplementation(async(path)=>{
+      if(path===root){ calls++; return [{...record,status:"Provisioning"}] as never; }
+      throw new Error("Unknown route");
+    });
+    try{
+      const view=render(<RemoteLanAttachmentsPanel tenantId="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" topology={topology} />);
+      await act(async()=>{await Promise.resolve();});
+      const initial=calls;
+      const subnet=screen.getByLabelText(/Expected customer DHCP subnet/i);
+      fireEvent.change(subnet,{target:{value:"192.168.50.0/24"}});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(calls).toBeGreaterThan(initial);
+      expect((subnet as HTMLInputElement).value).toBe("192.168.50.0/24");
+      mockRequest.mockImplementation(async(path)=>{
+        if(path===root){ calls++; return [{...record,status:"Active"}] as never; }
+        throw new Error("Unknown route");
+      });
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      const settled=calls;
+      await act(async()=>{await vi.advanceTimersByTimeAsync(20_000);});
+      expect(calls).toBe(settled);
+      view.unmount();
+    }finally{vi.useRealTimers();}
+  });
+  it("pauses polling in a hidden tab and resumes when visible",async()=>{
+    vi.useFakeTimers();
+    let hidden=false;
+    let calls=0;
+    Object.defineProperty(document,"hidden",{configurable:true,get:()=>hidden});
+    mockRequest.mockImplementation(async(path)=>{
+      if(path===root){ calls++; return [{...record,status:"Provisioning"}] as never; }
+      throw new Error("Unknown route");
+    });
+    try{
+      const view=render(<RemoteLanAttachmentsPanel tenantId="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" topology={topology} />);
+      await act(async()=>{await Promise.resolve();});
+      const initial=calls;
+      hidden=true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async()=>{await vi.advanceTimersByTimeAsync(20_000);});
+      expect(calls).toBe(initial);
+      hidden=false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      await act(async()=>{await vi.advanceTimersByTimeAsync(1);});
+      expect(calls).toBeGreaterThan(initial);
+      view.unmount();
+    }finally{
+      Object.defineProperty(document,"hidden",{configurable:true,value:false});
+      vi.useRealTimers();
+    }
+  });
+  it("does not overlap polling requests and stops on unmount",async()=>{
+    vi.useFakeTimers();
+    let calls=0;
+    let release: ((value:unknown)=>void) | undefined;
+    mockRequest.mockImplementation((path)=>{
+      if(path!==root) throw new Error("Unknown route");
+      calls++;
+      if(calls===1) return Promise.resolve([{...record,status:"Provisioning"}]) as never;
+      return new Promise(resolve=>{release=resolve;}) as never;
+    });
+    try{
+      const view=render(<RemoteLanAttachmentsPanel tenantId="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" topology={topology} />);
+      await act(async()=>{await Promise.resolve();});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(calls).toBe(2);
+      await act(async()=>{await vi.advanceTimersByTimeAsync(20_000);});
+      expect(calls).toBe(2);
+      view.unmount();
+      await act(async()=>{release?.([{...record,status:"Provisioning"}]); await Promise.resolve();});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(20_000);});
+      expect(calls).toBe(2);
+    }finally{vi.useRealTimers();}
+  });
+  it("shows the persisted Pending reason in the LAN panel",async()=>{
+    mockRequest.mockImplementation(async(path)=>{
+      if(path===root) return [{...record,lastError:"Gate is not ready"}] as never;
+      throw new Error("Unknown route");
+    });
+    render(<RemoteLanAttachmentsPanel tenantId="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" topology={topology} />);
+    expect(await screen.findByText("Latest connection error: Gate is not ready")).toBeTruthy();
+  });
   it("tracks MAC, DHCP and revocation without inventing an Active lease",async()=>{
     mockRequest.mockImplementation(async(path,init)=>{
       if(path===root) return [record] as never;

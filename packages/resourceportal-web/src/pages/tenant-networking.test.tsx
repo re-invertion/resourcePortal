@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TenantNetworkingPage } from "./tenant-networking";
 import type { Topology } from "./tenant-networking-graph";
@@ -199,6 +199,27 @@ describe("Tenant networking without routed Site VPN",()=>{
     await waitFor(()=>expect(mock.request).toHaveBeenCalledWith(root+"/networks",{
       method:"POST",body:{name:"private-backend",description:undefined,cidr:undefined},
     }));
+  });
+  it("refreshes topology while Provisioning, keeps form input, and stops after Ready",async()=>{
+    vi.useFakeTimers();
+    topology.networks[0].status="Provisioning";
+    try{
+      const view=render(<TenantNetworkingPage tenantId={tenantId}/>);
+      const appSelect=screen.getByLabelText(/^Application\s*\*?$/);
+      fireEvent.change(appSelect,{target:{value:appId}});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(mock.reload).toHaveBeenCalled();
+      expect((appSelect as HTMLSelectElement).value).toBe(appId);
+      topology.networks[0].status="Ready";
+      view.rerender(<TenantNetworkingPage tenantId={tenantId}/>);
+      mock.reload.mockClear();
+      await act(async()=>{await vi.advanceTimersByTimeAsync(20_000);});
+      expect(mock.reload).not.toHaveBeenCalled();
+      view.unmount();
+    }finally{
+      topology.networks[0].status="Ready";
+      vi.useRealTimers();
+    }
   });
   it("attaches one application to an RP Network using the existing durable operation",async()=>{
     render(<TenantNetworkingPage tenantId={tenantId}/>);

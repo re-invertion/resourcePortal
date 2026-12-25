@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { applicationHref, appGroupHref, tenantHref } from "../router/router";
 import type { Connection, Edge } from "@xyflow/react";
 import { apiRequest } from "../api/client";
@@ -68,6 +68,43 @@ export function TenantNetworkingPage({tenantId, section = "networks"}:{tenantId:
     id:app.id,label:group.name+" / "+app.name,
     networkIds:app.networkAttachments.map(link=>link.networkId),
   })))??[];
+
+  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollBusy = useRef(false);
+  const polling = networks.some(network =>
+    ["Pending", "Provisioning", "Revoking"].includes(network.status)) ||
+    gates.some(gate => ["Pending", "Provisioning", "Revoking"].includes(gate.status ?? ""));
+  useEffect(() => {
+    if (!polling) return;
+    let cancelled = false;
+    const clear = () => {
+      if (pollRef.current !== null) { clearTimeout(pollRef.current); pollRef.current = null; }
+    };
+    const schedule = (delay = 5000) => {
+      if (cancelled || document.hidden || pollBusy.current) return;
+      clear();
+      pollRef.current = setTimeout(run, delay);
+    };
+    const run = async () => {
+      pollRef.current = null;
+      if (cancelled || document.hidden || pollBusy.current) return;
+      pollBusy.current = true;
+      try { await topology.reload(); } catch { /* next poll retries */ }
+      finally { pollBusy.current = false; }
+      schedule();
+    };
+    const visibility = () => {
+      if (document.hidden) clear();
+      else schedule(0);
+    };
+    document.addEventListener("visibilitychange", visibility);
+    schedule();
+    return () => {
+      cancelled = true;
+      clear();
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [polling, topology.reload]);
 
   const visibleTopology = useMemo<Topology>(() => {
     if (!topology.data) return { networks: [], gates: [], appGroups: [] };
