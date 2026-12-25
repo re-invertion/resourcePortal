@@ -63,9 +63,9 @@ describe("Remote LAN Pending -> Provisioning handoff",()=>{
       expect(await service.reconcile()).toEqual({provisioned:0,waiting:1,disabled:false});
       const calls=prisma.remoteLanAttachment.updateMany.mock.calls;
       expect(calls).toHaveLength(1);
-      expect(calls[0]?.[0]).toMatchObject({data:{lastError:expect.any(String)}});
-      expect(calls.some(call => (call[0] as {data:{status?:string}}).data.status==="Provisioning"))
-        .toBe(false);
+      const write=(calls[0]?.[0] as {data:{status?:string;lastError?:unknown}}).data;
+      expect(typeof write.lastError).toBe("string");
+      expect(write.status).not.toBe("Provisioning");
     }
   });
   it("does not count a concurrent revoked/changed attachment as provisioned",async()=>{
@@ -250,5 +250,28 @@ describe("production LAN activation and revocation ingestion",()=>{
     expect(write).toMatchObject({data:{
       status:"Provisioning",dhcpAddress:null,leaseExpiresAt:null,
     }});
+  });
+  it("preserves a node policy withheld reason instead of overwriting it every cycle",async()=>{
+    const now=Date.now();
+    const {prisma,service}=make(now,"Provisioning",false);
+    const rows=await prisma.remoteLanAttachment.findMany() as unknown as
+      Array<Record<string,unknown>>;
+    prisma.remoteLanAttachment.findMany.mockResolvedValueOnce([{...rows[0],
+      lastError:"Remote LAN authorization is invalid"}]);
+    expect(await service.reconcileActivation()).toMatchObject({activated:0});
+    expect(prisma.remoteLanAttachment.updateMany).not.toHaveBeenCalled();
+  });
+  it("demotes an Active grant with the node withheld reason rather than a generic proof error",async()=>{
+    const now=Date.now();
+    const {prisma,service}=make(now,"Active",false);
+    const rows=await prisma.remoteLanAttachment.findMany() as unknown as
+      Array<Record<string,unknown>>;
+    prisma.remoteLanAttachment.findMany.mockResolvedValueOnce([{...rows[0],
+      lastError:"Managed Gate LAN subnet changed"}]);
+    expect(await service.reconcileActivation()).toMatchObject({degraded:1});
+    const write=prisma.remoteLanAttachment.updateMany.mock.calls[0]?.[0] as {
+      data:{status:string;lastError:string}};
+    expect(write.data.status).toBe("Provisioning");
+    expect(write.data.lastError).toBe("Managed Gate LAN subnet changed");
   });
 });

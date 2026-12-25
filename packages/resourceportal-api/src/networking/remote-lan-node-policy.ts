@@ -35,6 +35,26 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const NETWORK = /^rp-network-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAC = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
 
+/** Stable, tenant-safe reasons persisted when a row is withheld from node policy. */
+export const NODE_POLICY_WITHHELD_REASONS = {
+  gate: "Gate is not ready",
+  network: "Tenant Network is not ready",
+  app: "Application is not ready for Remote LAN",
+  authorization: "Remote LAN authorization is invalid",
+  invalid: "Remote LAN attachment data is invalid",
+  duplicate: "Multiple Remote LAN attachments exist for the application",
+  limit: "Remote LAN node attachment limit exceeded",
+  observation: "Gate LAN observation is missing or stale",
+  staleContinuity: "Gate LAN observation is stale and no valid authorization grant remains",
+  subnet: "Managed Gate LAN subnet changed",
+  gateway: "Remote LAN gateway runtime is unavailable",
+} as const;
+const NODE_POLICY_WITHHELD_REASON_SET = new Set<string>(
+  Object.values(NODE_POLICY_WITHHELD_REASONS));
+export function isNodePolicyWithheldReason(value: unknown): value is string {
+  return typeof value === "string" && NODE_POLICY_WITHHELD_REASON_SET.has(value);
+}
+
 /** Throws on any stale, ambiguous or cross-tenant desired-state record. */
 export function validateNodeLanSnapshot(input: unknown): NodeLanAttachment[] {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid remote LAN node snapshot");

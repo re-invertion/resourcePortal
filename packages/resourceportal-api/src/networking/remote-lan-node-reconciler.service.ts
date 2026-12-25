@@ -1,26 +1,18 @@
 import { remoteLanAuthorizationExpiry } from "./remote-lan-authorization-lease";
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import { spawn } from "node:child_process";
 import { PrismaService } from "../prisma/prisma.service";
 import { gateStackName } from "./network-runtime-names";
 import { containsIpv4, parseIpv4Cidr } from "./network-addressing";
-import { validateNodeLanSnapshot, type NodeLanAttachment } from "./remote-lan-node-policy";
+import {
+  isNodePolicyWithheldReason, NODE_POLICY_WITHHELD_REASONS as NODE_WITHHELD_REASONS,
+  validateNodeLanSnapshot, type NodeLanAttachment,
+} from "./remote-lan-node-policy";
 import { normalizeSwarmCapabilityAdd } from "./swarm-capabilities";
 import {verifiedManagedLan} from "./remote-lan-addressing";
+import {runRemoteLanDocker} from "./remote-lan-docker";
 
 const POLICY_ENV = "RESOURCEPORTAL_REMOTE_LAN_NODES_B64";
-const NODE_WITHHELD_REASONS = {
-  gate: "Gate is not ready",
-  network: "Tenant Network is not ready",
-  app: "Application is not ready for Remote LAN",
-  authorization: "Remote LAN authorization is invalid",
-  observation: "Gate LAN observation is missing or stale",
-  staleContinuity: "Gate LAN observation is stale and no valid authorization grant remains",
-  subnet: "Managed Gate LAN subnet changed",
-  gateway: "Remote LAN gateway runtime is unavailable",
-} as const;
-const NODE_WITHHELD_REASON_SET = new Set<string>(Object.values(NODE_WITHHELD_REASONS));
 class NodePolicyWithheldError extends Error {
   constructor(readonly reason: string) { super(reason); }
 }
@@ -59,29 +51,9 @@ export class RemoteLanNodeReconcilerService {
   ) {}
 
   protected docker(args: string[]): Promise<string> | string {
-    const context = this.config.get<string>("DOCKER_CONTEXT");
-    return new Promise((resolve, reject) => {
-      const child = spawn("docker", context ? ["--context", context, ...args] : args,
-        { stdio: ["ignore", "pipe", "pipe"] });
-      let stdout = "", stderr = "", settled = false;
-      const finish = (error?: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (error) reject(error); else resolve(stdout.trim());
-      };
-      const timer = setTimeout(() => {
-        stderr += (stderr ? "\n" : "") + "docker command timed out";
-        child.kill("SIGTERM");
-      }, 15_000);
-      child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-      child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
-      child.on("error", error => finish(new Error("LAN agent Docker operation failed: " + error.message)));
-      child.on("close", (code, signal) => {
-        if (code !== 0) finish(new Error("LAN agent Docker operation failed: " +
-          (stderr.trim() || (signal ? "signal " + signal : String(code)))));
-        else finish();
-      });
+    return runRemoteLanDocker(args, {
+      context: this.config.get<string>("DOCKER_CONTEXT"),
+      label: "LAN agent Docker operation failed",
     });
   }
 
@@ -253,18 +225,18 @@ export class RemoteLanNodeReconcilerService {
       }
     }
 
-    const managedObservationStale = (row: (typeof rows)[number]): boolean => {
-      if (row.uplinkMode !== "ManagedSharedUplink") return false;
+    const managedObservationState = (row: (typeof rows)[number]) => {
+      if (row.uplinkMode !== "ManagedSharedUplink") return "fresh" as const;
       try {
         const observed = verifiedManagedLan(row.gateId, row.lanInterface,
           row.gate.observedLan, row.gate.observedLanAt);
-        return observed.networkCidr !== row.lanCidr;
-      } catch { return true; }
+        return observed.networkCidr === row.lanCidr ? "fresh" as const : "subnet" as const;
+      } catch { return "stale" as const; }
     };
     const writeLastError = async (row: (typeof rows)[number], reason: string | null) => {
       const currentReason = row.lastError ?? null;
       if (currentReason === reason) return;
-      if (reason === null && (currentReason === null || !NODE_WITHHELD_REASON_SET.has(currentReason)))
+      if (reason === null && (currentReason === null || !isNodePolicyWithheldReason(currentReason)))
         return;
       await this.prisma.remoteLanAttachment.updateMany({
         where: {
@@ -282,7 +254,7 @@ export class RemoteLanNodeReconcilerService {
           row.singleApp.appGroup.tenantId !== row.tenantId ||
           row.singleApp.pendingDeletion || row.singleApp.desiredReplicas !== 1)
         return false;
-      if (!["Ready", "Error"].includes(row.gate.status) || row.network.status !== "Ready")
+      if (row.gate.status !== "Ready" || row.network.status !== "Ready")
         return false;
       if (!["gate-l2-v3", "gate-l2-v4"].includes(row.gate.agentVersion ?? "") ||
           !row.gate.serverTunnelAddress || !row.gate.clientTunnelAddress)
@@ -323,20 +295,44 @@ export class RemoteLanNodeReconcilerService {
 
     const gatewayIp = new Map<string, string>();
     const records: NodeLanAttachment[] = [];
+    const appKeys = new Set<string>();
+    const appendAuthorized = (row: (typeof rows)[number], item: NodeLanAttachment) => {
+      const candidate = canonicalNodeAttachment(item);
+      try { validateNodeLanSnapshot({ version: 1, attachments: [candidate] }); }
+      catch { throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.invalid); }
+      const appKey = candidate.tenantId + ":" + candidate.singleAppId;
+      // Rows are ordered by createdAt. First valid row wins deterministically;
+      // tenant-scoped keys ensure one tenant can never block another tenant.
+      if (appKeys.has(appKey))
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.duplicate);
+      if (records.length >= 512)
+        throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.limit);
+      appKeys.add(appKey);
+      records.push(candidate);
+    };
+    const clearLastError = async (row: (typeof rows)[number]) => {
+      try { await writeLastError(row, null); }
+      catch { /* Authorization already succeeded; retry cleanup next cycle. */ }
+    };
     const now = Date.now();
     let staleSeen = false;
     for (const row of rows) {
-      if (managedObservationStale(row)) {
+      if (managedObservationState(row) === "stale") {
         staleSeen = true;
         const item = existing.get(row.id);
-        if (item && preserveStale(row, item, now)) {
-          records.push(item);
-          await writeLastError(row, null);
-        } else {
-          await writeLastError(row, NODE_WITHHELD_REASONS.staleContinuity);
+        try {
+          if (!item || !preserveStale(row, item, now))
+            throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.staleContinuity);
+          appendAuthorized(row, item);
+        } catch (error) {
+          await writeLastError(row, error instanceof NodePolicyWithheldError
+            ? error.reason : NODE_WITHHELD_REASONS.staleContinuity);
+          continue;
         }
+        await clearLastError(row);
         continue;
       }
+      let candidate: NodeLanAttachment;
       try {
         assertFreshRowAuthorized(row);
         if (row.uplinkMode === "ManagedSharedUplink") {
@@ -359,7 +355,7 @@ export class RemoteLanNodeReconcilerService {
             throw new NodePolicyWithheldError(NODE_WITHHELD_REASONS.gateway);
           }
         }
-        records.push(canonicalNodeAttachment({
+        candidate = canonicalNodeAttachment({
           attachmentId: row.id,
           tenantId: row.tenantId,
           singleAppId: row.singleAppId,
@@ -373,12 +369,14 @@ export class RemoteLanNodeReconcilerService {
           uplinkMode: row.uplinkMode as "DedicatedUnnumbered"|"ManagedSharedUplink",
           addressMode: row.addressMode as "DHCP"|"Static",
           staticAddress: row.staticAddress, staticGateway: row.staticGateway,
-        }));
-        await writeLastError(row, null);
+        });
+        appendAuthorized(row, candidate);
       } catch (error) {
         await writeLastError(row, error instanceof NodePolicyWithheldError
           ? error.reason : NODE_WITHHELD_REASONS.authorization);
+        continue;
       }
+      await clearLastError(row);
     }
 
     const snapshot = { version: 1, attachments: records };

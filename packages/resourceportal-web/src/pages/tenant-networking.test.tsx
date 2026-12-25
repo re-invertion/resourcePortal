@@ -5,10 +5,13 @@ import type { Topology } from "./tenant-networking-graph";
 
 const mock=vi.hoisted(()=>({request:vi.fn(),reload:vi.fn().mockResolvedValue(undefined)}));
 vi.mock("../api/client",()=>({apiRequest:mock.request}));
-vi.mock("../hooks/use-api",()=>({
-  useApi:()=>({data:topology,loading:false,error:null,reload:mock.reload}),
-  formatDate:()=> "Oct 23",
-}));
+vi.mock("../hooks/use-api",async(importOriginal)=>{
+  const actual=await importOriginal<typeof import("../hooks/use-api")>();
+  return {...actual,
+    useApi:()=>({data:topology,loading:false,error:null,reload:mock.reload}),
+    formatDate:()=> "Oct 23",
+  };
+});
 vi.mock("./remote-lan-attachments-panel",()=>({
   RemoteLanAttachmentsPanel:()=> <p>LAN Attachments</p>,
 }));
@@ -234,5 +237,47 @@ describe("Tenant networking without routed Site VPN",()=>{
       }),
     ));
     expect(mock.reload).toHaveBeenCalled();
+  });
+  it("continues polling when the polling effect restarts while a refresh is in flight",async()=>{
+    vi.useFakeTimers();
+    topology.networks[0].status="Provisioning";
+    let release: (()=>void) | undefined;
+    mock.reload.mockImplementationOnce(()=>new Promise<void>(resolve=>{release=resolve;}))
+      .mockResolvedValue(undefined);
+    try{
+      const view=render(<TenantNetworkingPage tenantId={tenantId}/>);
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(mock.reload).toHaveBeenCalledTimes(1);
+      topology.networks[0].status="Ready";
+      view.rerender(<TenantNetworkingPage tenantId={tenantId}/>);
+      topology.networks[0].status="Provisioning";
+      view.rerender(<TenantNetworkingPage tenantId={tenantId}/>);
+      await act(async()=>{release?.(); await Promise.resolve();});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(mock.reload.mock.calls.length).toBeGreaterThanOrEqual(2);
+      view.unmount();
+    }finally{
+      topology.networks[0].status="Ready";
+      mock.reload.mockReset().mockResolvedValue(undefined);
+      vi.useRealTimers();
+    }
+  });
+  it("keeps an open Create Network dialog and typed values during background refresh",async()=>{
+    vi.useFakeTimers();
+    topology.networks[0].status="Provisioning";
+    try{
+      const view=render(<TenantNetworkingPage tenantId={tenantId}/>);
+      fireEvent.click(screen.getByRole("button",{name:"Create Network"}));
+      const name=screen.getByLabelText(/^Name\s*\*?$/);
+      fireEvent.change(name,{target:{value:"open-draft"}});
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(mock.reload).toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeTruthy();
+      expect((name as HTMLInputElement).value).toBe("open-draft");
+      view.unmount();
+    }finally{
+      topology.networks[0].status="Ready";
+      vi.useRealTimers();
+    }
   });
 });

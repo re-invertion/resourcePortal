@@ -2,11 +2,12 @@ import { remoteLanAuthorizationExpiry } from "./remote-lan-authorization-lease";
 import {REMOTE_LAN_PROOF_MAX_AGE_MS} from "./remote-lan-proof-age";
 import { Injectable } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
-import {spawn} from "node:child_process";
 import {parseNodeLanServiceLogs,type NodeLanSnapshot} from "./remote-lan-proof-logs";
 import {validateLanActivationProof,type GateLanProof} from "./remote-lan-activation-proof";
 import { PrismaService } from "../prisma/prisma.service";
 import {verifiedManagedLan} from "./remote-lan-addressing";
+import {runRemoteLanDocker} from "./remote-lan-docker";
+import {isNodePolicyWithheldReason} from "./remote-lan-node-policy";
 
 /**
  * Desired-state handoff, not DHCP proof. A Pending attachment can only enter
@@ -97,49 +98,12 @@ export class RemoteLanLifecycleService {
   }
 
   private docker(args:string[]):Promise<string> {
-    const context=this.config.get<string>("DOCKER_CONTEXT");
-    return new Promise((resolve,reject)=>{
-      const child=spawn("docker",context?["--context",context,...args]:args,
-        {stdio:["ignore","pipe","pipe"]});
-      let stdout="",stderr="",settled=false;
-      const finish=(error?:Error)=>{
-        if(settled)return;
-        settled=true;
-        clearTimeout(timer);
-        if(error)reject(error);else resolve(stdout.trim());
-      };
-      const timer=setTimeout(()=>{
-        stderr+=(stderr?"\n":"")+"docker command timed out";
-        child.kill("SIGTERM");
-      },15_000);
-      let outputSize=0;
-      const collect=(target:"stdout"|"stderr")=>(chunk:Buffer)=>{
-        outputSize+=chunk.length;
-        if(outputSize>2_000_000){
-          child.kill("SIGTERM");
-          stderr+=(stderr?"\n":"")+"output limit exceeded";
-          return;
-        }
-        if(target==="stdout")stdout+=chunk.toString();
-        else stderr+=chunk.toString();
-      };
-      child.stdout.on("data",collect("stdout"));
-      child.stderr.on("data",collect("stderr"));
-      child.on("error",error=>finish(new Error("Remote LAN observation Docker read failed: "+error.message)));
-      child.on("close",(code,signal)=>{
-        if(code!==0)finish(new Error("Remote LAN observation Docker read failed: "+
-          (stderr.trim()||(signal?"signal "+signal:String(code)))));
-        else finish();
-      });
+    return runRemoteLanDocker(args,{
+      context:this.config.get<string>("DOCKER_CONTEXT"),
+      label:"Remote LAN observation Docker read failed",
     });
   }
 
-  /**
-   * Only the privileged Swarm global node agent may emit these Docker
-   * service logs; only the enrolled Gate bearer may populate observedL2.
-   * Both must match current DB revision and the current successful task
-   * cycle before any attachment becomes Active.
-   */
   async reconcileActivation(nodePolicyHealthy=true){
     if(this.config.get<string>("REMOTE_LAN_L2_ENABLED")!=="true")
       return {activated:0,revoked:0,degraded:0,disabled:true};
@@ -276,7 +240,7 @@ export class RemoteLanLifecycleService {
         });
         if(row.status!=="Active")activated+=claimed.count;
       }else if(row.status==="Provisioning"){
-        if(row.lastError!==reason)
+        if(!isNodePolicyWithheldReason(row.lastError)&&row.lastError!==reason)
           await this.prisma.remoteLanAttachment.updateMany({
             where:{id:row.id,tenantId:row.tenantId,status:"Provisioning",
               configurationRevision:row.configurationRevision},
@@ -328,7 +292,8 @@ export class RemoteLanLifecycleService {
             configurationRevision:row.configurationRevision},
           data:{status:"Provisioning",dhcpAddress:null,
             leaseExpiresAt:null,lastVerifiedAt:null,
-            lastError:"Authenticated LAN dataplane evidence expired"},
+            lastError:isNodePolicyWithheldReason(row.lastError)
+              ? row.lastError : "Authenticated LAN dataplane evidence expired"},
         });
         degraded+=claimed.count;
       }

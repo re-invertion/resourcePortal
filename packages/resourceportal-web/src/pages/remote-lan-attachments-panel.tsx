@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { apiRequest } from "../api/client";
 import {
   Button, Callout, Card, Field, Select, StatusBadge, TextInput,
 } from "../components/design-system";
-import { useApi } from "../hooks/use-api";
+import { useApi, useConditionalPolling } from "../hooks/use-api";
 import { toast } from "../components/toast";
 import type { Topology } from "./tenant-networking-graph";
 
@@ -46,40 +46,8 @@ export function RemoteLanAttachmentsPanel({
   const root = "/api/tenants/" + encodeURIComponent(tenantId) + "/networking/lan-attachments";
   const attachments = useApi<RemoteAttachment[]>(root);
   const rows = Array.isArray(attachments.data) ? attachments.data : [];
-  const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pollBusy = useRef(false);
   const polling = rows.some(item => ["Pending", "Provisioning", "Revoking"].includes(item.status));
-  useEffect(() => {
-    if (!polling) return;
-    let cancelled = false;
-    const clear = () => {
-      if (pollRef.current !== null) { clearTimeout(pollRef.current); pollRef.current = null; }
-    };
-    const schedule = (delay = 5000) => {
-      if (cancelled || document.hidden || pollBusy.current) return;
-      clear();
-      pollRef.current = setTimeout(run, delay);
-    };
-    const run = async () => {
-      pollRef.current = null;
-      if (cancelled || document.hidden || pollBusy.current) return;
-      pollBusy.current = true;
-      try { await attachments.reload(); } catch { /* next poll retries */ }
-      finally { pollBusy.current = false; }
-      schedule();
-    };
-    const visibility = () => {
-      if (document.hidden) clear();
-      else schedule(0);
-    };
-    document.addEventListener("visibilitychange", visibility);
-    schedule();
-    return () => {
-      cancelled = true;
-      clear();
-      document.removeEventListener("visibilitychange", visibility);
-    };
-  }, [polling, attachments.reload]);
+  useConditionalPolling(polling, attachments.reload);
   const [singleAppId, setApp] = useState("");
   const [networkId, setNetwork] = useState("");
   const [gateId, setGate] = useState("");
