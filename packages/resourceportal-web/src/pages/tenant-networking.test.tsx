@@ -226,6 +226,24 @@ describe("Tenant networking without routed Site VPN",()=>{
       vi.useRealTimers();
     }
   });
+  it("refreshes topology while a Network is deleting and stops after Ready",async()=>{
+    vi.useFakeTimers();
+    topology.networks[0].status="Deleting";
+    try{
+      const view=render(<TenantNetworkingPage tenantId={tenantId}/>);
+      await act(async()=>{await vi.advanceTimersByTimeAsync(5_000);});
+      expect(mock.reload).toHaveBeenCalledTimes(1);
+      topology.networks[0].status="Ready";
+      view.rerender(<TenantNetworkingPage tenantId={tenantId}/>);
+      mock.reload.mockClear();
+      await act(async()=>{await vi.advanceTimersByTimeAsync(20_000);});
+      expect(mock.reload).not.toHaveBeenCalled();
+      view.unmount();
+    }finally{
+      topology.networks[0].status="Ready";
+      vi.useRealTimers();
+    }
+  });
   it("refreshes topology while Provisioning, keeps form input, and stops after Ready",async()=>{
     vi.useFakeTimers();
     topology.networks[0].status="Provisioning";
